@@ -11,7 +11,7 @@ def fixture(mo=3):
            token('이번 달 입금하실 금액',.2,.35),token('94원',.2,.38),token('다음페이지에 이어집니다.[1/2]PAGE',.8,.97)]
     table=[token(k,x,.05) for k,x in [('가맹점명',.235),('이용금액',.415),('원금',.633),('수수료',.716),('구분',.772),('결제후잔액',.896)]]
     table += [token(f'이용기간 : [일시불/할부] 2032.{prev}.07 ~ 2032.{month}.06',.6,.025)]
-    table += [token('02/01',.08,.12),token('예시상회',.20,.12),token(360,.43,.12),token('4/2',.565,.12),token(90,.65,.12),token(9,.72,.12),
+    table += [token('2032-02-01',.08,.12),token('예시상회',.20,.12),token(360,.43,.12),token('4/2',.565,.12),token(90,.65,.12),token(9,.72,.12),
               token(f'{month}/03',.08,.16),token('가상점포',.21,.16),token(-5,.43,.16),token(-5,.65,.16),token(0,.72,.16)]
     for lab,y in [('소계',.22),('합계',.26)]:table += [token(lab,.13,y),token(85,.65,y),token(9,.72,y)]
     table += [token('마지막페이지입니다.[2/2]PAGE',.82,.97)]
@@ -62,6 +62,7 @@ class NHTest(unittest.TestCase):
         d=fixture()
         for t in d['pages'][1]['tokens']:
             if t['text']=='4/2':t['text']='28/21'
+            elif t['text']=='2032-02-01':t['text']='02/01'
         self.assertTrue(parse(d)['errors'])
     def test_wrong_merchant_label_not_total(self):
         d=fixture()
@@ -77,7 +78,8 @@ class NHTest(unittest.TestCase):
         self.assertIsNone(date_in_statement('02/01','2032-03',period,None))
         self.assertEqual(date_in_statement('02/10','2032-03',period,None),'2032-02-10')
         self.assertIsNone(date_in_statement('2032-03-07','2032-03',period,(4,2)))
-        self.assertEqual(date_in_statement('02/01','2032-03',period,(4,2)),'2032-02-01')
+        self.assertIsNone(date_in_statement('02/01','2032-03',period,(4,2)))
+        self.assertEqual(date_in_statement('2032-02-01','2032-03',period,(4,2)),'2032-02-01')
         self.assertIsNone(date_in_statement('02/01','2032-03',period,(24,2)))
     def test_field_issues_localize_invalid_fee(self):
         d=fixture()

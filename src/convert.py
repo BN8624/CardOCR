@@ -80,68 +80,45 @@ def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verif
     exe=locate_core(core)
     with tempfile.TemporaryDirectory(prefix="cardocr_private_") as tmp:
         safe=Path(tmp); ocr=safe/"ocr.json"; data=safe/"parsed.json"
+        trial_bytes=None
         if sys.platform=="win32":
-            # Windows allows only bundled, pre-hashed synthetic documents.
-            from offline_windows import assert_trial_pdf
-            assert_trial_pdf(pdf)
-            source=pdf;original=fingerprint(pdf)
+            # Read once, hash these exact immutable synthetic bytes, and
+            # render only them. A changed caller path is never reread by OCR.
+            from offline_windows import read_trial_pdf
+            trial_bytes=read_trial_pdf(pdf)
+            source=pdf;original=hashlib.sha256(trial_bytes).digest()
         else:
             source,original=snapshot_input(pdf,safe)
-        # Review mode can retain the verified OCR prefix after an identified page
-        # recognition failure. A missing model/network guard/setup failure never
-        # becomes a seemingly successful review workbook.
+        # Review only: continue past page-local empty/invalid OCR. Model, PDF
+        # rendering, security and IO failures still propagate to a hard stop.
         page_dir=safe/"ocr_pages"
-        page_failure=None
-        try:
-            run(source,ocr,dpi=300,render_dir=safe/"render",page_json_dir=page_dir if review else None,threads=threads)
-        except ValueError as exc:
-            if not review or re.fullmatch(r"[0-9]{1,3}쪽(에서 판독한 글자가 없습니다\.| 글자 위치/점수 오류)",str(exc)) is None:
-                raise
-            page_failure=int(re.match(r"[0-9]+",str(exc))[0])
+        run(source,ocr,dpi=300,render_dir=safe/"render",page_json_dir=page_dir if (review or draft) else None,threads=threads,continue_unreadable_pages=review or draft,verified_pdf_bytes=trial_bytes)
         ocr_elapsed=time.monotonic()-start
-        if page_failure is None:
-            doc=json.loads(ocr.read_text(encoding="utf-8"))
-            physical_count=len(doc["pages"])
-        else:
-            import pypdfium2 as pdfium
-            with pdfium.PdfDocument(str(source)) as pdf_doc:physical_count=len(pdf_doc)
-            pages=[]
-            for i in range(1,page_failure):
-                path=page_dir/f"p{i:03}.json"
-                if not path.is_file():break
-                page=json.loads(path.read_text(encoding="utf-8"))
-                if page.get("page")!=i:break
-                pages.append(page)
-            doc={"schema":1,"dpi":300,"engine":"rapidocr-ppocrv5-korean-cpu","pages":pages}
-        # Internal source snapshot only, not returned in the parsed workbook JSON.
-        # Allow a parser to verify originally blank ancillary ROI at native geometry.
-        doc["_source_pdf"]=str(source)
-        # Incomplete pages invalidate the document-wide period attestation.
-        if verified_segments and page_failure is None:
+        doc=json.loads(ocr.read_text(encoding="utf-8"))
+        physical_count=len(doc["pages"])
+        if trial_bytes is None:doc["_source_pdf"]=str(source)
+        else:doc["_source_pdf_bytes"]=trial_bytes
+        has_gap=any(pg.get("page_error") for pg in doc["pages"])
+        if verified_segments and not has_gap:
             if issuer=="auto" and identify(doc)[0]!="HYUNDAI":
                 raise ValueError("현대카드 서식으로 확인되지 않아 입력한 연월을 적용하지 않았습니다.")
             if any(x["start_page"]>physical_count for x in verified_segments):
                 raise ValueError("입력한 현대 구간 시작 쪽이 PDF 전체 쪽수를 벗어났습니다.")
             doc["verified_segments"]=verified_segments
-        # Never log raw third-party exceptions or pretend an empty report has data.
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                result=parse_document(doc,issuer)
+                if has_gap:
+                    if not (review or draft):raise ValueError("일부 원본 페이지 미판독")
+                    from gap_recovery import parse_gapped
+                    result=parse_gapped(doc,issuer)
+                else:result=parse_document(doc,issuer)
         except ValueError:
-            if not review:raise
+            if not (review or draft):raise
             detected,_=identify(doc)
             confirmed=detected if issuer in ("auto",detected) else None
             result=unreadable_report(physical_count,["카드사/서식 또는 거래행을 안전하게 식별하지 못했습니다. 원본 범위와 카드사를 확인하세요."],confirmed or "UNKNOWN")
-        if page_failure is not None:
-            result["source_page_count"]=physical_count
-            result.setdefault("errors",[]).append(f"원본 {page_failure}~{physical_count}쪽 판독 미완료. 해당 페이지의 거래 행수/금액은 확인하지 못했습니다.")
-            if verified_segments:result["errors"].append("일부 페이지 미판독으로 입력한 청구월/이용연도를 적용하지 않았습니다.")
-            # The retained prefix is not proof of full scope. Do not offer inverse
-            # candidates, date fallbacks based on max observed date, or normal status.
-            for check in result.get("checks",[]):check["candidate_scope_verified"]=False
-            for row in result.get("rows",[])+result.get("adjustments",[]):
-                if row.get("date_source")=="policy_latest_printed":
-                    row.setdefault("field_issues",{}).setdefault("date",[]).append("일부 페이지 미판독으로 명세서 이용일 최댓값 확정 불가")
+            result["unread_pages"]=[{"page":pg["page"],"reason":"독립 서식/상세 범위 미확정"} for pg in doc["pages"]]
+        if has_gap and verified_segments:result.setdefault("errors",[]).append("일부 페이지 미판독으로 입력한 청구월/이용연도를 적용하지 않았습니다.")
         data.write_text(json.dumps(result,ensure_ascii=False),encoding="utf-8")
         if fingerprint(pdf)!=original:
             raise RuntimeError("변환 도중 원본 PDF가 변경되었습니다. 기존 결과는 저장하지 않았습니다.")
@@ -154,7 +131,7 @@ def main():
     p.add_argument("pdf");p.add_argument("xlsx")
     p.add_argument("--issuer",default="auto",choices=["auto","NH","SHINHAN","HYUNDAI","SAMSUNG","KB"])
     mode=p.add_mutually_exclusive_group()
-    mode.add_argument("--draft",action="store_true",help="구형 미검증 시험 출력(업무 반영 금지)")
+    mode.add_argument("--draft",action="store_true",help="--review와 동일한 구형 이름(검토필요 안전 출력)")
     mode.add_argument("--review",action="store_true",help="검산 실패 시 미판독 빈칸/사유를 별도 _검토필요 Excel로 저장")
     p.add_argument("--threads",type=int,default=2,choices=[1,2,4])
     p.add_argument("--core")

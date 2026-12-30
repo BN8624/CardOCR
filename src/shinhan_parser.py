@@ -80,14 +80,14 @@ def raw_blank(tab, y, col, dy=.0065):
 def native_date_blank_verified(doc,p,tab,y,col,dy=.0065):
     """Use exact native PDF raster only; no deskew transform or uncertain source."""
     if not raw_blank(tab,y,col) or tab.img is None or getattr(tab,'deskew_angle',None)!=0:return False
-    source=doc.get('_source_pdf')
+    source=doc.get('_source_pdf_bytes') or doc.get('_source_pdf')
     if not source:return False
     try:
         from pathlib import Path
         import pypdfium2 as pdf
         from math import ceil
         from scan_geometry import verify_native_blank_roi
-        with pdf.PdfDocument(Path(source)) as source_doc:
+        with pdf.PdfDocument(source if isinstance(source,bytes) else Path(source)) as source_doc:
             if len(source_doc)!=len(doc.get('pages',[])) or not 1<=p['page']<=len(source_doc):return False
             page=source_doc[p['page']-1]
             try:
@@ -139,6 +139,29 @@ def explicit_annual_fee(y,merchant,subtotals,tab,cols):
         and raw_blank(tab,y,cols['date'])
         and all(not source_val(tab.ts,y,*cols[k],.0065)[0] for k in ('card','orig','inst')))
 
+def independent_page_witness(tab,cols,y0,y1,ys):
+    from shinhan_row_witness import physical_bands,match_positions,inventory_ids
+    # Page geometry only; do not use row totals/amounts as positional proof.
+    if tab.img is None:return None
+    events={k:tab.centers(*cols[k],y0,y1,.0058) for k in ('date','principal','merchant')}
+    phys,amb=physical_bands(events)
+    def is_printed_subtotal(y):
+        label=tight(source_val(tab.ts,y,*cols['merchant'],.0065)[0])
+        return (label in ('일시불합계','할부합계','연회비합계')
+                and not source_val(tab.ts,y,*cols['date'],.0065)[0]
+                and not source_val(tab.ts,y,*cols['card'],.0065)[0]
+                and not source_val(tab.ts,y,*cols['orig'],.0065)[0])
+    phys=[y for y in phys if not is_printed_subtotal(y)]
+    amb=[y for y in amb if not is_printed_subtotal(y)]
+    report=match_positions(phys,ys)
+    report['orphan_or_overlap']=len(amb)
+    report['ok']=report['ok'] and not amb
+    ids,linked=inventory_ids(tab.page_number,tab.h,phys,ys)
+    if len(ids)!=len(set(ids)):
+        report['ok']=False;report['duplicate_inventory_ids']=True
+    report['inventory_verified']=bool(ids and not amb and len(ids)==len(set(ids)))
+    return report,ids,linked
+
 def parse(doc):
     r=start('SHINHAN','신한 이번달 내실 금액·총합계형')
     for p in doc.get('pages',[]):
@@ -163,6 +186,18 @@ def parse(doc):
                'inst':(.412,.465),'principal':(.469,.54),'fee':(.543,.622),'benefit':(.625,.686),'adj':(.688,.754),'remaining':(.758,.835)}
         cols={k:(a+dx,b+dx) for k,(a,b) in cols0.items()}
         ys,subtotals=transaction_centers(tab,cols,y0,y1)
+        tab.page_number=pn
+        r.setdefault('physical_required_pages',[]).append(pn)
+        proof=independent_page_witness(tab,cols,y0,y1,ys)
+        linked=[None]*len(ys)
+        if proof is not None:
+            witness,ids,candidate_links=proof
+            r.setdefault('physical_witness',[]).append({'page':pn,**witness})
+            if witness['inventory_verified']:
+                r.setdefault('physical_pages',[]).append({'page':pn,'row_ids':ids})
+                linked=candidate_links
+            if not witness['ok']:error(r,label+' 독립 물리행 위치와 추출행 1:1 불일치')
+        else:error(r,label+' 독립 원본 물리행 증거를 확인하지 못했습니다.')
         cells=tab.cells(ys+[tot['y']],cols,.0065)
         page_rows=[]
         for ix,(y,c) in enumerate(zip(ys,cells),1):
@@ -204,7 +239,7 @@ def parse(doc):
                                   and all(not c[k][0] and not c[k][2] for k in ('card','orig','inst')))
             if card and not re.fullmatch(r'(?:본인|가족|법인)[0-9*]{1,5}',card):
                 error(r,loc+' 카드별칭 형식 미확인');card=None
-            row=dict(page=pn,statement_month=month,date=dt,merchant=merchant or '',original_amount=orig,
+            row=dict(page=pn,physical_row_id=linked[ix-1],statement_month=month,date=dt,merchant=merchant or '',original_amount=orig,
                      statement_scope=f'p{pn}',date_source='printed' if printed_date else None,date_role='usage' if printed_date else None,
                      date_blank_eligible=bool(annual_fee and merchant_confident and not dt),date_blank_verified=fee_row_verified,
                      date_blank_evidence=('native_raw_render_blank' if native_blank else 'explicit_ancillary_section_visible_blank') if fee_row_verified else None,

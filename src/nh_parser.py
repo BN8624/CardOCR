@@ -1,5 +1,6 @@
 """농협 카드 명세서 국문 상세표 파서. 원문에 없는 날짜·금액을 합계로 역산하지 않는다."""
 from __future__ import annotations
+from pipeline_errors import OCRFatalError
 
 from collections import defaultdict
 from datetime import date as Date
@@ -97,30 +98,54 @@ def joined(line):return ''.join(folded(t['s']) for t in line)
 
 
 def split_left(text):
-    # A space between date and merchant is not guaranteed in PP-OCR output.
-    m=re.match(r'^\s*(\d{1,2}\s*[/.-]\s*\d{2})(?![/.-]\d{1,2})(.*)$',text.strip())
-    if m:return m.group(1),m.group(2).strip()
-    return '',text.strip()
+    # Prefer the full printed date before considering month/day. Never split
+    # a four-digit year or a year-month-day token into a short date.
+    t=text.strip()
+    for pattern in (
+        r'^\s*((?:19|20)?\d{2}\s*[/.-]\s*\d{1,2}\s*[/.-]\s*\d{1,2})(?![/.-]\d)(.*)$',
+        r'^\s*(\d{1,2}\s*[/.-]\s*\d{2})(?![/.-]\d{1,2})(.*)$',
+    ):
+        m=re.match(pattern,t)
+        if m:return m.group(1),m.group(2).strip()
+    return '',t
+
+
+def printed_date_parts(text):
+    """Return only printed components; do not supply a missing year."""
+    raw=folded(text)
+    full=iso_date(raw)
+    if full:
+        y,m,d=map(int,full.split('-'))
+        return (y,m,d)
+    m=re.fullmatch(r'(\d{1,2})[/.-](\d{1,2})',raw)
+    if not m:return None
+    mo,dy=map(int,m.groups())
+    try:Date(2000,mo,dy) # validate month/day, including potential leap-day
+    except ValueError:return None
+    return (None,mo,dy)
 
 
 def date_in_statement(text,month,period,inst):
-    full=iso_date(text)
-    if full:
+    parts=printed_date_parts(text)
+    if not parts:return None
+    yr,mo,dy=parts
+    if yr is not None:
+        full=Date(yr,mo,dy).isoformat()
         if period and (full>period[1] or (not inst and full<period[0])):return None
         return full
-    m=re.fullmatch(r'(\d{1,2})[/.-](\d{1,2})',folded(text))
-    if not m or not month or not period:return None
-    end=Date.fromisoformat(period[1])
-    mo,dy=map(int,m.groups())
-    # Monthly statements carry MM/DD. Only the nearest nonfuture year can be justified
-    # within a single yearly issuance cycle. A long installment is not assumed current-year.
-    if inst and max(inst)>12:return None
-    yy=end.year-int((mo,dy)>(end.month,end.day))
-    try:
-        candidate=Date(yy,mo,dy).isoformat()
-        if candidate>period[1] or (not inst and candidate<period[0]):return None
-        return candidate
-    except ValueError:return None
+    # The installment's original purchase may predate the printed statement
+    # window. Neither a term/round nor a nearby MM/DD proves its source year.
+    # This also covers explicitly labelled 1/1 and late postings/corrections.
+    if inst or not month or not period:return None
+    try:start,end=map(Date.fromisoformat,period)
+    except (TypeError,ValueError):return None
+    if start>end:return None
+    candidates=[]
+    for y in range(start.year,end.year+1):
+        try:dt=Date(y,mo,dy)
+        except ValueError:continue
+        if start<=dt<=end:candidates.append(dt.isoformat())
+    return candidates[0] if len(candidates)==1 else None
 
 
 def cover_data(tok):
@@ -286,7 +311,8 @@ def parse(doc):
                 m=re.fullmatch(r'(\d{1,2})/(\d{1,2})',instr)
                 if m and 0<int(m[2])<=int(m[1])<=99:inst=tuple(map(int,m.groups()))
                 else:errors.append(f'{n}쪽 {found+1}행: 할부개월/회차 판독 실패')
-            day=date_in_statement(cells['day'],active['month'],active['period'],inst)
+            date_inst=inst or ((1,1) if instr else None)
+            day=date_in_statement(cells['day'],active['month'],active['period'],date_inst)
             if not day:errors.append(f'{n}쪽 {found+1}행: 이용일 미확인')
             op,pr,fe=map(amount,[cells['original'],cells['principal'],cells['fee']])
             if op is None and not (not cells['original'] and '면제' in cells['merchant'] and (pr,fe)==(0,0)):
@@ -303,9 +329,16 @@ def parse(doc):
                      installment=f'{inst[0]}/{inst[1]}' if inst else None,installment_months=inst[0] if inst else None,
                      installment_round=inst[1] if inst else None,remaining=amount(cells['remaining']),
                      note=cells['benefit'] or None,cancel='취소' if neg else None,type='취소' if neg else '할부' if inst else '이용',card=None,
-                     source=f'{n}쪽 {found+1}행')
+                     source=f'{n}쪽 {found+1}행',source_y=y)
             row['field_issues']={};row['confirmed_blank_fields']=[]
-            if not day:issue(row,'date','인쇄 이용일 또는 연도/이용기간 미확정')
+            if not day:
+                parts=printed_date_parts(cells['day'])
+                if date_inst and parts and parts[0] is None:
+                    # A normalized MM/DD is review evidence only, never a year candidate.
+                    mmdd=f'{parts[1]:02}/{parts[2]:02}'
+                    row['original_date']=mmdd
+                    issue(row,'date',f'할부 원거래 연도 미확정 (원문 월일 {mmdd})')
+                else:issue(row,'date','인쇄 이용일 또는 연도/이용기간 미확정')
             if not active['month']:issue(row,'statement_month','표지 청구월 미확정')
             if not cells['merchant']:issue(row,'merchant','가맹점명 누락')
             for k,v in [('original_amount',op),('billed_principal',pr),('fee',fe)]:
@@ -348,7 +381,13 @@ def parse(doc):
                     if max(float(left['score']),float(score),float(third_score))<.80:
                         errors.append(f'{n}쪽 {idx}행: 가맹점 문자 판독 점수 부족');issue(r,'merchant','가맹점 저신뢰')
                     d,ds=e.get('day',('',0))
-                    if not d or date_in_statement(d,active['month'],active['period'],tuple(map(int,r['installment'].split('/'))) if r['installment'] else None)!=r['date']:
+                    # Compare printed components, not two calls to the same
+                    # year-inference routine. A missing year cannot be confirmed
+                    # by repeated month/day OCR, and unlike syntax is a mismatch.
+                    printed=printed_date_parts(c['day'])
+                    reread_printed=printed_date_parts(d)
+                    if printed is None or reread_printed is None or printed!=reread_printed:
+                        r['date']=None
                         errors.append(f'{n}쪽 {idx}행: 이용일 재판독 결과 불일치');issue(r,'date','이용일 재판독 불일치')
                     for field,key in [('original','original_amount'),('principal','billed_principal'),('fee','fee')]:
                         reread,confidence=e.get(field,('',0))
@@ -358,6 +397,7 @@ def parse(doc):
                             errors.append(f'{n}쪽 {idx}행: {field} 금액 독립 재판독 불일치/저신뢰')
                             reason='금액 재판독 누락' if not reread else '금액 재판독 숫자 형식 불가' if amount(reread) is None else '금액 재판독 저신뢰' if confidence<.75 else '금액 재판독 값 불일치'
                             issue(r,key,reason)
+            except OCRFatalError:raise
             except (ImportError,RuntimeError,ValueError,OSError,KeyError) as exc:
                 errors.append(f'{n}쪽: 원본 인쇄행/가맹점 재판독을 완료하지 못했습니다.')
                 for r in out['rows'][-found:]:

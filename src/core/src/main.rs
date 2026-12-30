@@ -41,6 +41,7 @@ struct Row {
     process_result: Option<String>,
     location: Option<String>,
     source: Option<String>,
+    physical_row_id: Option<String>,
     date_source: Option<String>,
     period_source: Option<String>,
     segment_start_page: Option<u32>,
@@ -93,6 +94,12 @@ struct VerifiedSegment {
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+struct PhysicalPage {
+    page: u32,
+    row_ids: Vec<String>,
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct Parsed {
     schema: u32,
     issuer: String,
@@ -105,6 +112,9 @@ struct Parsed {
     errors: Vec<String>,
     covered_pages: Vec<u32>,
     excluded_pages: Vec<Exclusion>,
+    unread_pages: Vec<Exclusion>,
+    physical_pages: Vec<PhysicalPage>,
+    physical_required_pages: Vec<u32>,
     verified_segments: Vec<VerifiedSegment>,
 }
 #[derive(Serialize)]
@@ -132,6 +142,7 @@ struct Summary {
     review_affected_rows: usize,
     review_candidate_count: usize,
     review_totals_partial: bool,
+    unread_pages: usize,
 }
 const MAX_SAFE_AMOUNT: i64 = 9_007_199_254_740_991;
 const HEADERS: [&str; 21] = [
@@ -266,6 +277,58 @@ fn recompute(p: &Parsed, c: &Check) -> Option<i64> {
         return None;
     }
     Some(sum)
+}
+// A valid monetary control covers only its own metric and scope.
+// A physically identified row can still be outside all printed controls.
+fn monetary_scope_issues(p: &Parsed) -> Vec<(bool, usize, &'static str)> {
+    let valid: Vec<_> = p
+        .checks
+        .iter()
+        .filter(|c| {
+            c.ok && c.expected.is_some()
+                && c.expected == c.actual
+                && !c.name.trim().is_empty()
+                && c.metric.is_some()
+                && recompute(p, c) == c.actual
+        })
+        .collect();
+    let mut issues = Vec::new();
+    let has = |r: &Row, allowed: &[&str]| {
+        valid.iter().any(|c| {
+            c.metric.as_deref().is_some_and(|m| allowed.contains(&m)) && review::matches_check(c, r)
+        })
+    };
+    for (i, r) in p.rows.iter().enumerate() {
+        let bill = r.billed_principal.is_some()
+            || r.billed_amount.is_some()
+            || independently_nonbilling(p, i);
+        let covered = if bill {
+            has(r, &["billed_principal", "billed_amount"])
+        } else {
+            r.original_amount.is_some() && has(r, &["original_amount"])
+        };
+        if !covered {
+            issues.push((false, i, "scope"));
+        }
+        // A fee-only control is not a primary-amount control. Nonzero fees
+        // also need printed fee or combined billed amount in this row's scope.
+        if r.fee.is_some_and(|v| v != 0) && !has(r, &["fee", "billed_amount"]) {
+            issues.push((false, i, "fee_scope"));
+        }
+    }
+    for (i, r) in p.adjustments.iter().enumerate() {
+        let allowed = if r.process_amount.is_some() {
+            "adjustment_process_amount"
+        } else if r.billed_amount.is_some() {
+            "adjustment_billed_amount"
+        } else {
+            "adjustment_original_amount"
+        };
+        if !has(r, &[allowed]) {
+            issues.push((true, i, "scope"));
+        }
+    }
+    issues
 }
 fn exact_iso_date(s: &str) -> bool {
     date_parts(s).is_some_and(|(y, m, d)| s == format!("{y:04}-{m:02}-{d:02}"))
@@ -461,8 +524,71 @@ fn independently_nonbilling(p: &Parsed, index: usize) -> bool {
     }
     index < end && value == principal
 }
+// Evidence is an independent original-pixel inventory carried from the
+// parser's geometry witness, not the count or arbitrary IDs of output rows.
+// If supplied, every final row on that page must match exactly once and in order.
+fn physical_evidence_errors(p: &Parsed) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut supplied = BTreeSet::new();
+    for pg in &p.physical_pages {
+        let mut ids = BTreeSet::new();
+        if pg.page == 0
+            || !p.covered_pages.contains(&pg.page)
+            || !supplied.insert(pg.page)
+            || pg.row_ids.is_empty()
+            || pg
+                .row_ids
+                .iter()
+                .any(|x| x.trim().is_empty() || !ids.insert(x))
+        {
+            errors.push(format!("{}쪽 독립 원본 물리행 증거 범위 미확정", pg.page));
+            continue;
+        }
+        let rows: Vec<_> = p.rows.iter().filter(|r| r.page == Some(pg.page)).collect();
+        if rows.len() != pg.row_ids.len()
+            || rows
+                .iter()
+                .zip(&pg.row_ids)
+                .any(|(r, id)| r.physical_row_id.as_deref() != Some(id.as_str()))
+        {
+            errors.push(format!(
+                "{}쪽 독립 원본 물리행과 최종 상세행 1:1 불일치",
+                pg.page
+            ));
+        }
+    }
+    let mut required = BTreeSet::new();
+    for &n in &p.physical_required_pages {
+        if n == 0 || !p.covered_pages.contains(&n) || !required.insert(n) || !supplied.contains(&n)
+        {
+            errors.push(format!(
+                "{}쪽 필수 독립 원본 물리행 증거 누락/범위 불일치",
+                n
+            ));
+        }
+    }
+    for r in &p.rows {
+        if r.physical_row_id.is_some() && !r.page.is_some_and(|n| supplied.contains(&n)) {
+            errors.push("독립 원본 증거 없는 물리행 ID가 제출되었습니다.".into());
+        }
+    }
+    errors
+}
 fn validate(p: &Parsed) -> Summary {
     let mut errors = p.errors.clone();
+    errors.extend(physical_evidence_errors(p));
+    for (adj, i, k) in monetary_scope_issues(p) {
+        errors.push(format!(
+            "{} {}행 {} 원문 금액검산 적용 범위 미확인",
+            if adj { "별도조정" } else { "거래" },
+            i + 1,
+            if k == "fee_scope" {
+                "수수료/청구액"
+            } else {
+                "주요 금액"
+            }
+        ));
+    }
     let mut warnings = p.warnings.clone();
     if p.schema != 1 {
         errors.push("파서 출력 형식을 확인하지 못했습니다.".into())
@@ -491,8 +617,19 @@ fn validate(p: &Parsed) -> Summary {
             errors.push("제외한 페이지의 범위 또는 사유를 확인하지 못했습니다.".into())
         }
     }
+    for x in &p.unread_pages {
+        if x.page == 0
+            || x.page as usize > p.source_page_count
+            || x.reason.trim().is_empty()
+            || !pages.insert(x.page)
+        {
+            errors.push("미판독 페이지의 원래 쪽번호 또는 사유를 확인하지 못했습니다.".into());
+        }
+        errors.push(format!("원본 {}쪽 미확정: {}", x.page, x.reason));
+    }
     if pages.len() != p.source_page_count {
-        errors.push("읽거나 제외한 페이지의 전체 범위가 PDF와 일치하지 않습니다.".into())
+        errors
+            .push("읽거나 제외 또는 미판독한 페이지의 전체 범위가 PDF와 일치하지 않습니다.".into())
     }
     if p.rows.is_empty() {
         errors.push("이용내역을 찾지 못했습니다.".into())
@@ -708,10 +845,10 @@ fn validate(p: &Parsed) -> Summary {
         }
     }
     if partial_date_count > 0 {
-        errors.push(format!("{partial_date_count}행 이용일의 연도를 원문에서 확인하지 못했습니다. 미검증 저장에 한해 MM-DD 텍스트로 보존합니다."))
+        errors.push(format!("{partial_date_count}행 이용일의 연도를 원문에서 확인하지 못했습니다. 검토필요 출력의 해당 날짜는 미확정으로 표시합니다."))
     }
     if missing_month_count > 0 {
-        errors.push(format!("{missing_month_count}행 청구월을 원문에서 확인하지 못했습니다. 미검증 저장에 한해 공란으로 보존합니다."))
+        errors.push(format!("{missing_month_count}행 청구월을 원문에서 확인하지 못했습니다. 검토필요 출력에서 해당 청구월을 공란으로 표시합니다."))
     }
     if policy_date_rows > 0 {
         warnings.push(format!("총 {policy_date_rows}개 행은 원문 무일자 부수항목에 대한 사용자 업무규칙으로 이용일을 보완했습니다. 원문 인쇄일이 아닌 근거는 적요에 표시합니다."));
@@ -757,27 +894,20 @@ fn validate(p: &Parsed) -> Summary {
         review_affected_rows: 0,
         review_candidate_count: 0,
         review_totals_partial: false,
+        unread_pages: p.unread_pages.len(),
     }
 }
-fn draft_path(p: &Path) -> PathBuf {
-    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-    p.with_file_name(format!("{stem}_미검증.xlsx"))
-}
-fn write_xlsx(p: &Parsed, path: &Path, draft: bool) -> AnyResult<()> {
+fn write_xlsx(p: &Parsed, path: &Path) -> AnyResult<()> {
     if path.exists() {
         return Err("출력 파일이 이미 있습니다. 다른 이름을 선택하세요.".into());
     }
     let mut w = Workbook::new();
     let sheet = w.add_worksheet();
-    sheet.set_name(if draft {
-        "미검증_거래내역"
-    } else {
-        "거래내역"
-    })?;
+    sheet.set_name("거래내역")?;
     let head = Format::new()
         .set_bold()
         .set_font_color("#FFFFFF")
-        .set_background_color(if draft { "#A33A21" } else { "#214B71" });
+        .set_background_color("#214B71");
     let won = Format::new().set_num_format("#,##0;[Red]-#,##0;0");
     let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
     for (i, h) in HEADERS.iter().enumerate() {
@@ -895,11 +1025,7 @@ fn write_xlsx(p: &Parsed, path: &Path, draft: bool) -> AnyResult<()> {
     }
     if !p.adjustments.is_empty() {
         let a = w.add_worksheet();
-        a.set_name(if draft {
-            "미검증_별도조정"
-        } else {
-            "참고_별도조정"
-        })?;
+        a.set_name("참고_별도조정")?;
         let headers = [
             "원본 쪽",
             "이용일",
@@ -969,8 +1095,11 @@ fn run() -> AnyResult<u8> {
     }
     let parsed: Parsed = serde_json::from_slice(&fs::read(&args[0])?)?;
     let mut s = validate(&parsed);
-    let draft = !s.errors.is_empty() && args.get(2).is_some_and(|x| x == "--draft");
-    let review_mode = !s.errors.is_empty() && args.get(2).is_some_and(|x| x == "--review");
+    // Legacy --draft is now an explicit alias of safe review; no raw uncertain export.
+    let review_mode = !s.errors.is_empty()
+        && args
+            .get(2)
+            .is_some_and(|x| x == "--review" || x == "--draft");
     if parsed.rows.len() > 1_048_575 || parsed.adjustments.len() > 1_048_575 {
         return Err("Excel 행 한도 초과".into());
     }
@@ -989,13 +1118,9 @@ fn run() -> AnyResult<u8> {
         s.billed_principal_total = review::confirmed_total(&parsed, "billed_principal", &info);
         s.fee_total = review::confirmed_total(&parsed, "fee", &info);
         s.billed_amount_total = review::confirmed_total(&parsed, "billed_amount", &info);
-    } else if !parsed.rows.is_empty() && (s.errors.is_empty() || draft) {
-        let path = if draft {
-            draft_path(Path::new(&args[1]))
-        } else {
-            PathBuf::from(&args[1])
-        };
-        write_xlsx(&parsed, &path, draft)?;
+    } else if !parsed.rows.is_empty() && s.errors.is_empty() {
+        let path = PathBuf::from(&args[1]);
+        write_xlsx(&parsed, &path)?;
         s.output = Some(path.to_string_lossy().into_owned());
     }
     println!("{}", serde_json::to_string(&s)?);
@@ -1015,7 +1140,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     fn sample() -> Parsed {
-        serde_json::from_value(serde_json::json!({"schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"rows":[{"page":1,"statement_month":"2026-01","date":"2025-12-31","merchant":"가상상점","original_amount":12000,"billed_principal":4000,"fee":10,"billed_amount":4010,"type":"할부","card":"0000000000000001","approval_no":"000012"}],"checks":[{"name":"당월 원금","expected":4000,"actual":4000,"ok":true,"metric":"billed_principal","statement_month":"2026-01"}]})).unwrap()
+        serde_json::from_value(serde_json::json!({"schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"rows":[{"page":1,"statement_month":"2026-01","date":"2025-12-31","merchant":"가상상점","original_amount":12000,"billed_principal":4000,"fee":10,"billed_amount":4010,"type":"할부","card":"0000000000000001","approval_no":"000012"}],"checks":[{"name":"당월 원금","expected":4000,"actual":4000,"ok":true,"metric":"billed_principal","statement_month":"2026-01"},{"name":"당월 수수료","expected":10,"actual":10,"ok":true,"metric":"fee","statement_month":"2026-01"}]})).unwrap()
     }
     #[test]
     fn valid_sample() {
@@ -1049,9 +1174,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = sample();
         let output = d.path().join("test.xlsx");
-        write_xlsx(&p, &output, false).unwrap();
+        write_xlsx(&p, &output).unwrap();
         let before = fs::read(&output).unwrap();
-        assert!(write_xlsx(&p, &output, false).is_err());
+        assert!(write_xlsx(&p, &output).is_err());
         assert_eq!(before, fs::read(&output).unwrap());
         assert_eq!(masked("0000000000000001"), "****-****-****-0001");
     }
@@ -1068,7 +1193,7 @@ mod tests {
         p.checks[0].metric = Some("billed_principal".into());
         p.checks[0].statement_month = Some("2026-01".into());
         p.checks[0].page = Some(1);
-        assert_eq!(validate(&p).recomputed_checks, 1);
+        assert_eq!(validate(&p).recomputed_checks, 2);
         p.checks[0].statement_month = Some("2026-02".into());
         assert!(!validate(&p).errors.is_empty());
     }
@@ -1121,6 +1246,96 @@ mod tests {
         assert!(s.errors.is_empty());
         assert_eq!(s.billed_principal_total, Some(4000));
         assert_eq!(s.adjustments, 1);
+    }
+    #[test]
+    fn financial_scope_covers_every_row_even_with_physical_inventory() {
+        let mut p = sample();
+        p.source_page_count = 2;
+        p.covered_pages = vec![1, 2];
+        let mut extra = sample().rows.pop().unwrap();
+        extra.page = Some(2);
+        extra.original_amount = Some(999999);
+        extra.billed_principal = Some(999999);
+        extra.fee = Some(0);
+        extra.billed_amount = Some(999999);
+        p.rows[0].physical_row_id = Some("p1:r1".into());
+        extra.physical_row_id = Some("p2:r1".into());
+        p.rows.push(extra);
+        p.physical_required_pages = vec![1, 2];
+        p.physical_pages = vec![
+            PhysicalPage {
+                page: 1,
+                row_ids: vec!["p1:r1".into()],
+            },
+            PhysicalPage {
+                page: 2,
+                row_ids: vec!["p2:r1".into()],
+            },
+        ];
+        for c in &mut p.checks {
+            c.page = Some(1);
+        }
+        assert!(physical_evidence_errors(&p).is_empty());
+        let s = validate(&p);
+        assert_eq!(s.passed_checks, 2);
+        assert!(!s.errors.is_empty());
+        p.checks.push(Check {
+            name: "p2 fee-only".into(),
+            expected: Some(0),
+            actual: Some(0),
+            ok: true,
+            metric: Some("fee".into()),
+            page: Some(2),
+            ..Default::default()
+        });
+        assert!(!validate(&p).errors.is_empty());
+        p.checks.push(Check {
+            name: "p2 amount".into(),
+            expected: Some(999999),
+            actual: Some(999999),
+            ok: true,
+            metric: Some("billed_principal".into()),
+            page: Some(2),
+            ..Default::default()
+        });
+        assert!(validate(&p).errors.is_empty());
+        p.checks.last_mut().unwrap().statement_month = Some("2032-07".into());
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn fee_and_primary_control_are_not_interchangeable() {
+        let mut p = sample();
+        p.checks.pop();
+        assert!(!validate(&p).errors.is_empty());
+        p.checks.push(Check {
+            name: "combined billed".into(),
+            expected: Some(4010),
+            actual: Some(4010),
+            ok: true,
+            metric: Some("billed_amount".into()),
+            page: Some(1),
+            ..Default::default()
+        });
+        assert!(validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn adjustment_check_must_cover_adjustment_not_primary_row() {
+        let mut p = sample();
+        let mut a = sample().rows.pop().unwrap();
+        a.process_amount = Some(-100);
+        a.process_date = Some("2026-01-01".into());
+        p.adjustments.push(a);
+        assert!(!validate(&p).errors.is_empty());
+        p.checks.push(Check {
+            name: "조정 처리금액".into(),
+            expected: Some(-100),
+            actual: Some(-100),
+            ok: true,
+            metric: Some("adjustment_process_amount".into()),
+            page: Some(1),
+            ..Default::default()
+        });
+        assert!(validate(&p).errors.is_empty());
     }
     #[test]
     fn source_installments_are_not_deduplicated() {
@@ -1192,6 +1407,8 @@ mod tests {
         p.rows.push(fee);
         p.checks[0].expected = Some(8000);
         p.checks[0].actual = Some(8000);
+        p.checks[1].expected = Some(20);
+        p.checks[1].actual = Some(20);
         assert!(validate(&p).errors.is_empty());
         p.rows[1].card = Some("9999".into());
         assert!(!validate(&p).errors.is_empty());

@@ -8,7 +8,7 @@ class DispatchTests(unittest.TestCase):
         d=synthetic_sh()
         d["pages"][0]["tokens"] += [token("신한카드",.14,.018)]
         self.assertEqual(identify(d)[0],"SHINHAN")
-        r=parse_document(d);self.assertEqual(r["source_page_count"],1);self.assertEqual(r["errors"],[])
+        r=parse_document(d);self.assertEqual(r["source_page_count"],1);self.assertEqual(r["issuer"],"SHINHAN");self.assertEqual(len(r["rows"]),2);self.assertEqual(r["physical_required_pages"],[1]);self.assertEqual(r["errors"],["1쪽 독립 원본 물리행 증거를 확인하지 못했습니다."])
     def test_brand_alone_is_not_enough(self):
         d={"schema":1,"pages":[{"page":1,"width":1000,"height":1000,"tokens":[token("신한카드",.14,.50)]}]}
         self.assertIsNone(identify(d)[0])
@@ -16,7 +16,7 @@ class DispatchTests(unittest.TestCase):
     def test_duplicate_full_page_blocks(self):
         d=synthetic_sh();d["pages"][0]["tokens"] += [token("신한카드",.14,.018)]
         second=deepcopy(d["pages"][0]);second["page"]=2;d["pages"].append(second)
-        self.assertTrue(parse_document(d)["errors"])
+        self.assertTrue(any("전체 판독 결과가 같아" in x for x in parse_document(d)["errors"]))
     def test_shifted_duplicate_scan(self):
         d=synthetic_sh();d["pages"][0]["tokens"] += [token("신한카드",.14,.018)]
         second=deepcopy(d["pages"][0]);second["page"]=2

@@ -393,7 +393,8 @@ fn is_confirmed_metric(
 }
 fn full_page_scope(p: &Parsed) -> bool {
     let mut a = BTreeSet::new();
-    p.source_page_count > 0
+    p.unread_pages.is_empty()
+        && p.source_page_count > 0
         && p.covered_pages
             .iter()
             .all(|v| *v > 0 && *v as usize <= p.source_page_count && a.insert(*v))
@@ -423,6 +424,7 @@ fn candidate_scope_ok(
             .is_none_or(|v| v.trim().is_empty())
         || !p.errors.is_empty() // do not allocate a residual across uncertain document structure
         || !full_page_scope(p)
+        || !physical_evidence_errors(p).is_empty()
     {
         return false;
     }
@@ -453,6 +455,13 @@ fn candidate_scope_ok(
     for i in indices {
         let r = &p.rows[*i];
         if !r
+            .page
+            .is_some_and(|page| p.physical_pages.iter().any(|v| v.page == page))
+            || r.physical_row_id.is_none()
+        {
+            return false;
+        }
+        if !r
             .source
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty() && sources.insert((r.page, s)))
@@ -481,6 +490,21 @@ pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
     }
     for (i, r) in p.adjustments.iter().enumerate() {
         collect_row(p, &mut issues, r, i, true);
+    }
+    // Values outside a successful printed scope are not part of a confirmed
+    // document total. Keep a separate row-level review reason, not a fake 0.
+    for (adj, i, k) in monetary_scope_issues(p) {
+        add(
+            &mut issues,
+            adj,
+            i,
+            k,
+            if k == "fee_scope" {
+                "수수료/청구액의 성공한 원문 검산 범위 미확인"
+            } else {
+                "주요 금액의 성공한 원문 검산 범위 미확인"
+            },
+        );
     }
     // Same physical row ID is structural uncertainty, not a legitimate repeated
     // transaction. Keep both source positions visible but do not double count.
@@ -685,6 +709,30 @@ pub(super) fn confirmed_total(p: &Parsed, k: &str, info: &ReviewInfo) -> Option<
     let mut sum = 0i64;
     let mut known = 0usize;
     for (i, r) in p.rows.iter().enumerate() {
+        let primary = if r.billed_principal.is_some()
+            || r.billed_amount.is_some()
+            || independently_nonbilling(p, i)
+        {
+            &["billed_principal", "billed_amount"][..]
+        } else {
+            &["original_amount"][..]
+        };
+        // A declared but incomplete/mismatched printed control can still
+        // show the confirmed portion of its scope. A wholly uncovered row
+        // is not included in the confirmed document-level subtotal.
+        if !p.checks.iter().any(|c| {
+            c.metric.as_deref().is_some_and(|m| primary.contains(&m)) && matches_check(c, r)
+        }) {
+            continue;
+        }
+        if k == "fee"
+            && r.fee.is_some_and(|x| x != 0)
+            && !p.checks.iter().any(|c| {
+                matches!(c.metric.as_deref(), Some("fee" | "billed_amount")) && matches_check(c, r)
+            })
+        {
+            continue;
+        }
         if let Some(v) = is_confirmed_metric(p, r, i, false, k, &info.issues) {
             sum = sum.checked_add(v)?;
             known += 1;
@@ -1022,11 +1070,12 @@ pub(super) fn write_review(
         1,
         0,
         format!(
-            "상세 {}행 / 표시된 미확정 {}셀 / 영향 {}행 / 원본 페이지 {}쪽",
+            "상세 {}행 / 표시된 미확정 {}셀 / 영향 {}행 / 원본 {}쪽 중 미확정 {}쪽",
             p.rows.len(),
             info.cell_count,
             info.row_count,
-            p.source_page_count
+            p.source_page_count,
+            p.unread_pages.len()
         ),
     )?;
     r.write_string(2,0,"노란색 빈칸은 원문 미확정이며 0원이 아닙니다. 역산값은 참고만; Excel 위치는 최초 저장 기준입니다.")?;
@@ -1149,10 +1198,10 @@ mod review_tests {
     use super::*;
     fn fixture() -> Parsed {
         serde_json::from_value(serde_json::json!({
-            "schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],
+            "schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"physical_pages":[{"page":1,"row_ids":["p1:row1","p1:row2"]}],
             "rows":[
-             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake1","date":"2032-05-01","merchant":"가상업체A","original_amount":1000,"billed_principal":1000,"fee":20,"billed_amount":1020,"confirmed_fields":["fee"]},
-             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake2","date":"2032-05-02","merchant":"가상업체B","original_amount":2000,"billed_principal":2000,"fee":null,"billed_amount":null,"field_issues":{"fee":["가상 수수료 미판독"]},"arithmetic_candidate_fields":["fee"]}],
+             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake1","physical_row_id":"p1:row1","date":"2032-05-01","merchant":"가상업체A","original_amount":1000,"billed_principal":1000,"fee":20,"billed_amount":1020,"confirmed_fields":["fee"]},
+             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake2","physical_row_id":"p1:row2","date":"2032-05-02","merchant":"가상업체B","original_amount":2000,"billed_principal":2000,"fee":null,"billed_amount":null,"field_issues":{"fee":["가상 수수료 미판독"]},"arithmetic_candidate_fields":["fee"]}],
             "checks":[{"name":"count","expected":2,"actual":2,"ok":true,"metric":"rows","page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","printed_control_verified":true},
               {"name":"fee","expected":30,"actual":null,"ok":false,"metric":"fee","page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","printed_control_verified":true,"candidate_scope_verified":true,"count_control_name":"count"},
               {"name":"principal","expected":3000,"actual":3000,"ok":true,"metric":"billed_principal","page":1}] })).unwrap()
@@ -1167,6 +1216,15 @@ mod review_tests {
         assert_eq!(*i.candidates.values().next().unwrap(), 10);
         assert_eq!(p.rows[1].fee, None);
         assert_eq!(confirmed_total(&p, "fee", &i), Some(20));
+    }
+    #[test]
+    fn missing_original_row_inventory_never_arithmetic_candidate() {
+        let mut p = fixture();
+        p.physical_pages.clear();
+        for r in &mut p.rows {
+            r.physical_row_id = None;
+        }
+        assert!(build_review(&p, &validate(&p)).candidates.is_empty());
     }
     #[test]
     fn multiple_unknown_and_scope_conflict_never_candidate() {
@@ -1232,6 +1290,56 @@ mod review_tests {
         p.rows[1].original_amount = p.rows[0].original_amount;
         let i = build_review(&p, &validate(&p));
         assert_eq!(confirmed_total(&p, "original_amount", &i), Some(2000));
+    }
+    #[test]
+    fn unread_page_is_not_a_legitimate_exclusion() {
+        let mut p = fixture();
+        p.source_page_count = 2;
+        p.unread_pages.push(Exclusion {
+            page: 2,
+            reason: "가상 인식 실패".into(),
+        });
+        let s = validate(&p);
+        assert!(!s.errors.is_empty());
+        assert_eq!(s.unread_pages, 1);
+        assert!(!full_page_scope(&p));
+        assert!(build_review(&p, &s).candidates.is_empty());
+        p.unread_pages.clear();
+        p.excluded_pages.push(Exclusion {
+            page: 2,
+            reason: "가상 안내 페이지".into(),
+        });
+        assert!(full_page_scope(&p));
+    }
+    #[test]
+    fn mandatory_row_proof_missing_is_not_normal() {
+        let mut p = fixture();
+        p.physical_required_pages = vec![1];
+        assert!(physical_evidence_errors(&p).is_empty());
+        p.physical_pages.clear();
+        for r in &mut p.rows {
+            r.physical_row_id = None;
+        }
+        assert!(!physical_evidence_errors(&p).is_empty());
+        assert!(build_review(&p, &validate(&p)).candidates.is_empty());
+    }
+    #[test]
+    fn independent_row_inventory_catches_postparser_drop_and_copy() {
+        let mut p = fixture();
+        p.rows[0].physical_row_id = Some("page1:row1".into());
+        p.rows[1].physical_row_id = Some("page1:row2".into());
+        p.physical_pages = vec![PhysicalPage {
+            page: 1,
+            row_ids: vec!["page1:row1".into(), "page1:row2".into()],
+        }];
+        assert!(physical_evidence_errors(&p).is_empty());
+        p.rows[1].physical_row_id = p.rows[0].physical_row_id.clone();
+        assert!(!physical_evidence_errors(&p).is_empty());
+        assert!(build_review(&p, &validate(&p)).candidates.is_empty());
+        p.rows.pop();
+        assert!(!physical_evidence_errors(&p).is_empty());
+        p.physical_pages.clear();
+        assert!(!physical_evidence_errors(&p).is_empty());
     }
     #[test]
     fn review_preserves_existing_file() {

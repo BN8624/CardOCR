@@ -90,6 +90,10 @@ def extract(page, engine):
     im=cv2.imdecode(np.fromfile(path,dtype='uint8'),cv2.IMREAD_GRAYSCALE)
     if im is None or im.shape!= (page['height'],page['width']):raise ValueError('삼성 원본 이미지의 크기가 일치하지 않습니다.')
     full,box,a,b,groups,slope=rectified(im)
+    from samsung_row_witness import separator_positions
+    separators=separator_positions(full,groups,box)
+    physical_separator_verified=bool(separators) and all(v['match'] for v in separators.values())
+    witness=[]
     crops=[]; dest=[]; meta={}; rows=[]; scale=im.shape[1]/1040
     def blank_optical_candidate(bbox,key):
         # Inverse-shear exact crop on unmodified source pixels. No thresholded
@@ -124,7 +128,7 @@ def extract(page, engine):
         left,y0,right,y1=bbox; cell=full[y0:y1,left:right].copy()
         if not cell.size:raise ValueError('삼성 상세표 칸이 잘렸습니다.')
         # A blank-date candidate only; ordinary missing dates remain blocked.
-        if key in ('date','principal','fee','balance','benefit_amount','points','benefit','installment','sale') and obj.get('group') in ('normal','inst') and blank_optical_candidate(bbox,key):
+        if ((key in ('date','principal','fee','balance','benefit_amount','points','benefit','installment','sale') and obj.get('group') in ('normal','inst')) or (key in ('fee','balance','points') and obj.get('group','').endswith('total'))) and blank_optical_candidate(bbox,key):
             obj[key]={'text':'','score':0,'ink':False,'_blank_candidate':True,'_blank_key':key}
             crops.append(cv2.cvtColor(cell,cv2.COLOR_GRAY2BGR));dest.append(obj[key])
             return
@@ -156,6 +160,10 @@ def extract(page, engine):
     add(meta,'header2',box(a+2,b-1,.529,.751))
     for group,(y0,y1) in groups:
         row={'group':group};rows.append(row)
+        if group in ('normal','inst'):
+            rid=f'{group}:{y0:.3f}:{y1:.3f}'
+            row['physical_row_id']=rid
+            witness.append({'physical_row_id':rid,'group':group})
         for key,x0,x1 in COLS:
             if group.endswith('total') and key not in ('merchant','principal','fee','balance','points'):continue
             add(row,key,box(y0+1.6,y1-1.2,x0,x1))
@@ -167,4 +175,4 @@ def extract(page, engine):
                 if not sx.strip():
                     dst.update(optical_blank_verified=True)
                     if key=='date':dst.update(blank_verified=True,blank_evidence='explicit_ancillary_section_visible_blank')
-    return {'meta':meta,'rows':rows}
+    return {'meta':meta,'rows':rows,'physical_row_witness':witness,'physical_separator_verified':physical_separator_verified,'separator_diagnostic':separators}

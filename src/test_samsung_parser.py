@@ -16,7 +16,15 @@ def demo():
         if row['group'] in ('normal','inst'):
             for k in ('principal','fee','balance','benefit_amount','benefit','points','installment','sale'):
                 row.setdefault(k,{'text':'','ink':False,'optical_blank_verified':True})
-    return {'pages':[{'page':1,'width':100,'height':150,'tokens':[],'samsung_grid':{'meta':cells(period='[일시불/할부 이용기간] 2031년 12월 09일-2032년 01월 08일'),'rows':body}}]}
+    witness=[]
+    for ix,row in enumerate(body):
+        if row['group'] in ('normal','inst'):
+            row['physical_row_id']=f'synthetic-row{ix}'
+            witness.append({'physical_row_id':row['physical_row_id'],'group':row['group']})
+        else:
+            for k in ('fee','balance','points'):
+                row.setdefault(k,{'text':'','ink':False,'optical_blank_verified':True})
+    return {'pages':[{'page':1,'width':100,'height':150,'tokens':[],'samsung_grid':{'meta':cells(period='[일시불/할부 이용기간] 2031년 12월 09일-2032년 01월 08일'),'rows':body,'physical_row_witness':witness,'physical_separator_verified':True}}]}
 class Tests(unittest.TestCase):
     def test_control(self):
         r=parse(demo());self.assertFalse(r['errors'],r['errors']);self.assertTrue(all(c['ok'] for c in r['checks']))

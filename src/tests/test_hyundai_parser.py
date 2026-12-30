@@ -42,7 +42,7 @@ class Hyundai(unittest.TestCase):
         r=parse({'verified_segments':[dict(start_page=1,statement_month='2031-04',transaction_year=2031,attestation=True)],'pages':[page(),page(2)]});self.assertEqual(len(r['rows']),10);self.assertTrue(any('중복' in s for s in r['errors']))
     def test_amount_text_not_id_or_approval(self):
         self.assertIsNone(number('5.678'));self.assertIsNone(number('(1,111)'))
-        self.assertEqual(_v({'primary':['5,678'],'secondary':[('5.678',.99)]},'number'),(5678,None))
+        v,issue=_v({'primary':['5,678'],'secondary':[('5.678',.99)]},'number');self.assertEqual(v,5678);self.assertTrue(issue)
         self.assertEqual(_v({'primary':['-101'],'secondary':[('101',1.)]},'number')[0],None)
     def test_unknown_page(self):
         p=page(2);p['tokens']=[];r=parse({'verified_segments':[dict(start_page=1,statement_month='2031-04',transaction_year=2031,attestation=True)],'pages':[page(),p]});self.assertIn('2쪽',','.join(r['errors']))

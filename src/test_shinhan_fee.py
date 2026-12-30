@@ -38,5 +38,5 @@ class Regression(unittest.TestCase):
   d=fake_fees()
   for t in d['pages'][0]['tokens']:
    if t['text']=='30':t['text']='31'
-  self.assertTrue(sh.parse(d)['errors'])
+  self.assertTrue(any('소계 원금' in e or '원금 불일치' in e for e in sh.parse(d)['errors']))
 if __name__=='__main__':unittest.main()

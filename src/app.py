@@ -103,7 +103,7 @@ class App:
                 if r.get("policy_date_rows",0):parts.append(f"원문에 날짜가 없는 부수항목 {r['policy_date_rows']}행의 이용일은 지정한 업무규칙으로 보완했습니다. 적요 출처를 확인하세요.")
                 if r.get("user_supplied_period_rows",0):parts.append("일부 이용일/청구월은 사용자가 직접 제공한 값입니다. 적요의 출처를 확인하세요.")
                 if r.get("review_saved"):
-                    parts.append(f"미확정 {r.get('review_unknown_cells',0)}칸 · {r.get('review_affected_rows',0)}행 · 역산 참고 {r.get('review_candidate_count',0)}건. 검토필요 탭에서 변환 당시 사유와 확정부분합을 확인하세요. 행·페이지 누락은 별도 표시됩니다. 정상 검산완료 파일이 아닙니다.")
+                    parts.append(f"미확정 {r.get('review_unknown_cells',0)}칸 · {r.get('review_affected_rows',0)}행 · 미확정 쪽 {r.get('unread_pages',0)}개 · 역산 참고 {r.get('review_candidate_count',0)}건. 검토필요 탭에서 변환 당시 사유와 확정부분합을 확인하세요. 행·페이지 누락은 별도 표시됩니다. 정상 검산완료 파일이 아닙니다.")
                 if r.get("status")=="미검증":parts.append("검산이 끝나지 않은 자료입니다. 정상 회계 자료로 사용하지 마세요.")
                 parts+=["확인: "+str(x) for x in errors[:25]]+["안내: "+str(x) for x in warnings[:15]]
                 if not output:parts.append("정상 결과를 저장하지 않았습니다.")

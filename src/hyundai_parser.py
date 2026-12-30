@@ -5,6 +5,7 @@ Summary counts exclude negative cancellations and separate discount rows in this
 layout; a mismatch blocks the normal workbook. Source rows are never de-duped
 by transaction values. Unknown format/overlap causes failure, not suppression.
 """
+from pipeline_errors import OCRFatalError
 import re, unicodedata
 from datetime import date
 from collections import Counter
@@ -39,13 +40,13 @@ def _v(c,kind,year=None):
     a,b=cv(p),cv(s);problem=None
     if a is not None and b is not None and a==b:return a,None
     if a is not None and b is not None:return None,'두 판독 불일치'
-    if b is not None and q>=.90 and not p.strip():return b,None
+    if b is not None and q>=.90 and not p.strip():return b,"한 판독만 유효(페이지 판독 공란)"
     if b is not None and q>=.90:return b,'한 판독만 유효'
     if a is not None:
         # Distinguish decimal ambiguity from an integer read: only accept a
-        # grouping-dot crop if the *independent* primary read unambiguously
-        # contains that exact thousands-separated won integer, sign included.
-        if kind!='date' and ',' in p and re.fullmatch(r'[+-]?\d{1,3}(?:\.\d{3})+',_key(s)) and _key(s).replace('.',',')==_key(p):return a,None
+        # grouping-dot crop as a review candidate if primary read
+        # contains that exact thousands-separated won integer, sign included; mark uncertainty.
+        if kind!='date' and ',' in p and re.fullmatch(r'[+-]?\d{1,3}(?:\.\d{3})+',_key(s)) and _key(s).replace('.',',')==_key(p):return a,'셀 재판독 점 구분자 모호(정수 원문 미확정)'
         return a,'셀 재판독 미확인'
     if b is not None:return b,'셀 재판독 낮은 확신'
     return None,'판독 불가'
@@ -53,7 +54,7 @@ def _v(c,kind,year=None):
 def _str(c):
     p,s,q=_cells(c)
     if p and s and _key(p)==_key(s):return s,''
-    if not p and s and q>=.93:return s,''
+    if not p and s and q>=.93:return s,'셀 재판독만 유효(페이지 판독 공란)'
     if s and q>=.87:return s,'두 문자열 불일치' if p else '낮은 문자 확신'
     return (p or s),'가맹점명 재확인 미완료'
 
@@ -208,6 +209,7 @@ def parse(doc):
                     en=make_engine(2)
                 bands=extract(pg,en)
             else:bands=_fallback(pg);bad(pp,'이미지 셀 재판독 불가')
+        except OCRFatalError:raise
         except Exception as e:
             bands=[];bad(pp,'셀 2차 판독 실패: '+type(e).__name__)
         if not bands:errs.append(f'{pp}쪽: 11열 격자 미확인');continue

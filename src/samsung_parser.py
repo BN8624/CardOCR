@@ -1,4 +1,5 @@
 """Samsung Korean fax-style statement. Only explicit evidence can confirm output."""
+from pipeline_errors import OCRFatalError
 import re
 import unicodedata
 from datetime import date,timedelta
@@ -81,7 +82,7 @@ def similar(s,k):
     s=fold(s);return bool(s) and (k in s or SequenceMatcher(None,s,k).ratio()>=.61)
 
 def parse(doc):
-    out=dict(issuer='SAMSUNG',layout='삼성카드 팩스형 이용내역 (일시불·할부·혜택)',rows=[],checks=[],warnings=[],errors=[],covered_pages=[],excluded_pages=[])
+    out=dict(issuer='SAMSUNG',layout='삼성카드 팩스형 이용내역 (일시불·할부·혜택)',rows=[],checks=[],warnings=[],errors=[],covered_pages=[],excluded_pages=[],physical_pages=[],physical_required_pages=[])
     engine=None; done_months=set()
     for pg in doc.get('pages',[]):
         n=pg['page'];base=f'{n}쪽';err=out['errors'];page_err_start=len(err);rows=[];grid=pg.get('samsung_grid')
@@ -91,8 +92,13 @@ def parse(doc):
                 from ocr_worker import make_engine
                 if engine is None:engine=make_engine(2)
                 grid=extract(pg,engine)
+            except OCRFatalError:raise
             except Exception as e:
                 err.append(f'{base}: 삼성 상세표의 칸과 인쇄 소계를 재판독할 수 없습니다.');continue
+        from samsung_row_witness import validate_witness
+        witness_ok=validate_witness(grid)
+        physical_ids=[v['physical_row_id'] for v in grid['physical_row_witness']] if witness_ok else None
+        if not witness_ok:err.append(f'{base}: 원본 독립 도트행 및 전경 문자 밴드와 추출 상세행 1:1 확인 실패.')
         try:gs=grid['rows'];p=period_of(pg,grid)
         except (ValueError,KeyError,TypeError):
             err.append(f'{base}: 페이지 구조 오류.');continue
@@ -104,7 +110,7 @@ def parse(doc):
         if month:done_months.add(month)
         period_end=explicit_installment_end(pg,grid,p)
         statement_scope=f'SAMSUNG:page:{n}'
-        group='normal'; subtotals={}; last=None
+        group='normal'; subtotals={}; subtotal_issues={}; subtotal_blank_confirmed={}; last=None
         for ix,r in enumerate(gs):
             where=f'{base} 표 {ix+1}행'
             name=r['group']; merchant=word(r,'merchant');benefit=word(r,'benefit')
@@ -139,6 +145,8 @@ def parse(doc):
                 if not target or not similar(merchant,target):err.append(f'{where}: 소계/총계 제목을 확인하지 못했습니다.')
                 if name in subtotals:err.append(f'{where}: 중복된 소계/총계.')
                 subtotals[name]={k:readnum(k) for k in ('principal','fee','balance','points')}
+                subtotal_issues[name]=set(issues)
+                subtotal_blank_confirmed[name]={k for k in ('fee','balance','points') if opt_blank(k)}
                 if subtotals[name]['principal'] is None:err.append(f'{where}: 인쇄 결제원금 합계가 비어 있습니다.')
                 if name=='normal_total':group='inst'
                 elif name=='inst_total':group='total'
@@ -195,6 +203,7 @@ def parse(doc):
                 installment_months=term,installment_round=step,type=typ,card=card or None,remaining=balance,benefit_amount=ben,benefit_type=benefit or None,
                 date_blank_eligible=discount_carry,date_blank_verified=date_blank_verified,
                 ancillary_nonbilling_verified=False,
+                physical_row_id=r.get('physical_row_id') if witness_ok else None,
                 field_issues=issues,confirmed_blank_fields=sorted(set(confirmed)),
                 linked_source=last['source'] if discount_carry and last else None,
                 date_blank_evidence='explicit_ancillary_section_visible_blank' if date_blank_verified else None,
@@ -208,18 +217,52 @@ def parse(doc):
         if group!='done' or set(subtotals)!={'normal_total','inst_total','total'}:
             err.append(f'{base}: 일시불·할부·최종 합계가 모두 끝나지 않았습니다.')
         # Independent printed monetary checks for each block and page; never solve unknown values from totals.
-        def check(desc,ex,av,metric=None):
-            ok=ex==av
+        def check(desc,ex,av,metric=None,known=True):
+            ok=known and av is not None and ex==av
             ci=dict(name=f'{base} {month or "?"} {desc}',expected=ex,actual=av,ok=ok,page=n,statement_month=month)
             if metric:ci['metric']=metric
             out['checks'].append(ci)
             if not ok:err.append(f'{base}: {desc} 차이.')
+        # Before using an ancillary row as nonbilling zero, require the same
+        # relation and parent equation that will be independently gated later.
+        provisional=set()
+        if len(err)==page_err_start:
+            for i,v in enumerate(rows):
+                if i==0 or v['type']!='혜택차감':continue
+                parent=rows[i-1]
+                exact_label=fold(v.get('benefit_type') or '') in {'청구할인','추가청구할인','청구할인추가'}
+                same=bool(parent['type']=='일시불' and parent['source']==v.get('linked_source') and parent.get('page')==v.get('page')
+                    and parent.get('statement_scope')==v.get('statement_scope') and parent.get('statement_month')==v.get('statement_month')
+                    and parent.get('card') and parent.get('card')==v.get('card') and parent.get('merchant') and parent.get('merchant')==v.get('merchant'))
+                numeric=all(v.get(k) is None for k in ('original_amount','billed_principal','fee','billed_amount','remaining','points')) and isinstance(v.get('benefit_amount'),int) and v['benefit_amount']<0
+                equation=(parent.get('original_amount') is not None and parent.get('billed_principal') is not None and parent['original_amount']+(parent.get('benefit_amount') or 0)+parent['_extra']==parent['billed_principal'])
+                if v.get('date_blank_verified') and not v.get('field_issues') and same and numeric and equation and exact_label:provisional.add(v['source'])
+        def strict_value(v,key):
+            if key in v.get('field_issues',{}):return None
+            val=v.get(key)
+            if isinstance(val,int) and not isinstance(val,bool):return val
+            if key in v.get('confirmed_blank_fields',[]):return 0
+            if v.get('source') in provisional and key in ('billed_principal','fee','remaining','points'):return 0
+            return None
         for scope,expected in subtotals.items():
             rr=[v for v in rows if scope=='total' or v['_group']+'_total'==scope]
             for k,outk in [('principal','billed_principal'),('fee','fee'),('balance','remaining'),('points','points')]:
-                actual=sum(v[outk] or 0 for v in rr)
-                if expected[k] is not None:check(scope+' '+k,expected[k],actual,outk if scope=='total' and outk in ('billed_principal','fee') else None)
-                elif actual:err.append(f'{base}: 상세 내역이 있는데 {scope} {k} 인쇄 합계가 없습니다.')
+                terms=[strict_value(v,outk) for v in rr]
+                actual=sum(terms) if all(x is not None for x in terms) else None
+                metric=outk if scope=='total' and outk in ('billed_principal','fee') else None
+                if expected[k] is not None:
+                    check(scope+' '+k,expected[k],actual,metric,known=outk not in subtotal_issues.get(scope,set()))
+                    if actual is None or outk in subtotal_issues.get(scope,set()):out['checks'][-1]['candidate_scope_verified']=False
+                elif k in subtotal_blank_confirmed.get(scope,set()) and actual==0:
+                    # Optional source column visibly blank and every row known
+                    # zero/blank: don't invent an independently printed 0.
+                    continue
+                else:
+                    # Preserve a missing printed total as unknown, even when
+                    # all currently observed rows sum to zero.
+                    check(scope+' '+k,expected[k],actual,metric,known=False)
+                    out['checks'][-1]['candidate_scope_verified']=False
+                    err.append(f'{base}: {scope} {k} 인쇄 합계 또는 상세 범위 공란 미확인.')
         for v in rows:
             if v['type']=='일시불' and v['original_amount'] is not None and v['billed_principal'] is not None:
                 if v['original_amount']+(v['benefit_amount'] or 0)+v['_extra']!=v['billed_principal']:
@@ -251,13 +294,24 @@ def parse(doc):
                 for k in ('date','type','merchant','card','benefit_amount'):
                     v['field_issues'].setdefault(k,[]).append(why)
 
+        if provisional and not all(v.get('ancillary_nonbilling_verified') for v in rows if v.get('source') in provisional):
+            for c in out['checks']:
+                if c.get('page')==n and ('normal_total' in c['name'] or ' total ' in c['name']):
+                    c['actual']=None;c['ok']=False;c['candidate_scope_verified']=False
         for v in rows:
             if v['date_blank_verified'] and not page_structure_verified:
                 v['date_blank_verified']=False
                 v['date_blank_evidence']=None
                 v['note']='직전 거래의 부속 혜택(동일 명세서 구조 검산 확인 필요)'
                 err.append(f"{v['source']}: 부속 혜택 날짜 공란의 구조 검산 확인 필요.")
-        out['rows'].extend(rows);out['covered_pages'].append(n)
+        if witness_ok:
+            # Keep the physical inventory independently of final Row creation.
+            # If a later parser stage loses/reorders a row the core still sees
+            # the original independent witness and rejects normal storage.
+            out['physical_pages'].append({'page':n,'row_ids':physical_ids})
+            if [v.get('physical_row_id') for v in rows]!=physical_ids:
+                err.append(f'{base}: 원본 물리행 witness와 최종 거래행 순서/개수 불일치.')
+        out['rows'].extend(rows);out['covered_pages'].append(n);out['physical_required_pages'].append(n)
     if not out['rows']:out['errors'].append('확정할 삼성 상세 행이 없습니다.')
     if not out['checks']:out['errors'].append('독립 인쇄 합계 대조가 없습니다.')
     out['errors']=list(dict.fromkeys(out['errors']))

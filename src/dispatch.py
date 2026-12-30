@@ -62,6 +62,12 @@ def parse_document(doc:dict, issuer:str="auto")->dict:
         if hyundai_compact.match(doc):module=hyundai_compact
         elif hyundai_billing.match(doc):module=hyundai_billing
     result=module.parse(doc)
+    if module.__name__=="nh_parser":
+        from nh_physical import add_physical_evidence
+        result=add_physical_evidence(doc,result)
+    if module.__name__=="hyundai_parser":
+        from hyundai_legacy_attach import attach
+        result=attach(doc,result)
     if not isinstance(result,dict):
         raise ValueError("서식 처리 결과를 확인할 수 없습니다.")
     if result.get("issuer")!=issuer:

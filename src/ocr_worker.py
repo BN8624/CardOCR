@@ -9,6 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 from model_setup import checked_paths
+from pipeline_errors import OCRFatalError
 
 
 _offline_guard_installed=False
@@ -38,6 +39,11 @@ def isolate_worker():
 
 
 def make_engine(threads=2):
+    try:return _make_engine(threads)
+    except OCRFatalError:raise
+    except Exception as exc:raise OCRFatalError("OCR 모델 또는 네트워크 격리 초기화 실패. 설치 및 오프라인 설정을 확인하세요.") from exc
+
+def _make_engine(threads=2):
     isolate_worker()
     from rapidocr import RapidOCR, LangRec, ModelType, OCRVersion
     from rapidocr.utils.download_file import DownloadFile
@@ -69,10 +75,15 @@ def recognize_crops(engine, bgr_crops):
     from rapidocr.ch_ppocr_rec import TextRecInput
     if not len(bgr_crops):
         return []
-    r=engine._load_rec_model()(TextRecInput(img=list(bgr_crops), return_word_box=False))
-    if r.txts is None or r.scores is None or len(r.txts)!=len(bgr_crops):
-        raise RuntimeError("칸 단위 판독 결과 수가 달라 중단합니다.")
-    return [(str(t),float(s)) for t,s in zip(r.txts,r.scores)]
+    try:r=engine._load_rec_model()(TextRecInput(img=list(bgr_crops), return_word_box=False))
+    except OCRFatalError:raise
+    except Exception as exc:raise OCRFatalError("OCR 칸 재판독 엔진 처리 실패. 결과를 저장하지 않습니다.") from exc
+    if r.txts is None or r.scores is None or len(r.txts)!=len(bgr_crops) or len(r.scores)!=len(bgr_crops):
+        raise OCRFatalError("OCR 칸 재판독 응답 형식 오류. 결과를 저장하지 않습니다.")
+    try:values=[(str(t),float(q)) for t,q in zip(r.txts,r.scores)]
+    except (ValueError,TypeError) as exc:raise OCRFatalError("OCR 칸 재판독 응답 형식 오류") from exc
+    if any(not math.isfinite(q) for _,q in values):raise OCRFatalError("OCR 칸 재판독 점수 형식 오류")
+    return values
 
 
 def write_json(path,obj):
@@ -124,11 +135,14 @@ def text_layer(page, bitmap, rendered_tokens):
     finally: tp.close()
 
 
-def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2):
+def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2, continue_unreadable_pages=False, verified_pdf_bytes=None):
     isolate_worker()  # Before native imports or file access.
+    trial_bytes=None
     if sys.platform=="win32":
-        from offline_windows import assert_trial_pdf
-        assert_trial_pdf(input_pdf)
+        from offline_windows import read_trial_pdf,verify_trial_bytes
+        trial_bytes=read_trial_pdf(input_pdf) if verified_pdf_bytes is None else verify_trial_bytes(input_pdf,verified_pdf_bytes)
+    elif verified_pdf_bytes is not None:
+        raise ValueError("가상 PDF 바이트 전용 경로는 Windows 시험용입니다.")
     import pypdfium2 as pdf
     import numpy as np
     import cv2
@@ -136,9 +150,11 @@ def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2)
     f=Path(input_pdf); out=Path(out)
     if f.resolve()==out.resolve(): raise ValueError("입력과 출력 위치가 같습니다.")
     if not 150<=dpi<=450:raise ValueError("해상도는 150~450 dpi여야 합니다.")
-    if f.stat().st_size>300*1024*1024:raise ValueError("300MB를 초과한 파일은 처리하지 않습니다.")
+    size=len(trial_bytes) if trial_bytes is not None else f.stat().st_size
+    if size>300*1024*1024:raise ValueError("300MB를 초과한 파일은 처리하지 않습니다.")
     engine=make_engine(threads)
-    with pdf.PdfDocument(str(f)) as doc:
+    # Windows: PDFium sees precisely the immutable, hash-verified trial bytes.
+    with pdf.PdfDocument(trial_bytes if trial_bytes is not None else str(f)) as doc:
         if not 1<=len(doc)<=200:raise ValueError("1~200쪽 PDF만 처리할 수 있습니다.")
         pages=[]
         for i in range(len(doc)):
@@ -155,13 +171,33 @@ def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2)
                         img.save(dst,format="PNG",compress_level=1)
                         detail["image_path"]=str(dst.resolve())
                     result=engine(cv2.cvtColor(np.asarray(img),cv2.COLOR_RGB2BGR))
-                    if result.boxes is None or not result.txts or result.scores is None or not len(result.boxes)==len(result.txts)==len(result.scores):
-                        raise ValueError(f"{i+1}쪽에서 판독한 글자가 없습니다.")
-                    tokens=[]
+                    text_count=0 if not result.txts else len(result.txts)
+                    boxes_count=0 if result.boxes is None else len(result.boxes)
+                    scores_count=0 if result.scores is None else len(result.scores)
+                    if text_count==boxes_count==scores_count==0:
+                        if not continue_unreadable_pages:
+                            raise ValueError(f"{i+1}쪽에서 판독한 글자가 없습니다.")
+                        detail.update(tokens=[],page_error="empty_ocr")
+                        pages.append(detail)
+                        print(f"page={i+1}/{len(doc)} unreadable=1",file=sys.stderr,flush=True)
+                        if page_json_dir:write_json(Path(page_json_dir)/f"p{i+1:03}.json",detail)
+                        continue
+                    if not (text_count>0 and boxes_count==text_count==scores_count):
+                        # Engine protocol failure is not an unreadable page.
+                        raise RuntimeError("OCR 판독 엔진 응답 형식 오류")
+                    tokens=[];invalid=False
                     for quad,t,s in zip(result.boxes,result.txts,result.scores):
                         x0,y0=quad.min(axis=0);x1,y1=quad.max(axis=0)
-                        if not math.isfinite(float(s)) or not str(t).strip() or x1<=x0 or y1<=y0: raise ValueError(f"{i+1}쪽 글자 위치/점수 오류")
+                        if not math.isfinite(float(s)) or not str(t).strip() or x1<=x0 or y1<=y0:
+                            if not continue_unreadable_pages:raise ValueError(f"{i+1}쪽 글자 위치/점수 오류")
+                            invalid=True;break
                         tokens.append({"text":str(t),"score":round(float(s),6),"box":[int(x0),int(y0),int(x1),int(y1)]})
+                    if invalid:
+                        detail.update(tokens=[],page_error="invalid_ocr")
+                        pages.append(detail)
+                        print(f"page={i+1}/{len(doc)} unreadable=1",file=sys.stderr,flush=True)
+                        if page_json_dir:write_json(Path(page_json_dir)/f"p{i+1:03}.json",detail)
+                        continue
                     exact=text_layer(page,bitmap,tokens)
                     if exact is not None: tokens=exact; detail["source"]="verified_text_layer"
                     detail["tokens"]=tokens

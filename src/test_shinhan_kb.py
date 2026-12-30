@@ -34,8 +34,14 @@ def synthetic_kb(suffix='[1/1]PAGE'):
     return p(ts)
 
 class Regression(unittest.TestCase):
+    def assert_sh_token_only(self,r):
+        # Synthetic token-only fixtures exercise field/period semantics,
+        # not positive physical raster proof; missing proof must remain an error.
+        self.assertEqual(r['physical_required_pages'],[1])
+        self.assertFalse(r.get('physical_pages'))
+        self.assertEqual(r['errors'],['1쪽 독립 원본 물리행 증거를 확인하지 못했습니다.'])
     def test_sh_positive(self):
-        r=sh(synthetic_sh());self.assertEqual(r['errors'],[]);self.assertEqual(r['rows'][0]['original_amount'],600)
+        r=sh(synthetic_sh());self.assert_sh_token_only(r);self.assertEqual(r['rows'][0]['original_amount'],600)
         self.assertEqual(r['rows'][0]['billed_amount'],205);self.assertEqual(r['rows'][1]['original_amount'],None)
         self.assertEqual(r['rows'][0]['statement_month'],'2032-05')
     def test_outside_shinhan_window(self):
@@ -47,19 +53,19 @@ class Regression(unittest.TestCase):
         d=synthetic_sh()
         for t in d['pages'][0]['tokens']:
             if t['text']=='32.05.01':t['text']='32.03.01'
-        self.assertFalse(sh(d)['errors'])
+        self.assert_sh_token_only(sh(d))
     def test_unreasonably_wide_period(self):
         d=synthetic_kb()
         d['pages'][0]['tokens'][0]['text']='일시불·할부 2031.04.20~2032.05.19'
         self.assertTrue(kb(d)['errors'])
     def test_missing_date_never_zero(self):
         d=synthetic_sh();d['pages'][0]['tokens']=[t for t in d['pages'][0]['tokens'] if t['text']!='32.05.01']
-        self.assertTrue(sh(d)['errors'])
+        self.assertTrue(any('물리행 증거를 확인하지 못했습니다' not in e for e in sh(d)['errors']))
     def test_bad_invalid_amount(self):
         d=synthetic_sh()
         for t in d['pages'][0]['tokens']:
             if t['text']=='200':t['text']='20O'
-        self.assertTrue(sh(d)['errors'])
+        self.assertTrue(any('물리행 증거를 확인하지 못했습니다' not in e for e in sh(d)['errors']))
     def test_entire_duplicate_page_is_quarantined(self):
         d=synthetic_sh();second=deepcopy(d['pages'][0]);second['page']=2;d['pages'].append(second)
         r=sh(d);self.assertEqual(len(r['rows']),4);self.assertTrue(any('중복 원본' in e for e in r['errors']))
@@ -70,12 +76,12 @@ class Regression(unittest.TestCase):
             elif t['text']=='305원':t['text']='205원'
             elif t['text']=='300':t['text']='200'
         d['pages'][0]['tokens'].extend(row([(.38,'-100'),(.65,'취소')],.165))
-        r=sh(d);self.assertEqual(r['errors'],[]);self.assertTrue(r['rows'][1]['cancel']);self.assertEqual(r['rows'][1]['billed_amount'],0)
+        r=sh(d);self.assert_sh_token_only(r);self.assertTrue(r['rows'][1]['cancel']);self.assertEqual(r['rows'][1]['billed_amount'],0)
     def test_page_totals_are_not_enough(self):
         d=synthetic_sh()
         for t in d['pages'][0]['tokens']:
             if t['text']=='305원':t['text']='306원'
-        self.assertTrue(sh(d)['errors'])
+        self.assertTrue(any('물리행 증거를 확인하지 못했습니다' not in e for e in sh(d)['errors']))
     def test_kb_month(self):
         r=kb(synthetic_kb());self.assertEqual(r['errors'],[]);self.assertEqual(len(r['rows']),2)
         self.assertEqual(r['rows'][1]['date'],'2032-05-01')
