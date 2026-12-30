@@ -1,0 +1,7 @@
+# Tested on 64-bit CPython 3.12. CPU wheels only. See setup notes.
+rapidocr==3.10.1
+onnxruntime==1.32.0
+numpy==2.3.5
+opencv-python-headless==5.1.0.95
+pypdfium2==5.13.0
+Pillow==13.0.0

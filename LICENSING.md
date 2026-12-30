@@ -1,0 +1,2 @@
+# Licensing
+The Rust crate declares Apache-2.0 in `src/core/Cargo.toml`; the corresponding license text is in `src/core/LICENSE`. Other application-source licensing is not newly granted by this export; consult the repository owner. Third-party dependencies and OCR model notices are retained in `src/licenses/`. The model artifacts and compiled binaries are not included in the public repository. Download the two pinned OCR models independently during explicit setup, before opening any data. Do not use training or evaluation data without its applicable license.

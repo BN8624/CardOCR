@@ -1,0 +1,2 @@
+# OCR models (not tracked)
+Run the explicit `python src/model_setup.py` step before opening any documents. The program downloads only two official RapidAI model artifacts with pinned SHA-256 and checks them before use. See `src/licenses/CardOCR-MODELS.txt` and `src/model_setup.py` for origin, model names and hashes. The inference path does not fetch models. Keep actual inputs out of this source tree.

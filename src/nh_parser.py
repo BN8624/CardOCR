@@ -1,0 +1,374 @@
+"""농협 카드 명세서 국문 상세표 파서. 원문에 없는 날짜·금액을 합계로 역산하지 않는다."""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date as Date
+from statistics import median
+import re
+import unicodedata
+
+
+def folded(value):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value)))
+
+
+def amount(text):
+    """Read one signed whole-won amount; strict format, excluding OCR guessed digits."""
+    raw = unicodedata.normalize("NFKC", str(text))
+    # Two numeric boxes concatenated on one baseline must not become one amount.
+    if re.search(r'\d\s+\d',raw):return None
+    s = folded(raw).replace("−", "-").replace("–", "-")
+    if not s:
+        return None
+    if s.endswith("원"):
+        s = s[:-1]
+    if re.fullmatch(r"\(\d[\d,]*\)", s):
+        s = "-" + s[1:-1]
+    if not re.fullmatch(r"[+\-]?(?:0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)", s):
+        return None
+    return int(s.replace(",", ""))
+
+
+def iso_date(text):
+    s = folded(text)
+    m = re.fullmatch(r"((?:19|20)?\d\d)[.\-/년](\d{1,2})[.\-/월](\d{1,2})(?:일|\.)?", s)
+    if not m:
+        return None
+    y,mo,d = map(int,m.groups())
+    if len(m[1]) == 2:
+        y += 2000
+    try:
+        return Date(y,mo,d).isoformat()
+    except ValueError:
+        return None
+
+
+def baseline_lines(tokens):
+    """Join boxes in the same printed line via relative height and intersection."""
+    out=[]
+    for t in sorted(tokens, key=lambda a:(a["y"], a["x"])):
+        best = None
+        for g in reversed(out):
+            if t["y"] - g[0] > max(0.025, 1.5*t["h"]):
+                break
+            if abs(t["y"]-g[0]) <= 0.6 * max(0.003, min(g[1], t["h"])):
+                best=g
+                break
+        if best is None:
+            out.append([t["y"], t["h"],[t]])
+        else:
+            best[2].append(t)
+            best[0] = median(x["y"] for x in best[2])
+            best[1] = median(x["h"] for x in best[2])
+    return [sorted(g[2], key=lambda t:t["x"]) for g in sorted(out,key=lambda g:g[0])]
+
+
+def normalize(pg):
+    w,h = pg["width"], pg["height"]
+    result=[]
+    for token in pg.get("tokens",[]):
+        box = token.get("box",[])
+        if len(box)!=4 or not token.get("text","").strip():
+            continue
+        a,b,c,d = box
+        if c < a or d < b:
+            continue
+        result.append(dict(s=str(token["text"]).strip(),x=(a+c)/(2*w),y=(b+d)/(2*h),left=a/w,
+                           right=c/w,h=(d-b)/h,top=b/h,bottom=d/h,score=float(token.get("score",0))))
+    return result
+
+# 기준은 거래값이 아닌 확인된 서식의 인쇄 열 위치. 실제 페이지의 머리글로 이동/크기를 보정.
+_HEADERS={"가맹점명":.235,"이용금액":.415,"원금":.633,"수수료":.716,"구분":.772,"결제후잔액":.896}
+_BOUNDS=[.047,.104,.364,.463,.547,.584,.685,.746,.802,.850,.95]
+_KEYS=['day','merchant','original','benefit','install','principal','fee','kind','points','remaining']
+
+
+def alignment(tok):
+    pts=[(_HEADERS[folded(t['s'])], t['x']) for t in tok if t['y']<.16 and folded(t['s']) in _HEADERS]
+    if len({p[0] for p in pts})<3:return None
+    slopes=[(y-v)/(x-u) for x,y in pts for u,v in pts if x-u>.12]
+    if not slopes:return None
+    scale=median(slopes); offset=median(b-scale*a for a,b in pts)
+    if not .75<scale<1.25 or max(abs(b-offset-scale*a) for a,b in pts)>.027:return None
+    return [offset+scale*x for x in _BOUNDS]
+
+
+def joined(line):return ''.join(folded(t['s']) for t in line)
+
+
+def split_left(text):
+    # A space between date and merchant is not guaranteed in PP-OCR output.
+    m=re.match(r'^\s*(\d{1,2}\s*[/.-]\s*\d{2})(?![/.-]\d{1,2})(.*)$',text.strip())
+    if m:return m.group(1),m.group(2).strip()
+    return '',text.strip()
+
+
+def date_in_statement(text,month,period,inst):
+    full=iso_date(text)
+    if full:
+        if period and (full>period[1] or (not inst and full<period[0])):return None
+        return full
+    m=re.fullmatch(r'(\d{1,2})[/.-](\d{1,2})',folded(text))
+    if not m or not month or not period:return None
+    end=Date.fromisoformat(period[1])
+    mo,dy=map(int,m.groups())
+    # Monthly statements carry MM/DD. Only the nearest nonfuture year can be justified
+    # within a single yearly issuance cycle. A long installment is not assumed current-year.
+    if inst and max(inst)>12:return None
+    yy=end.year-int((mo,dy)>(end.month,end.day))
+    try:
+        candidate=Date(yy,mo,dy).isoformat()
+        if candidate>period[1] or (not inst and candidate<period[0]):return None
+        return candidate
+    except ValueError:return None
+
+
+def cover_data(tok):
+    titles=[t for t in tok if t['y']<.23 and '이용대금명세서' in folded(t['s'])]
+    if not titles:return None
+    m=re.search(r'(\d{1,2})월',folded(titles[0]['s']))
+    ds=[re.search(r'결제일[:：]?(20\d\d)년(\d{1,2})월(\d{1,2})일',folded(t['s'])) for t in tok]
+    ds=[d for d in ds if d]
+    month=None
+    if m and len(ds)==1 and int(m[1])==int(ds[0][2]):
+        try:month=Date(*map(int,ds[0].groups())).strftime('%Y-%m')
+        except ValueError:pass
+    a=[t for t in tok if '입금하실금액' in folded(t['s'])]
+    exp=None
+    if len(a)==1:
+        a=a[0];cand=[t for t in tok if 0<t['y']-a['y']<.09 and abs(t['x']-a['x'])<.09 and amount(t['s']) is not None]
+        if cand:exp=amount(min(cand,key=lambda t:t['y'])['s'])
+    return month,exp
+
+
+def period_on_page(tok):
+    rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
+    for t in tok:
+        if t['y']<.2 and '이용기간' in folded(t['s']):
+            m=re.search(rg,folded(t['s']))
+            if m:
+                try:return [Date(*map(int,m.groups()[:3])).isoformat(), Date(*map(int,m.groups()[3:])).isoformat()]
+                except ValueError:return None
+    return None
+
+
+def generic(line,bounds):
+    res={k:'' for k in _KEYS}
+    for t in line:
+        if t['right']<bounds[0] or t['left']>bounds[-1]:continue
+        if t['left'] < bounds[1]-.008 and t['x']<bounds[2]:
+            d,mer=split_left(t['s'])
+            if d:res['day']=d
+            elif t['x']<bounds[1]:res['day']=(res['day']+' '+t['s']).strip();continue
+            if mer:res['merchant']=(res['merchant']+' '+mer).strip()
+            continue
+        for j,(lo,hi) in enumerate(zip(bounds,bounds[1:])):
+            if lo<=t['x']<hi:
+                k=_KEYS[j];res[k]=(res[k]+' '+t['s']).strip();break
+    return res
+
+
+def summary(line):
+    # OCR can place a label and value in a single box. Only exact label or labelled
+    # subtotal at left counts; merchant names containing 합계 are never footers.
+    l=''.join(folded(t['s']) for t in line if t['left']<.28 and t['x']<.37)
+    if re.match(r'^소계(?:\(|:|$)',l):return 'subtotal'
+    if l in ('합계','총합계'):return 'total'
+    return None
+
+
+def parse(doc):
+    out=dict(issuer='NH',layout='농협 이용대금명세서·당월 결제하실 금액 상세표',rows=[],checks=[],errors=[],
+             warnings=[],covered_pages=[],excluded_pages=[])
+    errors=out['errors'];checks=out['checks']
+    def issue(row,field,reason):
+        items=row.setdefault('field_issues',{}).setdefault(field,[])
+        if reason not in items:items.append(reason)
+        if field in ('billed_principal','fee'):
+            d=row['field_issues'].setdefault('billed_amount',[])
+            if '원금 또는 수수료 미확정' not in d:d.append('원금 또는 수수료 미확정')
+        if field in ('original_amount','billed_principal'):
+            d=row['field_issues'].setdefault('cancel',[])
+            if '이용액 또는 원금 부호 미확정' not in d:d.append('이용액 또는 원금 부호 미확정')
+    active=None; rereader=None; seen_months=set(); seen_account=None
+    def ck(name,expect,got,**scope):
+        # Even an incomplete comparison belongs in the review workbook.
+        # Missing printed total or contribution is None, never 0 or a passed check.
+        ok=expect is not None and got is not None and expect==got
+        checks.append(dict(name=name,expected=expect,actual=got,ok=ok,**scope))
+        if expect is None or got is None:errors.append(f'{name}: 원문 또는 내역 금액을 읽지 못했습니다.')
+        elif not ok:errors.append(f'{name} 불일치')
+    def close():
+        if active is None:return
+        mo=active['month'] or '청구월 미확인';rr=active['rows']
+        if active['footer_total'] is None or active['footer_seen']!=list(range(1,(active['footer_total'] or 0)+1)):
+            errors.append(f'{mo} 발행 쪽번호/전체 쪽수를 연속 확인하지 못했습니다.')
+        if not rr:errors.append(f'{mo} 이용 상세행 없음')
+        if active['total'] is None:errors.append(f'{mo} 마지막 상세 합계를 찾지 못했습니다.')
+        else:
+            for key,nm,i in [('billed_principal','당월 원금',0),('fee','당월 수수료',1)]:
+                got=sum(r[key] for r in rr) if all(r[key] is not None for r in rr) else None
+                ck(mo+' '+nm,active['total'][i],got,metric=key,statement_month=active['month'])
+        got=sum(r['billed_amount'] for r in rr) if all(r['billed_amount'] is not None for r in rr) else None
+        ck(mo+' 표지 청구액',active['cover'],got,metric='billed_amount',statement_month=active['month'])
+    for pg in doc.get('pages',[]):
+        n=pg['page'];tok=normalize(pg);lines=baseline_lines(tok)
+        footer=[]
+        for t in tok:
+            if t['y']>.90:
+                footer.extend((int(a),int(b)) for a,b in re.findall(r'\[(\d{1,3})/(\d{1,3})\]PAGE',folded(t['s']).upper()))
+        foot=footer[0] if len(footer)==1 and 1<=footer[0][0]<=footer[0][1] else None
+        cov=cover_data(tok)
+        if cov is not None:
+            close();active=dict(month=cov[0],cover=cov[1],rows=[],period=None,total=None,split=0,footer_total=foot[1] if foot else None,footer_seen=[foot[0]] if foot else [])
+            if not any(('농협' in folded(t['s']) or 'NH' in folded(t['s']).upper()) for t in tok if t['y']<.17):errors.append(f'{n}쪽: 농협 표지 로고를 확인하지 못했습니다.')
+            if cov[0]:
+                if cov[0] in seen_months:errors.append(f'{n}쪽: 같은 청구월의 명세서가 두 번 나타났습니다. 카드·계좌별 원본을 분리하세요.')
+                seen_months.add(cov[0])
+            account=[]
+            for t in tok:
+                if '결제계좌' not in folded(t['s']):continue
+                account+=re.findall(r'\d{2,}[＊*●•]{2,}\d{2,}',folded(t['s']))
+            if len(account)==1:
+                if seen_account is not None and seen_account!=account[0]:
+                    errors.append(f'{n}쪽: 명세서 표지 사이에 결제계좌 표시가 다릅니다.')
+                seen_account=account[0]
+            if not cov[0]:errors.append(f'{n}쪽: 발행월과 결제일 불일치 또는 판독 실패')
+            out['excluded_pages'].append(dict(page=n,reason='표지(월·청구액 대조에 사용)'));continue
+        bounds=alignment(tok)
+        if not bounds:
+            errors.append(f'{n}쪽: 농협 상세 표 머리글/열 위치를 확인하지 못했습니다.');continue
+        if active is None:
+            errors.append(f'{n}쪽: 앞선 명세서 표지가 없습니다.');continue
+        if foot and foot[1]==active['footer_total']:active['footer_seen'].append(foot[0])
+        else:errors.append(f'{n}쪽: 인쇄된 쪽번호/전체 쪽수를 확인하지 못했습니다.')
+        if active['total'] is not None:
+            errors.append(f'{n}쪽: 합계가 끝난 명세서 뒤에 추가 상세 페이지가 있습니다.')
+        period=period_on_page(tok)
+        if period:
+            if active['period'] and active['period']!=period:errors.append(f'{n}쪽: 상세 기간이 앞쪽과 다릅니다.')
+            active['period']=period
+            if active['month']:
+                yd,md=map(int,active['month'].split('-'));ye,me,_=map(int,period[1].split('-'))
+                if not 0 <= (yd-ye)*12+md-me <= 1 or period[0]>period[1]:errors.append(f'{n}쪽: 표지 청구월과 상세 이용기간이 맞지 않습니다.')
+        hdr=max(t['bottom'] for t in tok if folded(t['s']) in _HEADERS and t['y']<.16)
+        found=0;done=False;info=[];end_table=.947
+        for line in lines:
+            y=median(t['y'] for t in line)
+            if y<hdr-.001 or done:continue
+            typ=summary(line);cells=generic(line,bounds)
+            if typ:
+                end_table=min(end_table,y-.006)
+                pval,fval=amount(cells['principal']),amount(cells['fee'])
+                if typ=='subtotal':
+                    segment=active['rows'][active['split']:]
+                    for key,nm,z in [('billed_principal','소계 원금',pval),('fee','소계 수수료',fval)]:
+                        got=sum(r[key] for r in segment) if all(r[key] is not None for r in segment) else None
+                        ck(f'{n}쪽 {nm}',z,got)
+                    active['split']=len(active['rows'])
+                else:
+                    if active['total'] is not None:errors.append(f'{n}쪽 중복 합계')
+                    active['total']=(pval,fval);done=True
+                continue
+            if y>.947:continue
+            if not cells['day'] and not (cells['merchant'] and (cells['original'] or cells['principal'])):
+                if any(amount(cells[k]) is not None for k in ['original','principal','fee']):
+                    errors.append(f'{n}쪽: 날짜 없는 금액행')
+                continue
+            required=('merchant','principal','fee')
+            missing=[k for k in required if not cells[k]]
+            if missing:errors.append(f'{n}쪽 {found+1}행: 상세 칸 누락')
+            inst=None; instr=folded(cells['install'])
+            if instr:
+                # A stray closing parenthesis can be the tail of the previous 혜택 column;
+                # it is safe to split only when both pieces are separately evidenced.
+                if instr.startswith(')') and cells['benefit'].endswith(')'):instr=instr[1:]
+                m=re.fullmatch(r'(\d{1,2})/(\d{1,2})',instr)
+                if m and 0<int(m[2])<=int(m[1])<=99:inst=tuple(map(int,m.groups()))
+                else:errors.append(f'{n}쪽 {found+1}행: 할부개월/회차 판독 실패')
+            day=date_in_statement(cells['day'],active['month'],active['period'],inst)
+            if not day:errors.append(f'{n}쪽 {found+1}행: 이용일 미확인')
+            op,pr,fe=map(amount,[cells['original'],cells['principal'],cells['fee']])
+            if op is None and not (not cells['original'] and '면제' in cells['merchant'] and (pr,fe)==(0,0)):
+                errors.append(f'{n}쪽 {found+1}행: 이용금액 판독 실패')
+            if pr is None or fe is None:errors.append(f'{n}쪽 {found+1}행: 원금/수수료 판독 실패')
+            if not cells['merchant']:errors.append(f'{n}쪽 {found+1}행: 가맹점명 판독 실패')
+            if not inst and not instr and op is not None and pr is not None and op!=pr and not ('면제' in cells['merchant'] or cells['benefit']):
+                errors.append(f'{n}쪽 {found+1}행: 일시불 이용금액/원금 차이의 근거 없음')
+            if inst and op is not None and pr is not None and (abs(pr)>abs(op) or (op*pr)<0):
+                errors.append(f'{n}쪽 {found+1}행: 할부 이용금액과 당월 원금이 양립하지 않습니다.')
+            neg=any(v is not None and v<0 for v in (op,pr)) or '취소' in cells['kind']
+            row=dict(page=n,statement_month=active['month'],date=day,merchant=cells['merchant'],
+                     original_amount=op,billed_principal=pr,fee=fe,billed_amount=pr+fe if pr is not None and fe is not None else None,
+                     installment=f'{inst[0]}/{inst[1]}' if inst else None,installment_months=inst[0] if inst else None,
+                     installment_round=inst[1] if inst else None,remaining=amount(cells['remaining']),
+                     note=cells['benefit'] or None,cancel='취소' if neg else None,type='취소' if neg else '할부' if inst else '이용',card=None,
+                     source=f'{n}쪽 {found+1}행')
+            row['field_issues']={};row['confirmed_blank_fields']=[]
+            if not day:issue(row,'date','인쇄 이용일 또는 연도/이용기간 미확정')
+            if not active['month']:issue(row,'statement_month','표지 청구월 미확정')
+            if not cells['merchant']:issue(row,'merchant','가맹점명 누락')
+            for k,v in [('original_amount',op),('billed_principal',pr),('fee',fe)]:
+                if v is None:issue(row,k,'원문 금액 누락 또는 숫자 형식 판독 불가')
+            if instr and inst is None:
+                issue(row,'installment_months','할부개월/회차 판독 실패')
+                issue(row,'installment_round','할부개월/회차 판독 실패')
+            if cells['remaining'] and row['remaining'] is None:issue(row,'remaining','결제 후 잔액 판독 실패')
+            if not inst and not instr and op is not None and pr is not None and op!=pr and not ('면제' in cells['merchant'] or cells['benefit']):
+                issue(row,'original_amount','일시불 이용액/원금 관계 불일치');issue(row,'billed_principal','일시불 이용액/원금 관계 불일치')
+            if inst and op is not None and pr is not None and (abs(pr)>abs(op) or (op*pr)<0):
+                issue(row,'original_amount','할부 이용액/원금 관계 불일치');issue(row,'billed_principal','할부 이용액/원금 관계 불일치')
+            info.append((y,line[0],cells))
+            out['rows'].append(row);active['rows'].append(row);found+=1
+        if pg.get('image_path') and pg.get('source')!='verified_text_layer' and info:
+            try:
+                from ocr_worker import make_engine
+                from nh_refine import measure
+                if rereader is None:rereader=make_engine(1)
+                extra=measure(pg,info,bounds,hdr,end_table,rereader)
+                recent=out['rows'][-found:]
+                ck(f'{n}쪽 인쇄 날짜행 수',extra['printed_rows'],len(recent),metric='rows',page=n)
+                if len(extra['centers'])==len(info) and any(abs(y-v[0])>.0065 for y,v in zip(extra['centers'], info)):
+                    errors.append(f'{n}쪽: 읽은 거래행과 인쇄 날짜행의 위치가 다릅니다.')
+                if len(extra['readings'])!=len(recent):
+                    errors.append(f'{n}쪽: 원본 재판독 행 수 불일치')
+                    for r in recent:
+                        for k in ('date','merchant','original_amount','billed_principal','fee'):issue(r,k,'재판독 행 대응 불확실')
+                for idx,(r,e,(_,left,c)) in enumerate(zip(recent,extra['readings'],info),1):
+                    first=c['merchant']
+                    second,score=e.get('merchant',('',0))
+                    third,third_score=e.get('third_merchant',('',0))
+                    def compared(st):return folded(st).casefold()
+                    a,b,t=map(compared,(first,second,third))
+                    if a and a==b:pass
+                    elif t and t==a:pass
+                    elif t and t==b:r['merchant']=second
+                    else:
+                        errors.append(f'{n}쪽 {idx}행: 가맹점 재판독 결과 불일치');issue(r,'merchant','가맹점 재판독 불일치')
+                    if max(float(left['score']),float(score),float(third_score))<.80:
+                        errors.append(f'{n}쪽 {idx}행: 가맹점 문자 판독 점수 부족');issue(r,'merchant','가맹점 저신뢰')
+                    d,ds=e.get('day',('',0))
+                    if not d or date_in_statement(d,active['month'],active['period'],tuple(map(int,r['installment'].split('/'))) if r['installment'] else None)!=r['date']:
+                        errors.append(f'{n}쪽 {idx}행: 이용일 재판독 결과 불일치');issue(r,'date','이용일 재판독 불일치')
+                    for field,key in [('original','original_amount'),('principal','billed_principal'),('fee','fee')]:
+                        reread,confidence=e.get(field,('',0))
+                        # Blank original may be a documented waived charge; never infer a zero.
+                        if r[key] is None and field=='original' and not c['original']:continue
+                        if not reread or confidence<.75 or amount(reread)!=r[key]:
+                            errors.append(f'{n}쪽 {idx}행: {field} 금액 독립 재판독 불일치/저신뢰')
+                            reason='금액 재판독 누락' if not reread else '금액 재판독 숫자 형식 불가' if amount(reread) is None else '금액 재판독 저신뢰' if confidence<.75 else '금액 재판독 값 불일치'
+                            issue(r,key,reason)
+            except (ImportError,RuntimeError,ValueError,OSError,KeyError) as exc:
+                errors.append(f'{n}쪽: 원본 인쇄행/가맹점 재판독을 완료하지 못했습니다.')
+                for r in out['rows'][-found:]:
+                    for k in ('date','merchant','original_amount','billed_principal','fee'):issue(r,k,'재판독 미완료')
+        elif pg.get('source')=='ocr':
+            errors.append(f'{n}쪽: 인쇄 원본 이미지가 없어 독립 재판독을 못했습니다.')
+            if found:
+                for r in out['rows'][-found:]:
+                    for k in ('date','merchant','original_amount','billed_principal','fee'):issue(r,k,'원본 이미지 재판독 불가')
+        if not found:errors.append(f'{n}쪽: 확인 가능한 상세행 없음')
+        out['covered_pages'].append(n)
+    close()
+    if not out['rows']:errors.append('확인된 농협 상세내역 없음')
+    return out

@@ -1,0 +1,22 @@
+# CardOCR · 카드명세서 OCR → Excel
+
+스캔 PDF를 로컬 CPU OCR로 판독하고 카드사별 서식 파서와 Rust 검산으로 Excel을 만드는 개발용 독립 프로토타입입니다. **실제 회계 업무 사용 보류**, Windows 실환경 및 네이티브 송신 차단은 아직 검증되지 않았으며 Windows에서 동봉된 가상 시험 PDF만 허용합니다. 공개 소스에는 실제 금융문서, OCR 캐시, 결과 파일, 모델 파일 또는 빌드 실행 파일을 포함하지 않습니다.
+
+## 준비 및 개발 시험
+- Windows x64: Python 3.12 x64, 공식 Rust stable toolchain 및 해당 C++ 빌드 도구 설치 후 `build_core_windows.cmd` → `setup_windows.cmd` → 인터넷 연결을 끈 상태에서 `Start.cmd`. 실제 원본을 열지 말고 초기 설치하세요. 이 소스에는 EXE와 ONNX 모델을 동봉하지 않습니다.
+- Linux: Python 3.12 및 libseccomp2, Rust stable. 의존성은 `src/requirements-linux-cp312.lock` / `src/requirements-win312.lock`에 해시 고정. `python src/model_setup.py`로 공개 모델 2개를 미리 다운로드·해시 검증한 뒤 `cargo build --manifest-path src/core/Cargo.toml --release --locked`. `src/OCR_SETUP.md` 참고.
+- Linux CLI 예시(합성만): `python src/offline_linux.py src/convert.py src/synthetic/synthetic_ok.pdf synthetic_result.xlsx --review --core src/core/target/release/cardocr-core`. `--review`를 생략하면 엄격 정상 저장만 허용합니다.
+- 동봉 가상 원본 `synthetic_ok.pdf` 정상2행, `synthetic_bad_total.pdf` 1원 불일치, `synthetic_fee_policy.pdf` 무일자 연회비를 포함한4행. 실패 시 자동 정상 저장 금지; `--review`는 `_검토필요.xlsx`로만 저장합니다. 결과는 원본과 별도 폴더에 저장하세요.
+- Windows Sandbox 관련 스크립트는 **검증된 빌드 릴리스 패키지용**입니다. 소스 체크아웃에서 바로 실행할 수 없고 실제 Windows 동작도 미검증입니다. 원본 공개 저장소 업로드 금지.
+
+## 구조
+- PDFium raster → RapidOCR 한국어 PP-OCRv5 ONNX CPU → 카드사별 파서 (`src/`) → Rust `src/core/` 독립 검산·Excel. 농협·신한·현대·삼성 특정 서식이 현재 개발 범위이고 기존 KB 코드는 보존되어 있습니다. 모든 발급 서식을 지원한다는 뜻이 아닙니다.
+- 원문 날짜/월·페이지·행·금액·원금/수수료·청구액·할부/취소·중복 구분. 원본 날짜 없는 명시 연회비 등 부수항목만 동일 명세서의 인쇄 이용기간 말일, 없으면 동일 명세서/카드의 확인된 이용일 최댓값 사용. 원문 날짜가 읽히지 않은 일반 거래는 임의 대체하지 않습니다.
+- 불확실한 숫자는 0이 아닙니다. 확인된 값은 보존, 미판독 칸은 실제 빈 셀과 노란 표시, 원본 행·페이지·사유·인쇄 총계 판독 후보·확정부분합·차액은 별도 `검토필요` 탭. 단일 역산 참고는 독립 입증된 동일 범위/건수/원문 총계/다른 값에서만 별도 표시하며 메인에 채우지 않습니다.
+- 합계나 여러 모델이 같은 값을 낸다는 사실은 정답을 보장하지 않습니다. 물리 행 검출, 미판독 구간에 따른 후속 페이지 보존 및 서식별 안전 대조 연구는 계속 필요한 영역입니다. 확인되지 않은 행이나 날짜를 창작하지 않습니다.
+
+## 개발 회귀
+합성 전용 Python `unittest` 및 Rust `cargo test --locked` 사용. 실제 명세서는 테스트 fixture로 만들거나 이 저장소에 커밋하지 마세요. 로컬 OCR 처리는 네이티브 격리 설치가 성공해야 하며, 설치·모델·보안 실패는 결과 오류로 취급합니다.
+
+## 보안과 모델
+`ORT_DISABLE_TELEMETRY=1`은 사전 설정하고 네트워크 차단 보호를 별도로 적용합니다. Windows 연결 상태 확인이나 Python 요청 차단만으로 네이티브 모든 통신이 차단된다고 보장하지 않습니다. 모델·패키지는 명시 설치 단계에서만 내려받고 해시 검사, 실제 실행에는 외부 API 또는 LLM 호출을 넣지 않습니다. 모델 및 의존성 출처 `src/licenses/`와 `src/model_setup.py`, 라이선스 범위 `LICENSING.md`.

@@ -1,0 +1,1231 @@
+mod review;
+use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Row {
+    page: Option<u32>,
+    statement_month: Option<String>,
+    date: Option<String>,
+    merchant: Option<String>,
+    original_amount: Option<i64>,
+    billed_principal: Option<i64>,
+    fee: Option<i64>,
+    billed_amount: Option<i64>,
+    installment: Option<Value>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    card: Option<String>,
+    approval_no: Option<String>,
+    cancel: Option<Value>,
+    installment_months: Option<Value>,
+    installment_round: Option<Value>,
+    note: Option<String>,
+    remaining: Option<i64>,
+    benefit_amount: Option<i64>,
+    benefit_type: Option<String>,
+    foreign_amount: Option<Value>,
+    foreign_currency: Option<String>,
+    points: Option<i64>,
+    process_date: Option<String>,
+    process_amount: Option<i64>,
+    process_result: Option<String>,
+    location: Option<String>,
+    source: Option<String>,
+    date_source: Option<String>,
+    period_source: Option<String>,
+    segment_start_page: Option<u32>,
+    date_blank_eligible: Option<bool>,
+    date_blank_verified: Option<bool>,
+    date_blank_evidence: Option<String>,
+    statement_scope: Option<String>,
+    statement_card_verified: Option<bool>,
+    period_end: Option<String>,
+    period_end_source: Option<String>,
+    date_role: Option<String>,
+    original_date: Option<String>,
+    policy_evidence_date: Option<String>,
+    ancillary_nonbilling_verified: Option<bool>,
+    linked_source: Option<String>,
+    field_issues: std::collections::BTreeMap<String, Vec<String>>,
+    confirmed_blank_fields: Vec<String>,
+    confirmed_fields: Vec<String>,
+    arithmetic_candidate_fields: Vec<String>,
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Check {
+    name: String,
+    expected: Option<i64>,
+    actual: Option<i64>,
+    ok: bool,
+    metric: Option<String>,
+    statement_month: Option<String>,
+    page: Option<u32>,
+    statement_scope: Option<String>,
+    card: Option<String>,
+    printed_control_verified: bool,
+    candidate_scope_verified: bool,
+    count_control_name: Option<String>,
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Exclusion {
+    page: u32,
+    reason: String,
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct VerifiedSegment {
+    start_page: u32,
+    statement_month: String,
+    transaction_year: u16,
+    attestation: bool,
+}
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Parsed {
+    schema: u32,
+    issuer: String,
+    layout: String,
+    source_page_count: usize,
+    rows: Vec<Row>,
+    adjustments: Vec<Row>,
+    checks: Vec<Check>,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    covered_pages: Vec<u32>,
+    excluded_pages: Vec<Exclusion>,
+    verified_segments: Vec<VerifiedSegment>,
+}
+#[derive(Serialize)]
+struct Summary {
+    status: String,
+    issuer: String,
+    layout: String,
+    source_pages: usize,
+    rows: usize,
+    checks: usize,
+    passed_checks: usize,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    output: Option<String>,
+    original_amount_total: Option<i64>,
+    billed_principal_total: Option<i64>,
+    fee_total: Option<i64>,
+    billed_amount_total: Option<i64>,
+    adjustments: usize,
+    recomputed_checks: usize,
+    user_supplied_period_rows: usize,
+    policy_date_rows: usize,
+    review_saved: bool,
+    review_unknown_cells: usize,
+    review_affected_rows: usize,
+    review_candidate_count: usize,
+    review_totals_partial: bool,
+}
+const MAX_SAFE_AMOUNT: i64 = 9_007_199_254_740_991;
+const HEADERS: [&str; 21] = [
+    "카드사",
+    "카드번호(마스킹)",
+    "이용일",
+    "가맹점명",
+    "승인번호",
+    "이용금액",
+    "취소 여부",
+    "할부개월",
+    "적요",
+    "청구월",
+    "할부회차",
+    "당월 결제원금",
+    "당월 수수료",
+    "당월 결제금액",
+    "결제 후 잔액",
+    "혜택 구분",
+    "혜택금액",
+    "외화 통화",
+    "외화 이용금액",
+    "적립포인트",
+    "거래 구분",
+];
+fn issuer_name(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "NH" => "농협",
+        "SHINHAN" => "신한",
+        "HYUNDAI" => "현대",
+        "SAMSUNG" => "삼성",
+        "KB" => "국민",
+        _ => return None,
+    })
+}
+fn date_parts(s: &str) -> Option<(u16, u8, u8)> {
+    let s = s.trim().replace('.', "-").replace('/', "-");
+    let p: Vec<_> = s.split('-').collect();
+    if p.len() != 3 || p[0].len() != 4 {
+        return None;
+    }
+    let (y, m, d) = (p[0].parse().ok()?, p[1].parse().ok()?, p[2].parse().ok()?);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let max = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    if !(1900..=2100).contains(&y) || d == 0 || d > max || ExcelDateTime::from_ymd(y, m, d).is_err()
+    {
+        return None;
+    }
+    Some((y, m, d))
+}
+fn partial_date(s: &str) -> bool {
+    let s = s.trim().replace('.', "-").replace('/', "-");
+    let p: Vec<_> = s.split('-').collect();
+    if p.len() != 2 {
+        return false;
+    }
+    let m = p[0].parse::<u8>();
+    let d = p[1].parse::<u8>();
+    m.ok()
+        .zip(d.ok())
+        .is_some_and(|(m, d)| ExcelDateTime::from_ymd(2000, m, d).is_ok())
+}
+fn is_month(s: &str) -> bool {
+    let p: Vec<_> = s.split('-').collect();
+    p.len() == 2
+        && p[0].len() == 4
+        && p[0]
+            .parse::<u16>()
+            .is_ok_and(|y| (1900..=2100).contains(&y))
+        && p[1].len() == 2
+        && p[1].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m))
+}
+fn text(v: &Option<String>) -> &str {
+    v.as_deref().unwrap_or("")
+}
+fn shown(v: &Option<Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => {
+            if *b {
+                "Y".into()
+            } else {
+                "N".into()
+            }
+        }
+        _ => String::new(),
+    }
+}
+fn masked(t: &str) -> String {
+    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() > 4 {
+        format!("****-****-****-{}", &digits[digits.len() - 4..])
+    } else {
+        t.to_owned()
+    }
+}
+fn monetary(r: &Row) -> [Option<i64>; 7] {
+    [
+        r.original_amount,
+        r.billed_principal,
+        r.fee,
+        r.billed_amount,
+        r.remaining,
+        r.benefit_amount,
+        r.points,
+    ]
+}
+fn recompute(p: &Parsed, c: &Check) -> Option<i64> {
+    let metric = c.metric.as_deref()?;
+    let mut sum = 0i64;
+    let mut count = 0usize;
+    let is_adj = metric.starts_with("adjustment_");
+    let bank = if is_adj { &p.adjustments } else { &p.rows };
+    let key = metric.strip_prefix("adjustment_").unwrap_or(metric);
+    for r in bank.iter().filter(|r| review::matches_check(c, r)) {
+        count += 1;
+        sum = sum.checked_add(review::strict_metric(p, r, key, is_adj)?)?;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(sum)
+}
+fn exact_iso_date(s: &str) -> bool {
+    date_parts(s).is_some_and(|(y, m, d)| s == format!("{y:04}-{m:02}-{d:02}"))
+}
+fn policy_end_source(r: &Row) -> bool {
+    r.period_end_source.as_deref() == Some("printed_installment_window")
+}
+fn exact_card(a: &Row, b: &Row) -> bool {
+    if let Some(card) = a.card.as_deref().filter(|s| !s.trim().is_empty()) {
+        b.card.as_deref() == Some(card)
+    } else {
+        a.statement_card_verified == Some(true) && b.statement_card_verified == Some(true)
+    }
+}
+fn policy_kind(r: &Row) -> bool {
+    matches!(
+        r.kind.as_deref(),
+        Some("연회비" | "수수료" | "부수비용" | "명세서조정" | "혜택차감")
+    )
+}
+fn independently_policy_date(p: &Parsed, r: &Row) -> Option<(&'static str, String)> {
+    if r.date_blank_eligible != Some(true)
+        || r.date_blank_verified != Some(true)
+        || !matches!(
+            r.date_blank_evidence.as_deref(),
+            Some("native_raw_render_blank" | "explicit_ancillary_section_visible_blank")
+        )
+        || !policy_kind(r)
+        || r.original_date
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    let scope = r
+        .statement_scope
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())?;
+    let month = r.statement_month.as_deref().filter(|m| is_month(m))?;
+    let members: Vec<_> = p
+        .rows
+        .iter()
+        .filter(|x| {
+            x.statement_scope.as_deref() == Some(scope)
+                && x.statement_month.as_deref() == Some(month)
+        })
+        .collect();
+    let periods: BTreeSet<_> = members
+        .iter()
+        .filter_map(|x| x.period_end.as_deref().filter(|s| !s.trim().is_empty()))
+        .collect();
+    if let Some(end) = r.period_end.as_deref().filter(|s| !s.trim().is_empty()) {
+        if !policy_end_source(r)
+            || !exact_iso_date(end)
+            || periods.len() != 1
+            || members.iter().any(|x| {
+                x.period_end
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    && !policy_end_source(x)
+            })
+        {
+            return None;
+        }
+        return Some(("policy_period_end", end.to_owned()));
+    }
+    if !periods.is_empty() {
+        return None;
+    }
+    if r.card.as_deref().is_none_or(|s| s.trim().is_empty())
+        && r.statement_card_verified == Some(true)
+    {
+        let cards: BTreeSet<_> = members
+            .iter()
+            .filter_map(|x| x.card.as_deref().filter(|s| !s.trim().is_empty()))
+            .collect();
+        if cards.len() > 1 {
+            return None;
+        }
+    }
+    let latest = members
+        .iter()
+        .filter(|x| {
+            x.date_source.as_deref() == Some("printed")
+                && x.date_role.as_deref() == Some("usage")
+                && exact_card(r, x)
+                && !x.field_issues.get("date").is_some_and(|v| !v.is_empty())
+                && !x
+                    .field_issues
+                    .get("statement_month")
+                    .is_some_and(|v| !v.is_empty())
+        })
+        .filter_map(|x| x.date.as_deref().filter(|d| exact_iso_date(d)))
+        .max()?;
+    Some(("policy_latest_printed", latest.to_owned()))
+}
+fn exact_nonbilling_link(a: &Row, b: &Row) -> bool {
+    a.page == b.page
+        && a.statement_month.as_deref().is_some_and(is_month)
+        && a.statement_month == b.statement_month
+        && a.statement_scope
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+        && a.statement_scope == b.statement_scope
+        && a.card.as_deref().is_some_and(|v| !v.trim().is_empty())
+        && a.card == b.card
+        && a.merchant.as_deref().is_some_and(|v| !v.trim().is_empty())
+        && a.merchant == b.merchant
+}
+fn nonbilling_row_shape(r: &Row) -> bool {
+    r.kind.as_deref() == Some("혜택차감")
+        && r.ancillary_nonbilling_verified == Some(true)
+        && matches!(
+            r.date_source.as_deref(),
+            Some("policy_period_end" | "policy_latest_printed")
+        )
+        && r.date_blank_eligible == Some(true)
+        && r.date_blank_verified == Some(true)
+        && r.benefit_amount.is_some_and(|v| v < 0)
+        && r.original_amount.is_none()
+        && r.billed_principal.is_none()
+        && r.fee.is_none()
+        && r.billed_amount.is_none()
+        && r.remaining.is_none()
+        && r.points.is_none()
+}
+fn independently_nonbilling(p: &Parsed, index: usize) -> bool {
+    if p.issuer != "SAMSUNG" {
+        return false;
+    }
+    let r = &p.rows[index];
+    if !nonbilling_row_shape(r) {
+        return false;
+    }
+    let Some(parent_source) = r.linked_source.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let candidates: Vec<_> = p
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.source.as_deref() == Some(parent_source) && x.page == r.page)
+        .collect();
+    if candidates.len() != 1 {
+        return false;
+    }
+    let (parent_index, parent) = candidates[0];
+    if parent_index >= index
+        || parent.kind.as_deref() != Some("일시불")
+        || !exact_nonbilling_link(r, parent)
+    {
+        return false;
+    }
+    let (Some(original), Some(principal)) = (parent.original_amount, parent.billed_principal)
+    else {
+        return false;
+    };
+    if original <= 0 || principal < 0 {
+        return false;
+    }
+    // Linked printed benefits must be consecutive after their ordinary row.
+    if p.rows[parent_index + 1..index].iter().any(|x| {
+        !nonbilling_row_shape(x)
+            || x.linked_source.as_deref() != Some(parent_source)
+            || !exact_nonbilling_link(x, parent)
+    }) {
+        return false;
+    }
+    let mut value = match original.checked_add(parent.benefit_amount.unwrap_or(0)) {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut end = parent_index + 1;
+    while end < p.rows.len()
+        && p.rows[end].linked_source.as_deref() == Some(parent_source)
+        && p.rows[end].page == parent.page
+    {
+        let a = &p.rows[end];
+        if !nonbilling_row_shape(a) || !exact_nonbilling_link(a, parent) {
+            return false;
+        }
+        value = match value.checked_add(a.benefit_amount.unwrap()) {
+            Some(v) => v,
+            None => return false,
+        };
+        end += 1;
+    }
+    if p.rows[end..]
+        .iter()
+        .any(|x| x.linked_source.as_deref() == Some(parent_source) && x.page == parent.page)
+    {
+        return false;
+    }
+    index < end && value == principal
+}
+fn validate(p: &Parsed) -> Summary {
+    let mut errors = p.errors.clone();
+    let mut warnings = p.warnings.clone();
+    if p.schema != 1 {
+        errors.push("파서 출력 형식을 확인하지 못했습니다.".into())
+    }
+    if issuer_name(&p.issuer).is_none() {
+        errors.push("카드사를 확인하지 못했습니다.".into())
+    }
+    if p.layout.trim().is_empty() {
+        errors.push("서식 버전을 확인하지 못했습니다.".into())
+    }
+    if p.source_page_count == 0 {
+        errors.push("PDF 페이지 수를 확인하지 못했습니다.".into())
+    }
+    let mut pages = BTreeSet::new();
+    for &x in &p.covered_pages {
+        if x == 0 || x as usize > p.source_page_count || !pages.insert(x) {
+            errors.push("상세 페이지 범위가 중복되거나 잘못됐습니다.".into());
+        }
+    }
+    for x in &p.excluded_pages {
+        if x.page == 0
+            || x.page as usize > p.source_page_count
+            || x.reason.trim().is_empty()
+            || !pages.insert(x.page)
+        {
+            errors.push("제외한 페이지의 범위 또는 사유를 확인하지 못했습니다.".into())
+        }
+    }
+    if pages.len() != p.source_page_count {
+        errors.push("읽거나 제외한 페이지의 전체 범위가 PDF와 일치하지 않습니다.".into())
+    }
+    if p.rows.is_empty() {
+        errors.push("이용내역을 찾지 못했습니다.".into())
+    }
+    let valid_checks = p
+        .checks
+        .iter()
+        .filter(|c| {
+            c.ok && c.expected.is_some()
+                && c.expected == c.actual
+                && !c.name.trim().is_empty()
+                && c.metric
+                    .as_ref()
+                    .is_none_or(|_| recompute(p, c) == c.actual)
+        })
+        .count();
+    if p.checks.is_empty() {
+        errors.push("원본에 표시된 건수 또는 금액과 대조하지 못했습니다.".into());
+    }
+    for c in &p.checks {
+        if c.expected.is_none()
+            || c.actual.is_none()
+            || !c.ok
+            || c.expected != c.actual
+            || c.name.trim().is_empty()
+        {
+            errors.push(format!("원본 대조 실패: {}", c.name));
+        }
+        if c.metric.is_some() && recompute(p, c) != c.actual {
+            errors.push(format!("최종 행으로 재산출할 때 대조 실패: {}", c.name));
+        }
+    }
+    let recomputed_checks = p
+        .checks
+        .iter()
+        .filter(|c| c.metric.is_some() && c.actual.is_some() && recompute(p, c) == c.actual)
+        .count();
+    if !p.checks.iter().any(|c| {
+        matches!(
+            c.metric.as_deref(),
+            Some("original_amount" | "billed_principal" | "billed_amount")
+        ) && c.ok
+            && c.expected.is_some()
+            && c.expected == c.actual
+            && recompute(p, c) == c.actual
+    }) {
+        errors.push("최종 거래행으로 원본 금액을 다시 대조할 수 없습니다.".into())
+    }
+    let mut partial_date_count = 0;
+    let mut missing_month_count = 0;
+    let mut row_sources = BTreeSet::new();
+    let mut user_supplied_period_rows = 0usize;
+    let mut policy_date_rows = 0usize;
+    let mut used_context = BTreeSet::new();
+    let mut context = std::collections::BTreeMap::new();
+    for c in &p.verified_segments {
+        if p.issuer != "HYUNDAI"
+            || !c.attestation
+            || c.start_page == 0
+            || c.start_page as usize > p.source_page_count
+            || !is_month(&c.statement_month)
+            || !(1900..=2100).contains(&c.transaction_year)
+            || context.insert(c.start_page, c).is_some()
+        {
+            errors.push("현대 구간별 사용자 제공 연월 근거가 유효하지 않습니다.".into());
+        }
+    }
+    let mut totals = [0i64; 4];
+    let mut present = [false; 4];
+    let mut row_pages = BTreeSet::new();
+    for (i, r) in p.rows.iter().enumerate() {
+        let n = i + 1;
+        let policy_date = matches!(
+            r.date_source.as_deref(),
+            Some("policy_period_end" | "policy_latest_printed")
+        );
+        if policy_date {
+            let expected = independently_policy_date(p, r);
+            if !expected.as_ref().is_some_and(|(src, d)| {
+                r.date_source.as_deref() == Some(*src)
+                    && r.date.as_deref() == Some(d.as_str())
+                    && r.policy_evidence_date.as_deref() == Some(d.as_str())
+                    && r.date_role.as_deref() == Some("ancillary_policy")
+                    && !r.field_issues.get("date").is_some_and(|v| !v.is_empty())
+            }) {
+                errors.push(format!("{n}행 원문 무일자 부수항목 날짜 대체 근거 불일치"));
+            } else {
+                policy_date_rows += 1;
+            }
+        } else if r.date_blank_eligible == Some(true) {
+            errors.push(format!("{n}행 원문 무일자 부수항목 날짜 업무규칙 미확정"));
+        }
+        let user_date = r.date_source.as_deref() == Some("user");
+        let user_period = r.period_source.as_deref() == Some("user");
+        if user_date || user_period {
+            user_supplied_period_rows += 1;
+            if let Some(c) = r.segment_start_page.and_then(|k| context.get(&k)) {
+                used_context.insert(c.start_page);
+                if user_date
+                    && r.date.as_deref().and_then(date_parts).map(|v| v.0)
+                        != Some(c.transaction_year)
+                {
+                    errors.push(format!("{n}행 이용일 연도가 사용자 입력 근거와 다릅니다."));
+                }
+                if user_period && r.statement_month.as_deref() != Some(c.statement_month.as_str()) {
+                    errors.push(format!("{n}행 청구월이 사용자 입력 근거와 다릅니다."));
+                }
+            } else {
+                errors.push(format!("{n}행 사용자 제공 연월의 구간 근거가 없습니다."));
+            }
+        }
+        if r.field_issues.values().any(|v| !v.is_empty()) {
+            errors.push(format!("{n}행 원본 미확정 필드가 있습니다."));
+        }
+        if !r.page.is_some_and(|x| p.covered_pages.contains(&x)) {
+            errors.push(format!("{n}행의 원본 페이지를 확인하지 못했습니다."));
+        } else {
+            row_pages.insert(r.page.unwrap());
+        }
+        if let Some(src) = r.source.as_deref().filter(|s| !s.trim().is_empty()) {
+            if !row_sources.insert((r.page, src)) {
+                errors.push(format!("{n}행의 동일 원본 행 위치가 반복됩니다."));
+            }
+        }
+        if text(&r.merchant).trim().is_empty() {
+            errors.push(format!("{n}행 가맹점 또는 조정 설명 누락"));
+        }
+        match r.date.as_deref() {
+            Some(d) if date_parts(d).is_some() => {}
+            Some(d) if partial_date(d) => partial_date_count += 1,
+            _ => errors.push(format!("{n}행 이용일을 확인하지 못했습니다.")),
+        }
+        match r.statement_month.as_deref() {
+            Some(s) if is_month(s) => {}
+            None => missing_month_count += 1,
+            Some(s) if s.trim().is_empty() => missing_month_count += 1,
+            _ => errors.push(format!("{n}행 청구월 형식 오류")),
+        }
+        let no_primary_money = monetary(r).into_iter().take(4).all(|v| v.is_none());
+        let nonbilling_valid =
+            r.ancillary_nonbilling_verified == Some(true) && independently_nonbilling(p, i);
+        if r.ancillary_nonbilling_verified == Some(true) && !nonbilling_valid {
+            errors.push(format!("{n}행 연결된 별도 혜택 차감 근거/원금 대조 실패"));
+        }
+        if no_primary_money && !nonbilling_valid {
+            errors.push(format!("{n}행 금액 없음"));
+        }
+        if let (Some(pr), Some(fee), Some(bill)) = (r.billed_principal, r.fee, r.billed_amount) {
+            if pr.checked_add(fee) != Some(bill) {
+                errors.push(format!("{n}행 당월 원금+수수료와 결제금액 불일치"));
+            }
+        }
+        if monetary(r)
+            .into_iter()
+            .flatten()
+            .any(|a| !(-MAX_SAFE_AMOUNT..=MAX_SAFE_AMOUNT).contains(&a))
+        {
+            errors.push(format!("{n}행 금액이 Excel 정확 범위를 벗어납니다."))
+        }
+        for (col, v) in [
+            r.original_amount,
+            r.billed_principal,
+            r.fee,
+            r.billed_amount,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(z) = v {
+                present[col] = true;
+                match totals[col].checked_add(z) {
+                    Some(a) => totals[col] = a,
+                    None => errors.push("금액 합계 오버플로".into()),
+                }
+            }
+        }
+    }
+    for (i, r) in p.adjustments.iter().enumerate() {
+        if r.field_issues.values().any(|v| !v.is_empty()) {
+            errors.push(format!("부가내역 {}행 원본 미확정 필드가 있습니다.", i + 1));
+        }
+        if !r.page.is_some_and(|x| p.covered_pages.contains(&x))
+            || text(&r.merchant).trim().is_empty()
+        {
+            errors.push(format!("부가내역 {}행 위치 또는 설명 누락", i + 1));
+        }
+        if r.process_amount
+            .or(r.original_amount)
+            .or(r.billed_amount)
+            .is_none()
+        {
+            errors.push(format!("부가내역 {}행 금액 누락", i + 1));
+        }
+        if !r.date.as_deref().is_some_and(|v| date_parts(v).is_some())
+            || !r
+                .process_date
+                .as_deref()
+                .is_some_and(|v| date_parts(v).is_some())
+        {
+            errors.push(format!("부가내역 {}행 이용일 또는 처리일 미확인", i + 1));
+        }
+    }
+    if context.keys().any(|k| !used_context.contains(k)) {
+        errors.push("적용하지 않은 사용자 제공 연월 구간이 있습니다.".into());
+    }
+    if user_supplied_period_rows > 0 {
+        warnings.push(format!("총 {user_supplied_period_rows}개 행에 사용자가 문서 외 증빙으로 제공한 연월을 적용했습니다. 적요의 근거를 확인하세요."));
+    }
+    // A declared detail page must contribute a transaction. Summary-only pages must be specifically explained.
+    for &pg in &p.covered_pages {
+        if !row_pages.contains(&pg) {
+            errors.push(format!("{pg}쪽 상세표 행을 확인하지 못했습니다."))
+        }
+    }
+    if partial_date_count > 0 {
+        errors.push(format!("{partial_date_count}행 이용일의 연도를 원문에서 확인하지 못했습니다. 미검증 저장에 한해 MM-DD 텍스트로 보존합니다."))
+    }
+    if missing_month_count > 0 {
+        errors.push(format!("{missing_month_count}행 청구월을 원문에서 확인하지 못했습니다. 미검증 저장에 한해 공란으로 보존합니다."))
+    }
+    if policy_date_rows > 0 {
+        warnings.push(format!("총 {policy_date_rows}개 행은 원문 무일자 부수항목에 대한 사용자 업무규칙으로 이용일을 보완했습니다. 원문 인쇄일이 아닌 근거는 적요에 표시합니다."));
+    }
+    errors.extend(review::strict_required_issues(p));
+    errors.sort();
+    errors.dedup();
+    warnings.sort();
+    warnings.dedup();
+    Summary {
+        status: if errors.is_empty() {
+            if user_supplied_period_rows > 0 && policy_date_rows > 0 {
+                "검산통과(사용자 연월·무일자 규칙)".into()
+            } else if user_supplied_period_rows > 0 {
+                "검산통과(사용자 연월 입력)".into()
+            } else if policy_date_rows > 0 {
+                "검산통과(무일자 업무규칙)".into()
+            } else {
+                "검산통과".into()
+            }
+        } else {
+            "미검증".into()
+        },
+        issuer: issuer_name(&p.issuer).unwrap_or("미확인").into(),
+        layout: p.layout.clone(),
+        source_pages: p.source_page_count,
+        rows: p.rows.len(),
+        checks: p.checks.len(),
+        passed_checks: valid_checks,
+        warnings,
+        errors,
+        output: None,
+        original_amount_total: present[0].then_some(totals[0]),
+        billed_principal_total: present[1].then_some(totals[1]),
+        fee_total: present[2].then_some(totals[2]),
+        billed_amount_total: present[3].then_some(totals[3]),
+        adjustments: p.adjustments.len(),
+        recomputed_checks,
+        user_supplied_period_rows,
+        policy_date_rows,
+        review_saved: false,
+        review_unknown_cells: 0,
+        review_affected_rows: 0,
+        review_candidate_count: 0,
+        review_totals_partial: false,
+    }
+}
+fn draft_path(p: &Path) -> PathBuf {
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+    p.with_file_name(format!("{stem}_미검증.xlsx"))
+}
+fn write_xlsx(p: &Parsed, path: &Path, draft: bool) -> AnyResult<()> {
+    if path.exists() {
+        return Err("출력 파일이 이미 있습니다. 다른 이름을 선택하세요.".into());
+    }
+    let mut w = Workbook::new();
+    let sheet = w.add_worksheet();
+    sheet.set_name(if draft {
+        "미검증_거래내역"
+    } else {
+        "거래내역"
+    })?;
+    let head = Format::new()
+        .set_bold()
+        .set_font_color("#FFFFFF")
+        .set_background_color(if draft { "#A33A21" } else { "#214B71" });
+    let won = Format::new().set_num_format("#,##0;[Red]-#,##0;0");
+    let date_fmt = Format::new().set_num_format("yyyy-mm-dd");
+    for (i, h) in HEADERS.iter().enumerate() {
+        sheet.write_string_with_format(0, i as u16, *h, &head)?;
+        sheet.set_column_width(
+            i as u16,
+            match i {
+                3 => 38,
+                8 => 30,
+                1 | 4 => 22,
+                2 | 9 => 15,
+                _ => 16,
+            },
+        )?;
+    }
+    sheet.set_freeze_panes(1, 0)?;
+    for (i, r) in p.rows.iter().enumerate() {
+        let at = (i + 1) as u32;
+        sheet.write_string(at, 0, issuer_name(&p.issuer).unwrap_or("미확인"))?;
+        let mut write = |c: u16, s: &str| -> Result<(), rust_xlsxwriter::XlsxError> {
+            if !s.is_empty() {
+                sheet.write_string(at, c, s)?;
+            }
+            Ok(())
+        };
+        write(1, &masked(text(&r.card)))?;
+        write(3, text(&r.merchant))?;
+        write(4, text(&r.approval_no))?;
+        let cancel = if r.cancel.is_some() {
+            shown(&r.cancel)
+        } else if text(&r.kind).contains("취소") || text(&r.kind).eq_ignore_ascii_case("cancel") {
+            "Y".into()
+        } else {
+            String::new()
+        };
+        write(6, &cancel)?;
+        write(
+            7,
+            &if r.installment_months.is_some() {
+                shown(&r.installment_months)
+            } else {
+                shown(&r.installment)
+            },
+        )?;
+        let mut note = text(&r.note).to_owned();
+        for (user, mark) in [
+            (
+                r.date_source.as_deref() == Some("user"),
+                "이용일 연도: 사용자 제공",
+            ),
+            (
+                r.period_source.as_deref() == Some("user"),
+                "청구월: 사용자 제공",
+            ),
+        ] {
+            if user && !note.contains(mark) {
+                if !note.is_empty() {
+                    note.push_str(" / ");
+                }
+                note.push_str(mark);
+            }
+        }
+        let policy_note = match r.date_source.as_deref() {
+            Some("policy_period_end") => "이용일: 업무규칙(인쇄 일시불·할부 기간 말일)",
+            Some("policy_latest_printed") => {
+                "이용일: 업무규칙(동일 명세서·카드 원문 이용일 최댓값)"
+            }
+            _ => "",
+        };
+        if !policy_note.is_empty() && !note.contains(policy_note) {
+            if !note.is_empty() {
+                note.push_str(" / ");
+            }
+            note.push_str(policy_note);
+        }
+        write(8, &note)?;
+        write(9, text(&r.statement_month))?;
+        write(10, &shown(&r.installment_round))?;
+        write(15, text(&r.benefit_type))?;
+        write(17, text(&r.foreign_currency))?;
+        write(18, &shown(&r.foreign_amount))?;
+        write(20, text(&r.kind))?;
+        if let Some(s) = r.date.as_deref() {
+            if let Some((y, m, d)) = date_parts(s) {
+                sheet.write_datetime_with_format(
+                    at,
+                    2,
+                    ExcelDateTime::from_ymd(y, m, d)?,
+                    &date_fmt,
+                )?;
+            } else if !s.is_empty() {
+                sheet.write_string(at, 2, s)?;
+            }
+        }
+        for (col, val) in [
+            (5, r.original_amount),
+            (11, r.billed_principal),
+            (12, r.fee),
+            (13, r.billed_amount),
+            (14, r.remaining),
+            (16, r.benefit_amount),
+            (19, r.points),
+        ] {
+            if let Some(z) = val {
+                if (-MAX_SAFE_AMOUNT..=MAX_SAFE_AMOUNT).contains(&z) {
+                    sheet.write_number_with_format(at, col, z as f64, &won)?
+                } else {
+                    return Err("엑셀 숫자 정확 범위 초과".into());
+                };
+            }
+        }
+    }
+    if !p.rows.is_empty() {
+        sheet.autofilter(0, 0, p.rows.len() as u32, HEADERS.len() as u16 - 1)?;
+    }
+    if !p.adjustments.is_empty() {
+        let a = w.add_worksheet();
+        a.set_name(if draft {
+            "미검증_별도조정"
+        } else {
+            "참고_별도조정"
+        })?;
+        let headers = [
+            "원본 쪽",
+            "이용일",
+            "가맹점",
+            "이용금액",
+            "처리일",
+            "처리금액",
+            "처리결과",
+            "위치",
+            "적요",
+        ];
+        for (i, h) in headers.iter().enumerate() {
+            a.write_string_with_format(0, i as u16, *h, &head)?;
+            a.set_column_width(i as u16, if i == 2 { 38 } else { 20 })?;
+        }
+        for (i, r) in p.adjustments.iter().enumerate() {
+            let at = (i + 1) as u32;
+            if let Some(z) = r.page {
+                a.write_number(at, 0, z as f64)?;
+            }
+            for (c, v) in [
+                (1, &r.date),
+                (2, &r.merchant),
+                (4, &r.process_date),
+                (6, &r.process_result),
+                (7, &r.location),
+                (8, &r.note),
+            ] {
+                if let Some(z) = v {
+                    a.write_string(at, c, z)?;
+                }
+            }
+            for (c, v) in [
+                (3, r.original_amount),
+                (5, r.process_amount.or(r.billed_amount)),
+            ] {
+                if let Some(z) = v {
+                    if !(-MAX_SAFE_AMOUNT..=MAX_SAFE_AMOUNT).contains(&z) {
+                        return Err("조정금액 정확 범위 초과".into());
+                    }
+                    a.write_number_with_format(at, c, z as f64, &won)?;
+                }
+            }
+        }
+        a.set_freeze_panes(1, 0)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|x| !x.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let bytes = w.save_to_buffer()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
+}
+fn run() -> AnyResult<u8> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() < 2
+        || args.len() > 3
+        || args
+            .get(2)
+            .is_some_and(|x| x != "--draft" && x != "--review")
+    {
+        return Err("사용법: cardocr-core parsed.json output.xlsx [--draft|--review]".into());
+    }
+    let parsed: Parsed = serde_json::from_slice(&fs::read(&args[0])?)?;
+    let mut s = validate(&parsed);
+    let draft = !s.errors.is_empty() && args.get(2).is_some_and(|x| x == "--draft");
+    let review_mode = !s.errors.is_empty() && args.get(2).is_some_and(|x| x == "--review");
+    if parsed.rows.len() > 1_048_575 || parsed.adjustments.len() > 1_048_575 {
+        return Err("Excel 행 한도 초과".into());
+    }
+    if review_mode {
+        let path = review::review_path(Path::new(&args[1]));
+        let info = review::build_review(&parsed, &s);
+        review::write_review(&parsed, &path, &s, &info)?;
+        s.status = "검토필요 저장".into();
+        s.output = Some(path.to_string_lossy().into_owned());
+        s.review_saved = true;
+        s.review_unknown_cells = info.cell_count;
+        s.review_affected_rows = info.row_count;
+        s.review_candidate_count = info.candidates.len();
+        s.review_totals_partial = true;
+        s.original_amount_total = review::confirmed_total(&parsed, "original_amount", &info);
+        s.billed_principal_total = review::confirmed_total(&parsed, "billed_principal", &info);
+        s.fee_total = review::confirmed_total(&parsed, "fee", &info);
+        s.billed_amount_total = review::confirmed_total(&parsed, "billed_amount", &info);
+    } else if !parsed.rows.is_empty() && (s.errors.is_empty() || draft) {
+        let path = if draft {
+            draft_path(Path::new(&args[1]))
+        } else {
+            PathBuf::from(&args[1])
+        };
+        write_xlsx(&parsed, &path, draft)?;
+        s.output = Some(path.to_string_lossy().into_owned());
+    }
+    println!("{}", serde_json::to_string(&s)?);
+    Ok(if s.errors.is_empty() { 0 } else { 2 })
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(n) => ExitCode::from(n),
+        Err(e) => {
+            eprintln!("변환 중단: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Parsed {
+        serde_json::from_value(serde_json::json!({"schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"rows":[{"page":1,"statement_month":"2026-01","date":"2025-12-31","merchant":"가상상점","original_amount":12000,"billed_principal":4000,"fee":10,"billed_amount":4010,"type":"할부","card":"0000000000000001","approval_no":"000012"}],"checks":[{"name":"당월 원금","expected":4000,"actual":4000,"ok":true,"metric":"billed_principal","statement_month":"2026-01"}]})).unwrap()
+    }
+    #[test]
+    fn valid_sample() {
+        let p = sample();
+        let s = validate(&p);
+        assert!(s.errors.is_empty());
+        assert_eq!(s.billed_principal_total, Some(4000));
+    }
+    #[test]
+    fn nonmatching_totals_never_pass() {
+        let mut p = sample();
+        p.checks[0].expected = Some(4001);
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn missing_page_never_pass() {
+        let mut p = sample();
+        p.source_page_count = 2;
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn no_guessed_dates() {
+        let mut p = sample();
+        p.rows[0].date = Some("2026-02-31".into());
+        assert!(!validate(&p).errors.is_empty());
+        p.rows[0].date = Some("02-28".into());
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn protect_output_and_mask() {
+        let d = tempfile::tempdir().unwrap();
+        let p = sample();
+        let output = d.path().join("test.xlsx");
+        write_xlsx(&p, &output, false).unwrap();
+        let before = fs::read(&output).unwrap();
+        assert!(write_xlsx(&p, &output, false).is_err());
+        assert_eq!(before, fs::read(&output).unwrap());
+        assert_eq!(masked("0000000000000001"), "****-****-****-0001");
+    }
+    #[test]
+    fn stale_check_cannot_pass() {
+        let mut p = sample();
+        p.checks[0].metric = Some("billed_principal".into());
+        p.rows[0].billed_principal = Some(3999);
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn scope_selects_correct_month() {
+        let mut p = sample();
+        p.checks[0].metric = Some("billed_principal".into());
+        p.checks[0].statement_month = Some("2026-01".into());
+        p.checks[0].page = Some(1);
+        assert_eq!(validate(&p).recomputed_checks, 1);
+        p.checks[0].statement_month = Some("2026-02".into());
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn no_scope_monetary_guard() {
+        let mut p = sample();
+        p.checks[0].metric = None;
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn arithmetic_and_original_row_identity() {
+        let mut p = sample();
+        p.rows[0].billed_amount = Some(4009);
+        assert!(!validate(&p).errors.is_empty());
+        p.rows[0].billed_amount = Some(4010);
+        p.rows[0].source = Some("synthetic row".into());
+        let mut same = sample().rows.pop().unwrap();
+        same.source = Some("synthetic row".into());
+        p.rows.push(same);
+        p.checks[0].expected = Some(8000);
+        p.checks[0].actual = Some(8000);
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn missing_month_and_short_mask() {
+        let mut p = sample();
+        p.rows[0].statement_month = None;
+        assert!(!validate(&p).errors.is_empty());
+        assert_eq!(masked("12345678"), "****-****-****-5678");
+    }
+    #[test]
+    fn separate_adjustments_never_merged() {
+        let mut p = sample();
+        let mut a = sample().rows.pop().unwrap();
+        a.process_amount = Some(-100);
+        a.process_date = Some("2026-01-01".into());
+        p.adjustments.push(a);
+        let a = Check {
+            name: "가상 조정".into(),
+            expected: Some(-100),
+            actual: Some(-100),
+            ok: true,
+            metric: Some("adjustment_process_amount".into()),
+            statement_month: None,
+            page: Some(1),
+            ..Default::default()
+        };
+        p.checks.push(a);
+        let s = validate(&p);
+        assert!(s.errors.is_empty());
+        assert_eq!(s.billed_principal_total, Some(4000));
+        assert_eq!(s.adjustments, 1);
+    }
+    #[test]
+    fn source_installments_are_not_deduplicated() {
+        let mut p = sample();
+        let second=serde_json::from_value::<Row>(serde_json::json!({"page":1,"statement_month":"2026-02","date":"2025-12-31","merchant":"가상상점","original_amount":12000,"billed_principal":4000,"fee":10,"billed_amount":4010,"type":"할부"})).unwrap();
+        p.rows.push(second);
+        let s = validate(&p);
+        assert_eq!(s.rows, 2);
+        assert_eq!(s.billed_principal_total, Some(8000));
+    }
+    #[test]
+    fn explicit_user_period_is_separately_verified() {
+        let mut p = sample();
+        p.issuer = "HYUNDAI".into();
+        p.rows[0].date_source = Some("user".into());
+        p.rows[0].period_source = Some("user".into());
+        p.rows[0].segment_start_page = Some(1);
+        assert!(!validate(&p).errors.is_empty());
+        p.verified_segments.push(VerifiedSegment {
+            start_page: 1,
+            statement_month: "2026-01".into(),
+            transaction_year: 2025,
+            attestation: true,
+        });
+        let r = validate(&p);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.user_supplied_period_rows, 1);
+        assert_ne!(r.status, "검산통과");
+        p.rows[0].date = Some("2024-12-31".into());
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn ancillary_policy_requires_source_scope_and_evidence() {
+        let mut p = sample();
+        let r = &mut p.rows[0];
+        r.kind = Some("연회비".into());
+        r.date_blank_eligible = Some(true);
+        r.date_blank_verified = Some(true);
+        r.date_blank_evidence = Some("explicit_ancillary_section_visible_blank".into());
+        r.statement_scope = Some("synthetic-scope".into());
+        r.period_end = Some("2026-01-01".into());
+        r.period_end_source = Some("printed_installment_window".into());
+        r.date = Some("2026-01-01".into());
+        r.date_source = Some("policy_period_end".into());
+        r.date_role = Some("ancillary_policy".into());
+        r.policy_evidence_date = Some("2026-01-01".into());
+        let s = validate(&p);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert_eq!(s.policy_date_rows, 1);
+        assert_ne!(s.status, "검산통과");
+        p.rows[0].date_blank_verified = Some(false);
+        assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn max_policy_cannot_cross_card_or_month() {
+        let mut p = sample();
+        p.rows[0].statement_scope = Some("s".into());
+        p.rows[0].date_source = Some("printed".into());
+        p.rows[0].date_role = Some("usage".into());
+        let mut fee = sample().rows.pop().unwrap();
+        fee.kind = Some("연회비".into());
+        fee.date_blank_eligible = Some(true);
+        fee.date_blank_verified = Some(true);
+        fee.date_blank_evidence = Some("explicit_ancillary_section_visible_blank".into());
+        fee.statement_scope = Some("s".into());
+        fee.date_source = Some("policy_latest_printed".into());
+        fee.date_role = Some("ancillary_policy".into());
+        fee.policy_evidence_date = fee.date.clone();
+        p.rows.push(fee);
+        p.checks[0].expected = Some(8000);
+        p.checks[0].actual = Some(8000);
+        assert!(validate(&p).errors.is_empty());
+        p.rows[1].card = Some("9999".into());
+        assert!(!validate(&p).errors.is_empty());
+    }
+    fn nonbilling_sample() -> Parsed {
+        serde_json::from_value(serde_json::json!({
+          "schema":1,"issuer":"SAMSUNG","layout":"가상","source_page_count":1,"covered_pages":[1],
+          "rows":[{"page":1,"statement_month":"2032-06","statement_scope":"s1","source":"synthetic-parent","date":"2032-06-01","date_source":"printed","date_role":"usage","merchant":"가상상점","card":"0001","type":"일시불","original_amount":1000,"billed_principal":900,"fee":0,"billed_amount":900},
+          {"page":1,"statement_month":"2032-06","statement_scope":"s1","source":"synthetic-benefit","linked_source":"synthetic-parent","date":"2032-06-30","date_source":"policy_period_end","date_role":"ancillary_policy","date_blank_eligible":true,"date_blank_verified":true,"date_blank_evidence":"explicit_ancillary_section_visible_blank","period_end":"2032-06-30","period_end_source":"printed_installment_window","policy_evidence_date":"2032-06-30","merchant":"가상상점","card":"0001","type":"혜택차감","benefit_amount":-100,"ancillary_nonbilling_verified":true}],
+          "checks":[{"name":"가상 인쇄 원금","expected":900,"actual":900,"ok":true,"metric":"billed_principal"},{"name":"가상 전체 행","expected":2,"actual":2,"ok":true,"metric":"rows"}]})).unwrap()
+    }
+    #[test]
+    fn printed_linked_benefit_does_not_double_bill() {
+        let p = nonbilling_sample();
+        let s = validate(&p);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert_eq!(s.rows, 2);
+        assert_eq!(s.billed_principal_total, Some(900));
+        assert_eq!(s.billed_amount_total, Some(900));
+        assert_eq!(s.policy_date_rows, 1);
+    }
+    #[test]
+    fn linked_benefit_scope_and_amount_must_match() {
+        let mut p = nonbilling_sample();
+        p.rows[1].card = Some("0002".into());
+        assert!(!validate(&p).errors.is_empty());
+        let mut p = nonbilling_sample();
+        p.rows[1].benefit_amount = Some(-99);
+        assert!(!validate(&p).errors.is_empty());
+        let mut p = nonbilling_sample();
+        p.rows[1].billed_amount = Some(-100);
+        assert!(!validate(&p).errors.is_empty());
+        let mut p = nonbilling_sample();
+        p.rows[1].ancillary_nonbilling_verified = Some(false);
+        assert!(!validate(&p).errors.is_empty());
+    }
+}

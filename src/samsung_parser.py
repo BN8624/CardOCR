@@ -1,0 +1,264 @@
+"""Samsung Korean fax-style statement. Only explicit evidence can confirm output."""
+import re
+import unicodedata
+from datetime import date,timedelta
+from collections import Counter
+from difflib import SequenceMatcher
+
+
+def fold(x):return ''.join(unicodedata.normalize('NFKC',str(x)).split())
+def word(r,key):
+    cell=r.get(key) or {}
+    return cell.get('text','').strip()
+
+def card_identity(s):
+    # A whole-page OCR box can include an underscore from the printed rule.
+    # Ignore its edge-only decoration solely for the known owner + suffix form;
+    # never normalize distinct owner letters or digits.
+    v=fold(s)
+    m=re.fullmatch(r'_*(본인|가족)([0-9]{2,4})_*',v)
+    return ''.join(m.groups()) if m else v
+
+def cash(s):
+    s=fold(s).replace('−','-').replace('–','-')
+    # KRW form has no decimal column. A period is accepted strictly as a 3-digit grouping separator.
+    if not re.fullmatch(r'[+-]?(?:0|[1-9]\d*|[1-9]\d{0,2}(?:[.,]\d{3})+)',s):return None
+    return int(s.replace(',','').replace('.',''))
+
+def period_of(page,grid):
+    # Only year/month/day explicitly printed in the first pair of dates in the usage-period heading.
+    date_rx=r'((?:19|20)\d\d)년(\d{1,2})[가-힣](\d{1,2})일'
+    sources=[word(grid['meta'],'period')]
+    sources+=[t['text'] for t in page.get('tokens',[]) if t['box'][1]<.13*page['height'] and ('이용기간' in fold(t['text']) or len(re.findall(r'20\d\d년',fold(t['text'])))>=3)]
+    found=[];ends=[]
+    for s in sources:
+        # Stop before the second (cash-advance) range, which can be a different month.
+        ss=fold(s).lstrip('[（(')
+        ss=re.split(r'[\[【(](?=[가-힣])',ss,maxsplit=1)[0]
+        parts=re.split(r'[-～~–]',ss,maxsplit=1)
+        if len(parts)!=2:continue
+        m=re.search(date_rx,parts[1]); fm=re.search(date_rx,parts[0])
+        if not m:continue
+        try:b=date(*map(int,m.groups()))
+        except ValueError:continue
+        ends.append(b)
+        if fm:
+            try:a=date(*map(int,fm.groups()))
+            except ValueError:continue
+            if timedelta(days=25)<=b-a<=timedelta(days=35):found.append((a,b))
+    if len(set(ends))!=1 or len(set(found))>1:return None
+    return found[0] if found else (None,ends[0])
+
+def explicit_installment_end(page,grid,period):
+    """Only an exact printed 일시불/할부 usage heading can supply a default date."""
+    if not period or period[0] is None:return None
+    texts=[word(grid['meta'],'period')]
+    texts.extend(t['text'] for t in page.get('tokens',[]) if t['box'][1]<.13*page['height'])
+    for txt in texts:
+        text=fold(txt)
+        if not re.search(r'일시불[/·ㆍ및]?할부이용기간',text):continue
+        # A heading without its own range is not independently sufficient.
+        check=period_of({'tokens':[],'height':1},{'meta':{'period':{'text':txt}}})
+        if check==period:return period[1].isoformat()
+    return None
+
+def as_date(raw,period,step,term,inst):
+    m=re.fullmatch(r'(\d{1,2})[-./](\d{1,2})',fold(raw))
+    if not m or not period:return None
+    a,b=period
+    if a is None:a=(b.replace(day=1)-timedelta(days=1)).replace(day=1)
+    # Month/day only: require unique calendar year within the printed/possible period.
+    # Long installment histories can repeat MM-DD in more than one calendar year.
+    early=a-timedelta(days=(32*(step+1))) if inst and step else a
+    opts=[]
+    for year in range(early.year,b.year+1):
+        try: d=date(year,*map(int,m.groups()))
+        except ValueError: continue
+        if early<=d<=b:opts.append(d)
+    return opts[0].isoformat() if len(opts)==1 else None
+
+def similar(s,k):
+    s=fold(s);return bool(s) and (k in s or SequenceMatcher(None,s,k).ratio()>=.61)
+
+def parse(doc):
+    out=dict(issuer='SAMSUNG',layout='삼성카드 팩스형 이용내역 (일시불·할부·혜택)',rows=[],checks=[],warnings=[],errors=[],covered_pages=[],excluded_pages=[])
+    engine=None; done_months=set()
+    for pg in doc.get('pages',[]):
+        n=pg['page'];base=f'{n}쪽';err=out['errors'];page_err_start=len(err);rows=[];grid=pg.get('samsung_grid')
+        if grid is None:
+            try:
+                from samsung_grid import extract
+                from ocr_worker import make_engine
+                if engine is None:engine=make_engine(2)
+                grid=extract(pg,engine)
+            except Exception as e:
+                err.append(f'{base}: 삼성 상세표의 칸과 인쇄 소계를 재판독할 수 없습니다.');continue
+        try:gs=grid['rows'];p=period_of(pg,grid)
+        except (ValueError,KeyError,TypeError):
+            err.append(f'{base}: 페이지 구조 오류.');continue
+        if not p:err.append(f'{base}: 인쇄된 이용기간을 확정하지 못했습니다.')
+        month=p[1].strftime('%Y-%m') if p else None
+        if p and p[0] is None:out['warnings'].append(f'{base}: 명세월은 인쇄 이용기간 종료일로 확인했으나 시작일은 판독되지 않았습니다.')
+        if month and month in done_months:
+            err.append(f'{base}: 한 청구월에 전체합계 상세표가 중복됩니다. 묶음 경계를 확인하세요.')
+        if month:done_months.add(month)
+        period_end=explicit_installment_end(pg,grid,p)
+        statement_scope=f'SAMSUNG:page:{n}'
+        group='normal'; subtotals={}; last=None
+        for ix,r in enumerate(gs):
+            where=f'{base} 표 {ix+1}행'
+            name=r['group']; merchant=word(r,'merchant');benefit=word(r,'benefit')
+            issues={};confirmed=[]
+            numeric_fields={'original':'original_amount','principal':'billed_principal','fee':'fee','balance':'remaining','benefit_amount':'benefit_amount','points':'points','sale':'installment_sale_amount'}
+            def issue(k,msg):
+                issues.setdefault(k,[])
+                if msg not in issues[k]:issues[k].append(msg)
+                err.append(f'{where}: {msg}')
+            def opt_blank(k):
+                c=r.get(k) or {}
+                return c.get('optical_blank_verified') is True and c.get('ink') is False and not word(r,k) and not (c.get('alt') or {}).get('text')
+            def textual(k,field,threshold=.69):
+                c=r.get(k) or {};value=word(r,k);alt=(c.get('alt') or {}).get('text')
+                if value and c.get('score',1)<threshold:issue(field,f'{k} 판독 신뢰도가 낮습니다.')
+                normalize=card_identity if k=='card' else fold
+                if alt and value and normalize(value)!=normalize(alt):issue(field,f'{k} 전체/칸 판독 불일치.')
+            def readnum(k):
+                if not r.get(k) or opt_blank(k):return None
+                field=numeric_fields.get(k,k)
+                cell=r[k];primary=cell.get('text','');alt=cell.get('alt') or {}
+                reads=[(cash(primary),cell.get('score',1))]
+                if alt.get('text'):reads.append((cash(alt['text']),alt.get('score',0)))
+                valid=[(v,c) for v,c in reads if v is not None]
+                if not valid:issue(field,f'{k} 숫자가 불명확합니다.');return None
+                if any(v is None for v,_ in reads):issue(field,f'{k} 판독 경로 중 숫자가 불명확합니다.')
+                if len(set(v for v,_ in valid))>1:issue(field,f'{k} 전체/칸 숫자 판독 불일치.')
+                if max(c for _,c in valid)<.69:issue(field,f'{k} 숫자 판독 신뢰도가 낮습니다.')
+                return max(valid,key=lambda vc:vc[1])[0]
+            if name.endswith('total'):
+                target={'normal_total':'일시불합계','inst_total':'할부합계','total':'이용금액합계'}.get(name)
+                if not target or not similar(merchant,target):err.append(f'{where}: 소계/총계 제목을 확인하지 못했습니다.')
+                if name in subtotals:err.append(f'{where}: 중복된 소계/총계.')
+                subtotals[name]={k:readnum(k) for k in ('principal','fee','balance','points')}
+                if subtotals[name]['principal'] is None:err.append(f'{where}: 인쇄 결제원금 합계가 비어 있습니다.')
+                if name=='normal_total':group='inst'
+                elif name=='inst_total':group='total'
+                else:group='done'
+                last=None;continue
+            if name!=group or name not in ('normal','inst'):err.append(f'{where}: 일시불/할부 범위가 맞지 않습니다.');continue
+            original,principal,fee,balance,ben,pts,sale=[readnum(k) for k in ('original','principal','fee','balance','benefit_amount','points','sale')]
+            rawdate=word(r,'date'); card=word(r,'card'); installment=word(r,'installment'); step=term=None
+            if name=='inst':
+                m=re.fullmatch(r'(\d{1,2})[/／](\d{1,2})',fold(installment))
+                if not m or not 1<=int(m[2])<=int(m[1]):
+                    issue('installment_months','할부 개월/회차를 확정하지 못했습니다.');issue('installment_round','할부 개월/회차를 확정하지 못했습니다.')
+                else:term,step=map(int,m.groups())
+            date_iso=as_date(rawdate,p,step,term,name=='inst');typ='할부' if name=='inst' else '일시불'
+            discount_carry=not rawdate and not card and not merchant and last is not None and name=='normal' and all(v is None for v in (original,principal,fee,balance,pts,sale)) and ben is not None and ben<0 and bool(benefit)
+            # The row shape demonstrates a linked benefit, not that the date pixels are blank.
+            date_blank_verified=bool(discount_carry and (r.get('date') or {}).get('blank_verified') is True and (r.get('date') or {}).get('blank_evidence')=='explicit_ancillary_section_visible_blank' and (r.get('date') or {}).get('ink') is False)
+            if discount_carry:
+                date_iso=None;merchant=last['merchant'];card=last['card'];typ='혜택차감'
+                if not date_blank_verified:issue('date','부속 혜택 이용일 원본 공란 확인 필요.')
+                # Original principal on the previous line already includes this discount: do not double bill.
+                last['_extra']+=ben
+            else:
+                if not rawdate or not date_iso:issue('date','이용일을 인쇄 이용기간과 연결하지 못했습니다.')
+                textual('date','date');textual('card','card');textual('merchant','merchant',.88)
+                if not card or not re.search(r'\d',card):issue('card','이용카드 식별값 누락.')
+                if not merchant or not re.search(r'[가-힣A-Za-z]',merchant):issue('merchant','가맹점 이름 누락.')
+                if original is None:issue('original_amount','이용금액을 확인하지 못했습니다.')
+                # Fully point-paid normal purchase can have blank principal. Validate signed credit independently.
+                if principal is None:
+                    if name=='normal' and original is not None and ben==-original and fold(benefit)=='포인트사용' and opt_blank('principal') and not any(k in issues for k in ('original_amount','benefit_amount','benefit_type')):principal=0
+                    else:issue('billed_principal','원금 칸이 비었지만 전액 포인트 사용 근거가 없습니다.')
+            if month is None:issue('statement_month','명세월을 인쇄 이용기간에서 확정하지 못했습니다.')
+            textual('benefit','benefit_type')
+            if name=='inst':
+                textual('installment','installment_months');textual('installment','installment_round')
+            if not discount_carry:
+                for k,val in (('fee',fee),('balance',balance),('benefit_amount',ben),('points',pts),('benefit',benefit or None)):
+                    if val is None:
+                        field=numeric_fields.get(k,'benefit_type')
+                        if opt_blank(k):confirmed.append(field)
+                        elif field not in issues:issue(field,f'{k} 원문 공란 미확증.')
+                if name=='normal' and not installment:
+                    if opt_blank('installment'):confirmed.extend(['installment_months','installment_round'])
+                    else:
+                        issue('installment_months','할부 칸 원문 공란 미확증.')
+                        issue('installment_round','할부 칸 원문 공란 미확증.')
+                if name=='normal' and installment:
+                    issue('type','일시불 영역에 할부 표시가 있습니다.')
+                if any(k in issues for k in ('billed_principal','fee')):
+                    issue('billed_amount','결제원금 또는 수수료 미확정.')
+            row=dict(page=n,statement_month=month,date=date_iso,merchant=merchant,original_amount=original,billed_principal=principal,
+                fee=fee,billed_amount=principal+(fee or 0) if principal is not None else None,installment=installment or None,
+                installment_months=term,installment_round=step,type=typ,card=card or None,remaining=balance,benefit_amount=ben,benefit_type=benefit or None,
+                date_blank_eligible=discount_carry,date_blank_verified=date_blank_verified,
+                ancillary_nonbilling_verified=False,
+                field_issues=issues,confirmed_blank_fields=sorted(set(confirmed)),
+                linked_source=last['source'] if discount_carry and last else None,
+                date_blank_evidence='explicit_ancillary_section_visible_blank' if date_blank_verified else None,
+                date_source='printed' if date_iso and rawdate else None,date_role='usage' if date_iso and rawdate else None,
+                statement_scope=statement_scope,period_end=period_end,
+                period_end_source='printed_installment_window' if period_end else None,
+                note='직전 거래의 부속 혜택(거래일 원본 공란 확인 필요)' if discount_carry and not date_blank_verified else ('직전 거래의 부속 혜택(원문 날짜 공란 확인)' if discount_carry else None),points=pts,point_type=word(r,'point_type') or None,installment_sale_amount=sale,source=f'{n}쪽 표 {ix+1}행',
+                _group=name,_extra=0)
+            if not discount_carry:last=row
+            rows.append(row)
+        if group!='done' or set(subtotals)!={'normal_total','inst_total','total'}:
+            err.append(f'{base}: 일시불·할부·최종 합계가 모두 끝나지 않았습니다.')
+        # Independent printed monetary checks for each block and page; never solve unknown values from totals.
+        def check(desc,ex,av,metric=None):
+            ok=ex==av
+            ci=dict(name=f'{base} {month or "?"} {desc}',expected=ex,actual=av,ok=ok,page=n,statement_month=month)
+            if metric:ci['metric']=metric
+            out['checks'].append(ci)
+            if not ok:err.append(f'{base}: {desc} 차이.')
+        for scope,expected in subtotals.items():
+            rr=[v for v in rows if scope=='total' or v['_group']+'_total'==scope]
+            for k,outk in [('principal','billed_principal'),('fee','fee'),('balance','remaining'),('points','points')]:
+                actual=sum(v[outk] or 0 for v in rr)
+                if expected[k] is not None:check(scope+' '+k,expected[k],actual,outk if scope=='total' and outk in ('billed_principal','fee') else None)
+                elif actual:err.append(f'{base}: 상세 내역이 있는데 {scope} {k} 인쇄 합계가 없습니다.')
+        for v in rows:
+            if v['type']=='일시불' and v['original_amount'] is not None and v['billed_principal'] is not None:
+                if v['original_amount']+(v['benefit_amount'] or 0)+v['_extra']!=v['billed_principal']:
+                    why='이용금액과 청구할인/포인트를 반영한 원금 불일치.'
+                    err.append(f"{v['source']}: {why}")
+                    for field in ('original_amount','billed_principal','benefit_amount','billed_amount'):
+                        v['field_issues'].setdefault(field,[]).append(why)
+            for k in ('_group','_extra'):del v[k]
+        # Blank appearance is necessary but not sufficient: the same page must
+        # have independently reconciled printed controls and no structural errors.
+        page_checks=[c for c in out['checks'] if c.get('page')==n]
+        page_structure_verified=len(err)==page_err_start and bool(page_checks) and all(c['ok'] for c in page_checks)
+        by_source={v['source']:v for v in rows}
+        for i,v in enumerate(rows):
+            if v['type']!='혜택차감':continue
+            linked=by_source.get(v.get('linked_source'))
+            exact_label=fold(v.get('benefit_type') or '') in {'청구할인','추가청구할인','청구할인추가'}
+            same=bool(linked and i>0 and rows[i-1] is linked and linked['type']=='일시불'
+                and linked.get('statement_scope')==v.get('statement_scope') and linked.get('statement_month')==v.get('statement_month')
+                and linked.get('card') is not None and linked.get('card')==v.get('card')
+                and linked.get('merchant') and linked.get('merchant')==v.get('merchant')
+                and linked.get('original_amount') is not None and linked.get('billed_principal') is not None)
+            amount_ok=all(v.get(k) is None for k in ('original_amount','billed_principal','fee','billed_amount','remaining','points')) and isinstance(v.get('benefit_amount'),int) and v['benefit_amount']<0
+            v['ancillary_nonbilling_verified']=bool(page_structure_verified and v['date_blank_verified'] and same and amount_ok and exact_label)
+            if not v['ancillary_nonbilling_verified']:
+                v['date_blank_verified']=False;v['date_blank_evidence']=None
+                why='부속 혜택의 원문 연결 및 비청구 구조 검증 필요.'
+                err.append(f"{v['source']}: {why}")
+                for k in ('date','type','merchant','card','benefit_amount'):
+                    v['field_issues'].setdefault(k,[]).append(why)
+
+        for v in rows:
+            if v['date_blank_verified'] and not page_structure_verified:
+                v['date_blank_verified']=False
+                v['date_blank_evidence']=None
+                v['note']='직전 거래의 부속 혜택(동일 명세서 구조 검산 확인 필요)'
+                err.append(f"{v['source']}: 부속 혜택 날짜 공란의 구조 검산 확인 필요.")
+        out['rows'].extend(rows);out['covered_pages'].append(n)
+    if not out['rows']:out['errors'].append('확정할 삼성 상세 행이 없습니다.')
+    if not out['checks']:out['errors'].append('독립 인쇄 합계 대조가 없습니다.')
+    out['errors']=list(dict.fromkeys(out['errors']))
+    return out

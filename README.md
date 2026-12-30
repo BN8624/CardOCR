@@ -1,5 +1,3 @@
-# CardOCR
+# CardOCR (development source)
 
-Windows CPU 기반 한국어 카드명세서 OCR → Excel 변환 실험 프로젝트입니다.
-
-현재 개발·검증 중입니다. 실제 명세서의 자동 검산 완료나 Windows 오프라인 안전성은 아직 보장하지 않습니다. 고객 자료는 이 저장소에 올리지 마세요.
+Korean scanned card statement OCR → Excel prototype. See [한국어 개발 안내](README_KO.md). This source is not production-ready and Windows is synthetic-only. Never commit real statements or OCR outputs. Models and binaries are not included.
