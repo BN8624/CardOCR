@@ -26,3 +26,15 @@ fields는 principal(원금), fee(수수료), billed(당월 결제금액) 세 키
 이 도구는 물리행 대응과 정답의 진위를 스스로 입증하지 않습니다. 원본 PDF를 별도로 보고 행·금액을 검토하고, Excel 출력의 승인/검토 상태 및 원본행 대응을 별도 추출기로 검증해야 합니다. 실제 앱 출력용 어댑터는 아직 없습니다. 행별 원본 이미지와 Excel 연결이 없으면 이 도구만으로 실문서 정확도를 인증할 수 없습니다. 날짜·가맹점·다른 열은 이 게이트의 평가 범위가 아닙니다.
 
 개발에 사용한 PDF의 다른 행은 독립 검증이 아닙니다. 새로운 문서/서식 단위 보류 세트로 재검증하고, 카드별 수치와 검토율을 별도 보고하세요. CI는 이 계산기의 합성 테스트만 실행하며 실제 문서나 OCR 모델을 사용하지 않습니다.
+
+## 실제 Excel 읽기 (로컬 선택 도구)
+
+`openpyxl 3.1.5`가 이미 설치된 로컬 Python에서 실행합니다. 앱의 거래내역에는 물리행 ID가 포함되지 않으므로 독립 검토자가 원본에 대응한 매핑을 별도 JSON으로 제공해야 합니다. 순서만 보고 자동 대응하지 않습니다. 매핑 형식은 `schema:1`, `kind:"independent_source_row_mapping"`, `workbook_sha256`(변환 직후 Excel SHA-256), `rows` 배열이며 각 요소는 issuer/document/page/physical_row와 sheet/excel_row를 포함합니다.
+
+```powershell
+py -3 tools/issuer_xlsx_adapter.py result.xlsx mapping.json truth.json > private/evaluation.json
+py -3 tools/issuer_evaluation_gate.py private/evaluation.json
+py -3 -m unittest discover -s tools -p test_issuer_xlsx_adapter.py -v
+```
+
+입력 truth.json에는 독립 원본 truth와 documents만 포함합니다(candidate 제외). 어댑터는 실제 Excel의 L/M/N 금액만 읽고 원본 정답을 생성하지 않습니다. 빈 셀은 확정 빈칸과 OCR 누락을 구분할 수 없으므로 항상 review로 처리합니다. 해시가 다르거나 물리행 대응이 불완전·중복되거나 수식·잘못된 열·별도조정 시트가 있으면 실패합니다. 별도조정은 다른 금액 의미를 가지므로 추후 별도 스키마 없이는 통과시킬 수 없습니다. 이 도구는 원본 대응의 진위를 입증할 수 없고 CI의 필수 의존성도 추가하지 않습니다.

@@ -1,0 +1,85 @@
+"""Read-only extraction of CardOCR financial cells with explicit source-row mapping."""
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+from issuer_evaluation_gate import key, valid_money
+
+NORMAL = "거래내역"
+REVIEW = "검토필요_거래내역"
+HEADER = {"L1": "당월 결제원금", "M1": "당월 수수료", "N1": "당월 결제금액"}
+COLS = {"principal": "L", "fee": "M", "billed": "N"}
+ISSUER_LABELS = {"NH": "농협", "SHINHAN": "신한", "HYUNDAI": "현대", "SAMSUNG": "삼성"}
+
+
+def extract(workbook_bytes, mapping):
+    from openpyxl import load_workbook
+    if mapping.get("schema") != 1 or mapping.get("workbook_sha256") != hashlib.sha256(workbook_bytes).hexdigest():
+        raise ValueError("workbook hash or mapping schema mismatch")
+    if mapping.get("kind") != "independent_source_row_mapping":
+        raise ValueError("independent source mapping required")
+    w = load_workbook(io.BytesIO(workbook_bytes), read_only=True, data_only=False)
+    try:
+        names = set(w.sheetnames)
+        if names == {NORMAL}:
+            sheet_name = NORMAL
+        elif names == {REVIEW, "검토필요"}:
+            sheet_name = REVIEW
+        else:
+            raise ValueError("unsupported/ambiguous workbook schema (including adjustment sheets)")
+        s = w[sheet_name]
+        if s["A1"].value != "카드사" or any(s[c].value != h for c,h in HEADER.items()):
+            raise ValueError("unexpected transaction columns")
+        source = {}
+        physical = set()
+        for row in mapping["rows"]:
+            k = key(row)
+            n = row.get("excel_row")
+            if row.get("sheet") != sheet_name or type(n) is not int or n < 2 or n in source:
+                raise ValueError("ambiguous Excel row mapping")
+            if k in physical:
+                raise ValueError("duplicate physical source row mapping")
+            source[n] = row
+            physical.add(k)
+        if set(source) != set(range(2, s.max_row + 1)):
+            raise ValueError("mapping does not cover all Excel transaction rows")
+        result = []
+        for n, cells in enumerate(s.iter_rows(min_row=2, max_col=21), 2):
+            row = source[n]
+            if cells[0].value != ISSUER_LABELS[row["issuer"]]:
+                raise ValueError("issuer mismatch")
+            fields = {}
+            for name, col in COLS.items():
+                cell = cells[ord(col)-65]
+                if cell.value is None:
+                    # The normal writer does not distinguish source blank and missing.
+                    fields[name] = {"status": "review"}
+                elif cell.data_type != "n" or not valid_money(cell.value):
+                    raise ValueError("unexpected non-integer/formula monetary cell")
+                else:
+                    fields[name] = {"status": "approved", "value": cell.value}
+            result.append({k: row[k] for k in ("issuer", "document", "page", "physical_row")} | {"fields":fields})
+        return result
+    finally:
+        w.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("xlsx", type=Path)
+    p.add_argument("mapping", type=Path)
+    p.add_argument("truth_manifest", type=Path)
+    args = p.parse_args()
+    try:
+        m = json.loads(args.truth_manifest.read_text(encoding="utf-8-sig"))
+        if "candidate" in m or "truth" not in m or m.get("schema") != 1:
+            raise ValueError("source truth manifest only required")
+        m["candidate"] = extract(args.xlsx.read_bytes(), json.loads(args.mapping.read_text(encoding="utf-8-sig")))
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        p.exit(2, str(e)+"\n")
+    print(json.dumps(m, ensure_ascii=True, indent=2))
+
+
+if __name__ == "__main__":
+    main()
