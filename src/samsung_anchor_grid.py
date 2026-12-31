@@ -278,10 +278,31 @@ def discover(page,im):
         if not isinstance(b,(list,tuple)) or len(b)!=4:continue
         if not (0<=b[0]<b[2]<=W and 0<=b[1]<b[3]<=H):continue
         tokens.append((fold(t.get('text','')),tuple(float(v)*f for v in b)))
-    left,span,heads=header_fit(tokens,h)
+    preliminary_slope=None
+    try:
+        left,span,heads=header_fit(tokens,h)
+    except HeaderEvidenceError:
+        # A tilted row can place the required principal heading outside the
+        # raw y-window. Independently estimate the slope from printed rules
+        # between exact date/total labels; then apply the same header fit in
+        # rectified coordinates, retaining the original boxes for all checks.
+        dates=[b for t,b in tokens if t in HEADINGS['date'][0] and .025*N<b[0]<.16*N and b[1]<.20*h]
+        totals=[b for t,b in tokens if t=='이용금액합계' and .08*N<b[0]<.40*N]
+        if len(dates)!=1 or len(totals)!=1 or totals[0][1]<=dates[0][3]:raise
+        _,preliminary_slope=deskew(gray,.05*N,.90*N,round(dates[0][1]-18),round(totals[0][3]+18))
+        if abs(preliminary_slope)<.030:raise
+        def shifted(b):
+            dy=preliminary_slope*(b[0]+b[2])/2
+            return (b[0],b[1]-dy,b[2],b[3]-dy)
+        adjusted=[(t,shifted(b)) for t,b in tokens]
+        left,span,refitted=header_fit(adjusted,h)
+        heads=[b for _,b in tokens if shifted(b) in refitted]
+        if len(heads)!=len(refitted):raise HeaderEvidenceError('ambiguous deskewed header mapping')
     labels=subtotal_labels(tokens,max(b[3] for b in heads),left,span)
     y0=max(0,round(min(b[1] for b in heads)-18));y1=min(h-1,round(labels[-1][1][3]+18))
     small,slope=deskew(gray,left,span,y0,y1)
+    if preliminary_slope is not None and abs(slope-preliminary_slope)>.002:
+        raise HeaderEvidenceError('deskewed header and table rules disagree')
     # Actual long rule locations, not footer text; detect only inside anchored ROI.
     m=(small<205).astype('uint8');l,r=max(0,round(left)-8),min(N,round(left+span)+8)
     # The nearest-neighbour *structural* bitmap preserves thin printed

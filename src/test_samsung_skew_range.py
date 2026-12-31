@@ -10,8 +10,10 @@ from samsung_anchor_grid import discover, discover_cancel
 from test_samsung_anchor_grid import canvas
 
 
-def rotated(angle):
+def rotated(angle, missing_principal=False):
     page, image = canvas(("normal", "inst"), (3, 3), True)
+    if missing_principal:
+        image[122:140, 550:650] = 255
     h, w = image.shape
     matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1)
     image = cv2.warpAffine(image, matrix, (w, h), borderValue=255)
@@ -24,8 +26,8 @@ def rotated(angle):
 
 
 class DeskewRange(unittest.TestCase):
-    def test_supported_positive_skew_preserves_physical_inventory(self):
-        for angle in (0, .5, 1.5, 2, 2.5, 3):
+    def test_supported_both_skew_signs_preserve_physical_inventory(self):
+        for angle in (-2.5, -2, -1.5, 0, .5, 1.5, 2, 2.5, 3):
             with self.subTest(angle=angle):
                 page, image = rotated(angle)
                 layout = discover(page, image)
@@ -42,22 +44,24 @@ class DeskewRange(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     discover(page, image)
 
+    def test_negative_skew_header_cannot_be_fabricated(self):
+        page, image = rotated(-2.5)
+        page["tokens"] = [t for t in page["tokens"]
+                          if t["text"] != "원금"]
+        with self.assertRaises(ValueError):
+            discover(page, image)
+
     def test_missing_principal_band_still_detected_at_extended_skew(self):
         # Remove a physical principal band before rotation, keeping its date.
-        page, image = canvas(("normal", "inst"), (3, 3), True)
-        image[122:140, 550:650] = 255
-        h, w = image.shape
-        matrix = cv2.getRotationMatrix2D((w / 2, h / 2), 2.5, 1)
-        image = cv2.warpAffine(image, matrix, (w, h), borderValue=255)
-        for token in page["tokens"]:
-            a,b,c,d=token["box"]
-            v=np.array([[a,b,1],[c,b,1],[a,d,1],[c,d,1]]) @ matrix.T
-            token["box"]=[v[:,0].min(),v[:,1].min(),v[:,0].max(),v[:,1].max()]
-        try:
-            layout=discover(page,image)
-        except ValueError:
-            return
-        self.assertTrue(layout["diagnostics"]["anchor_ambiguous"])
+        for angle in (-2.5, 2.5):
+            with self.subTest(angle=angle):
+                page, image = rotated(angle, missing_principal=True)
+                try:
+                    layout=discover(page,image)
+                except ValueError:
+                    continue
+                self.assertTrue(layout["diagnostics"]["anchor_ambiguous"])
+
 
 
 if __name__ == "__main__":
