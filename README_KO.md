@@ -22,3 +22,14 @@
 `ORT_DISABLE_TELEMETRY=1`은 사전 설정하고 네트워크 차단 보호를 별도로 적용합니다. Windows 연결 상태 확인이나 Python 요청 차단만으로 네이티브 모든 통신이 차단된다고 보장하지 않습니다. 모델·패키지는 명시 설치 단계에서만 내려받고 해시 검사, 실제 실행에는 외부 API 또는 LLM 호출을 넣지 않습니다. Windows는 검증한 동봉 가상 PDF의 동일 불변 바이트를 PDFium에 전달해 원래 경로를 다시 열지 않습니다. 이는 Windows OS 네이티브 차단 검증을 대신하지 않습니다. 모델 및 의존성 출처 `src/licenses/`와 `src/model_setup.py`, 라이선스 범위 `LICENSING.md`.
 
 가상 회귀 및 공개 이슈별 변경: [안전 회귀 기록](docs/SAFETY_REGRESSION_KO.md), [팀 작업 규칙](docs/TEAM_WORKFLOW_KO.md).
+
+
+## Synthetic regression CI (#8)
+
+[CI synthetic gate and explicit model-less skip instructions](docs/CI_SYNTHETIC.md).
+
+
+ 
+### #6 청구월 직접 원문 근거 합성 대조
+신규 synthetic_explicit_month_ok.pdf / synthetic_explicit_month_bad_total.pdf / synthetic_explicit_month_fee_policy.pdf에는 완전한 명시 명세연월을 추가했습니다. 초기 세 PDF는 바꾸지 않았습니다. 명시 청구월이 없으면 J열은 공란으로 두고, 다른 검증에 문제가 없으면 정상 변환합니다. 정상/합계 오류/연회비 정책 종단 대조에는 명시 청구월 추가형을 사용합니다. 이 변경은 실물 목적이 아니며 해시 고정 가상만 허용합니다.
+이번 #6 후속 보완 대상은 농협·신한·현대·삼성 4개사입니다. 원문 청구월 미표기는 선택 메타데이터로 남겨 J열을 비웁니다. 명시된 월의 형식 오류, 서로 상충하는 같은 역할의 월, 잘못된 검산 월 근거는 정상 저장을 차단합니다. 금액 검산은 확인된 물리 쪽/명세서 구간으로 분리하며, 월을 검산 조건에 사용하는 경우 타입과 원문 또는 사용자 확인 근거가 유효해야 합니다. 연회비 등 원문 무일자 행은 월이 없어도 동일 물리 명세서 범위·직접 인쇄 이용기간 말일(없으면 같은 카드의 가장 늦은 직접 인쇄 이용일) 근거가 충분한 경우에만 기존 날짜 정책을 적용합니다. 상충·혼합 월, 미확인 범위, 원본 공란 미확인은 차단합니다. 국민카드 파서는 기존 공개 be96c0a 기준을 유지하며 기존 회귀시험도 삭제하지 않습니다. 이 검증은 합성 자료/직접 CLI와 CI 범위이며 실물 재검증 또는 정상 변환율 보증이 아닙니다.

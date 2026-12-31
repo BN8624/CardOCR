@@ -97,14 +97,135 @@ def _top(pg):
                 val=number(o['text'])
                 if x>x1 and x<w*.56 and abs((b+d)/2-ys)<max((y1-y0)*.7,h*.006) and val is not None:near.append(val)
             if len(near)==1:labels.append(near[0])
-    # A month requires a labelled year and month, never transaction-date inference.
-    sm=[]
-    for t in ts:
-        v=_key(t['text'])
-        for pat in [r'(20\d\d)[년./-](\d{1,2})월(?:이용대금)?(?:명세서|청구서)',r'(?:명세월|청구년월|청구연월)[:：]?(20\d\d)[년./-](\d{1,2})']:
-            for m in re.finditer(pat,v):
-                if 1<=int(m[2])<=12:sm.append(f'{m[1]}-{int(m[2]):02d}')
-    return title,labels[0] if len(labels)==1 else None,sm[0] if len(set(sm))==1 else None
+    month,_=printed_billing_month(pg)
+    return title,labels[0] if len(labels)==1 else None,month
+
+
+_MONTH_LABEL=re.compile(r'^(?:명세월|청구년월|청구연월|청구월)([:：]?)(.*)$')
+_MONTH_TITLE=re.compile(r'^(?:현대카드)?(.*?)(?:이용대금)?(?:명세서|청구서)$')
+_FULL_MONTH=re.compile(r'(\d{4})(?:년|[./-])(\d{1,2})월?')
+_PARTIAL_MONTH=re.compile(r'(\d{1,2})월?')
+
+def _month_value(value):
+    m=_FULL_MONTH.fullmatch(value)
+    if m:
+        yy,mm=map(int,m.groups())
+        if 1900<=yy<=2100 and 1<=mm<=12:return f'{yy:04d}-{mm:02d}',mm
+        return None,None
+    m=_PARTIAL_MONTH.fullmatch(value)
+    if m and 1<=int(m[1])<=12:return None,int(m[1])
+    return None,None
+
+def printed_billing_evidence(pg,header_y=None):
+    """Read only explicit billing labels in the header area.
+
+    An absent label and a genuinely month-only title are optional. A malformed,
+    low-confidence, unreadable labeled value or contradictory claims are not
+    absence and must never be repaired by a caller-supplied month.
+    """
+    w,h=pg['width'],pg['height'];ts=pg.get('tokens',[])
+    if header_y is None:
+        heads=[(t['box'][1]+t['box'][3])/2/h for t in ts
+               if '이용일' in _key(t['text']) and .05<(t['box'][0]+t['box'][2])/2/w<.23
+               and (t['box'][1]+t['box'][3])/2/h<.65]
+        header_y=min(heads,default=.15)
+    top=[t for t in ts if (t['box'][1]+t['box'][3])/2/h < header_y-.002]
+    claims=set();months=set();invalid=False
+    def accept(value,score):
+        nonlocal invalid
+        full,mm=_month_value(value)
+        if mm is None or type(score) not in (int,float) or not .8<=score<=1:
+            invalid=True;return
+        months.add(mm)
+        if full:claims.add(full)
+    def adjacent(t,side):
+        x,y,X,Y=t['box'];cy=(y+Y)/2
+        near=[]
+        for q in top:
+            if q is t:continue
+            a,b,c,d=q['box']
+            dx=a-X if side=='right' else x-c
+            if 0<=dx<=.20*w and abs((b+d)/2-cy)<=max(.006*h,.7*(Y-y)):
+                near.append((dx,q))
+        return [q for _,q in sorted(near,key=lambda z:z[0])]
+    for t in top:
+        v=_key(t['text']);score=t.get('score',0)
+        m=_MONTH_LABEL.fullmatch(v)
+        if m:
+            sep,val=m.groups()
+            if not sep and val and not (val[0].isdigit() or re.match(r'[Oo]\d',val)):
+                # "청구월별 상세" is a heading, not a printed monthly value.
+                continue
+            if val:
+                accept(val,score)
+            else:
+                # OCR commonly separates a printed label from its value.
+                # Read the nearest same-line field, never skip a malformed
+                # first value in order to borrow a later unrelated month.
+                nearby=adjacent(t,'right')
+                if not nearby:invalid=True
+                else:
+                    first=nearby[0]['box'][0]
+                    for q in nearby:
+                        if q['box'][0]-first > .005*w:break
+                        qs=q.get('score',0)
+                        accept(_key(q['text']),min(score,qs) if type(score) in (int,float) and type(qs) in (int,float) else 0)
+            continue
+        m=_MONTH_TITLE.fullmatch(v)
+        if not m or not m[1]:continue
+        val=m[1]
+        # Unlabeled business names or ordinary headings aren't month evidence.
+        # Only a title starting in a numeric-looking year/month is considered.
+        if not (val[0].isdigit() or re.match(r'[0Oo]\d',val)):continue
+        full,mm=_month_value(val)
+        if mm is not None and full is None and val.endswith('월'):
+            years=[q for q in adjacent(t,'left') if re.fullmatch(r'\d{4}년?',_key(q['text']))]
+            if years:
+                for q in years:accept(_key(q['text']).rstrip('년')+'년'+val,min(score,q.get('score',0)))
+                continue
+        accept(val,score)
+    if invalid:return None,'invalid',None
+    if len(claims)>1 or len(months)>1:return None,'conflict',None
+    if claims:return next(iter(claims)),'printed',next(iter(months))
+    if months:return None,'partial',next(iter(months))
+    return None,'absent',None
+
+def printed_billing_month(pg,header_y=None):
+    ym,state,_=printed_billing_evidence(pg,header_y)
+    return ym,state
+
+def resolve_billing_month(evidence,supplied=None):
+    month,state,month_number=evidence
+    source='printed' if state=='printed' else None
+    reason='원문 청구월 증거 형식/상충 확인 필요' if state in ('conflict','invalid') else None
+    if supplied is not None and not reason:
+        if month and month!=supplied or month_number is not None and month_number!=int(supplied[-2:]):
+            reason='사용자 청구월과 원문 청구월 충돌'
+        elif state in ('absent','partial'):
+            month=supplied;source='user'
+    return month,source,reason
+
+def verified_periods(doc,r):
+    """Shared legacy/compact/billing attestation syntax validation."""
+    verified={};entries=doc.get('verified_segments',[])
+    if not isinstance(entries,list):r['errors'].append('사용자 확인 구간 형식 오류');entries=[]
+    for entry in entries:
+        if not isinstance(entry,dict):r['errors'].append('사용자 확인 구간 형식 오류');continue
+        start=entry.get('start_page');month=entry.get('statement_month');year=entry.get('transaction_year')
+        if not (type(start) is int and 1<=start<=len(doc.get('pages',[])) and isinstance(month,str)
+            and re.fullmatch(r'20\d{2}-(?:0[1-9]|1[0-2])',month) and type(year) is int and 1900<=year<=2100
+            and entry.get('attestation') is True):
+            r['errors'].append('사용자 확인 구간의 월·연도·직접 확인 표시가 유효하지 않습니다.');continue
+        if start in verified:r['errors'].append('사용자 확인 구간의 시작 쪽이 중복됩니다.');continue
+        verified[start]=(month,year)
+    r['verified_segments']=[dict(start_page=k,statement_month=v[0],transaction_year=v[1],attestation=True) for k,v in sorted(verified.items())]
+    return verified
+
+def month_metadata(month,source):
+    return dict(statement_month=month,
+                statement_month_basis={'printed':'printed_statement','user':'user_attested'}.get(source) if month else None,
+                printed_statement_month=month if source=='printed' else None)
+
 
 def _page_number(pg):
     # Only explicit printed page counters; do not mistake transaction fractions
@@ -135,27 +256,15 @@ def _header_order(pg):
 def parse(doc):
     r={'issuer':'HYUNDAI','layout':'현대카드 11열 결제상세/결제 후 잔액/수수료','rows':[],'checks':[],'warnings':[],'errors':[],'covered_pages':[],'excluded_pages':[]}
     errs=r['errors'];warn=r['warnings'];rows=r['rows']; seg=None; noseg=0; seen_pages=set()
-    issues=Counter(); printed=[]; verified={};used=set()
-    entries=doc.get('verified_segments',[])
-    if not isinstance(entries,list):errs.append('사용자 확인 구간 형식 오류');entries=[]
-    for entry in entries:
-        if not isinstance(entry,dict):errs.append('사용자 확인 구간 형식 오류');continue
-        start=entry.get('start_page');month=entry.get('statement_month');year=entry.get('transaction_year')
-        valid=(type(start) is int and 1<=start<=len(doc.get('pages',[])) and
-               isinstance(month,str) and re.fullmatch(r'20\d{2}-(?:0[1-9]|1[0-2])',month) and
-               type(year) is int and 1900<=year<=2100 and entry.get('attestation') is True)
-        if not valid:errs.append('사용자 확인 구간의 월·연도·직접 확인 표시가 유효하지 않습니다.');continue
-        if start in verified:errs.append('사용자 확인 구간의 시작 쪽이 중복됩니다.');continue
-        verified[start]=(month,year)
-    r['verified_segments']=[dict(start_page=k,statement_month=v[0],transaction_year=v[1],attestation=True) for k,v in sorted(verified.items())]
+    issues=Counter(); printed=[]; verified=verified_periods(doc,r);used=set()
     if 'year' in doc or 'transaction_year' in doc:
         errs.append('구간별 직접 확인 없이 전체 연도를 지정할 수 없습니다.')
     en=None; segment_totals=[]; segment_fingerprints=set()
     def bad(page,why):issues[(page,why)]+=1
-    def check(label,e,a,metric=None,month=None):
+    def check(label,e,a,metric=None,scope=None):
         ch=dict(name=label,expected=e,actual=a,ok=e is not None and a is not None and e==a)
         if metric:ch['metric']=metric
-        if month and metric:ch['statement_month']=month
+        if scope and metric:ch['statement_scope']=scope
         r['checks'].append(ch)
         if e is None or a is None:errs.append(label+': 검산값 미확인')
         elif e!=a:errs.append(label+': 원본과 불일치')
@@ -174,14 +283,13 @@ def parse(doc):
         if all(z.get('original_amount') is not None and z.get('benefit_amount') is not None for z in subset):
             cnt=len(subset)-sum((z['original_amount']<0 or (z['original_amount']==0 and z['benefit_amount']<0 and z.get('billed_principal')==0)) for z in subset)
         check(f'구간 {n} 총합계 건수(음수취소·할인 상세 제외)',ct,cnt)
-        check(f'구간 {n} 상세 결제금액',bill,summ('billed_principal'),'billed_principal' if seg['month'] else None,seg['month'])
-        check(f'구간 {n} 수수료·이자',fee,summ('fee'),'fee' if seg['month'] else None,seg['month'])
-        check(f'구간 {n} 상단 총결제금액',seg['top'],summ('billed_amount'),'billed_amount' if seg['month'] else None,seg['month'])
-        if not seg['month']: errs.append(f'구간 {n}: 원본에 청구연월이 없거나 판독되지 않았습니다. 거래일로 추정하지 않았습니다.')
+        check(f'구간 {n} 상세 결제금액',bill,summ('billed_principal'),'billed_principal',seg['scope'])
+        check(f'구간 {n} 수수료·이자',fee,summ('fee'),'fee',seg['scope'])
+        check(f'구간 {n} 상단 총결제금액',seg['top'],summ('billed_amount'),'billed_amount',seg['scope'])
         seg=None
 
     for pg in doc.get('pages',[]):
-        pp=pg['page']; title,top,sm=_top(pg)
+        pp=pg['page']; title,top,_=_top(pg);evidence=printed_billing_evidence(pg);sm,month_state,month_number=evidence
         if pp in seen_pages:errs.append(f'{pp}쪽: 중복 페이지 번호');continue
         seen_pages.add(pp)
         marker=_page_number(pg)
@@ -192,12 +300,42 @@ def parse(doc):
                 bad(pp,'결제상세표의 필수 열 제목 불완전')
             if seg is not None:errs.append(f'{pp}쪽: 이전 구간 총합계 누락 또는 중복 구간')
             noseg+=1
-            supplied=verified.get(pp);year=None;period_conflict=False;period_source='printed' if sm else None
-            if supplied:
-                used.add(pp);user_month,year=supplied
-                if sm and sm!=user_month:errs.append(f'{pp}쪽: 사용자 청구월과 원문 청구월 충돌');period_conflict=True
-                elif not sm:sm=user_month;period_source='user'
-            seg={'n':noseg,'start':len(rows),'top':top,'month':sm,'year':year,'start_page':pp,'period_source':period_source,'period_conflict':period_conflict}
+            supplied=verified.get(pp);year=None;user_month=None
+            if supplied:used.add(pp);user_month,year=supplied
+            sm,period_source,period_error=resolve_billing_month(evidence,user_month)
+            if period_error:errs.append(f'{pp}쪽: {period_error}')
+            seg={'n':noseg,'start':len(rows),'top':top,'month':sm,'month_number':month_number,
+                 'year':year,'start_page':pp,'scope':f'HYUNDAI:segment:{pp}',
+                 'period_source':period_source,'period_error':period_error}
+        elif seg is not None:
+            prior_month=seg['month']
+            prior_number=int(prior_month[-2:]) if prior_month else seg.get('month_number')
+            conflict=(month_state in ('invalid','conflict')
+                      or (sm and prior_month and sm!=prior_month)
+                      or (month_number is not None and prior_number is not None and month_number!=prior_number))
+            if conflict:
+                seg['period_error']='원문 구간 청구월 증거 형식/상충 확인 필요'
+                errs.append(f"{pp}쪽: {seg['period_error']}")
+                for row in rows[seg['start']:]:
+                    row.setdefault('field_issues',{}).setdefault('statement_month',[]).append(seg['period_error'])
+            elif not seg['period_error']:
+                if month_number is not None:seg['month_number']=month_number
+                # A continuation's explicit label can prove a previously
+                # omitted month in the same still-open, physically delimited
+                # statement. It never replaces a conflicting printed/user value.
+                if sm and (prior_month is None or seg['period_source']=='user'):
+                    seg['month']=sm;seg['period_source']='printed'
+                    for row in rows[seg['start']:]:
+                        row.update(month_metadata(sm,'printed'));row['period_source']='printed'
+                        note=row.get('note','')
+                        row['note']=' / '.join(x for x in note.split(' / ') if x!='청구월: 사용자 직접 확인')
+                        dt=row.get('date')
+                        if dt and len(dt)==10 and dt[:7]>sm:
+                            row.setdefault('field_issues',{}).setdefault('date',[]).append('청구월 이후 거래일')
+                            bad(row['page'],'거래일이 청구월 이후')
+                            if row.get('date_source')=='user':
+                                row.setdefault('field_issues',{}).setdefault('statement_month',[]).append('사용자 제공 연도와 청구월 충돌')
+                                bad(row['page'],'사용자 제공 연도와 청구월 충돌')
         if seg is None:
             errs.append(f'{pp}쪽: 독립 결제상세 제목 또는 연속 구간을 확인할 수 없음');continue
         try:
@@ -242,8 +380,7 @@ def parse(doc):
                 field_issues.setdefault(field,[]).append(reason)
             if dprob:bad(pp,'거래일 '+dprob);mark('date',dprob)
             if not dt or len(dt)!=10:mark('date','원문 거래연도 또는 이용일 미확정')
-            if not ym:mark('statement_month','청구월 미확정')
-            if seg.get('period_conflict'):mark('statement_month','사용자 청구월과 원문 충돌')
+            if seg.get('period_error'):mark('statement_month',seg['period_error'])
             date_source='printed' if original_date and len(original_date)==10 else None
             if year and original_date and len(original_date)==5 and dt and len(dt)==10:date_source='user'
             if dt and len(dt)==10 and ym and dt[:7]>ym:bad(pp,'거래일이 청구월 이후');mark('date','청구월 이후 거래일')
@@ -271,7 +408,7 @@ def parse(doc):
             if seg['period_source']=='user':notes.append('청구월: 사용자 직접 확인')
             if date_source=='user':notes.append('거래연도: 사용자 직접 확인')
             if rate and re.fullmatch(r'[+-]?\d+(?:\.\d+)?',_key(rate)):notes.append('적립/할인율: '+_key(rate)+'%')
-            rows.append(dict(**vals,field_issues=field_issues,confirmed_blank_fields=confirmed_blank_fields,page=pp,statement_month=ym,date=dt,merchant=merchant,card=None,card_product=product,note=' / '.join(notes),installment=str(vals['installment_months']) if vals['installment_months'] else None,source_date=original_date,segment_start_page=seg['start_page'],period_source=seg['period_source'],date_source=date_source,type=kind,cancel=kind=='취소',benefit_type='할인' if benefit is not None and benefit<0 else '적립',billed_amount=bill+fee if bill is not None and fee is not None else None,source=f"{pp}쪽 y={b['y']}",source_y=b['y']))
+            rows.append(dict(**vals,field_issues=field_issues,confirmed_blank_fields=confirmed_blank_fields,page=pp,statement_scope=seg['scope'],**month_metadata(ym,seg['period_source']),date=dt,merchant=merchant,card=None,card_product=product,note=' / '.join(notes),installment=str(vals['installment_months']) if vals['installment_months'] else None,source_date=original_date,segment_start_page=seg['start_page'],period_source=seg['period_source'],date_source=date_source,type=kind,cancel=kind=='취소',benefit_type='할인' if benefit is not None and benefit<0 else '적립',billed_amount=bill+fee if bill is not None and fee is not None else None,source=f"{pp}쪽 y={b['y']}",source_y=b['y']))
         r['covered_pages'].append(pp)
     # Counters may restart at a new statement segment. A jump within a
     # segment, missing final page, or ambiguous counter must not be accepted.

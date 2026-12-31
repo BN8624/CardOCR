@@ -69,6 +69,130 @@ def _month(ts,total_y):
     except ValueError:pass
     return None
 
+def _header_month_evidence(ts):
+    """Keep absent month metadata distinct from malformed or conflicting claims."""
+    stated=set();payments=set();payment_months=set();stated_partial=set();payment_partial=set();bad_statement=False;bad_payment=False
+    top=[z for z in ts if z['y']<.12]
+    prefix=r'(?:청구연월|청구년월|청구월|명세연월|명세년월|명세월|이용대금명세서|명세서)'
+    suffix=r'(?:이용대금명세서|명세서|청구분|청구연월|청구년월|청구월|명세연월|명세년월|명세월)'
+    statement_field=r'(?:청구연월|청구년월|청구월|명세연월|명세년월|명세월)'
+    payment_field=r'(?:결제연월|결제년월|결제월|납부연월|납부년월|납부월)'
+    # Month OCR may contain a visibly wrong digit/letter. Do not parse a
+    # shorter numeric prefix ("1" from "1O", "05" from "051") as a month.
+    raw_month=r'(\d{4})(?:년|[./-])([0-9A-Za-z?]+)(?:월)?'
+    prefix_month=re.compile(prefix+r'[:：]?'+raw_month)
+    suffix_month=re.compile(raw_month+r'(?:분)?'+suffix)
+    payment_prefix=re.compile(payment_field+r'[:：]?'+raw_month)
+    payment_suffix=re.compile(raw_month+r'(?:분)?'+payment_field)
+    full_date=r'(20\d{2})[.년/\-]+(\d{1,2})[.월/\-]+(\d{1,2})(?:일|\.)?(?!\d)'
+    payment_date_field=r'(?:결제예정일|결제일|납부일|자동이체일)'
+    payment_pattern=re.compile(payment_date_field+r'[:：]?'+full_date)
+    payment_date_month_claim=re.compile(payment_date_field+r'[:：]?'+raw_month)
+    # Explicit full-date values labelled as a month are malformed in either
+    # label order, even when the date itself is a valid date.
+    raw_day=r'\d{4}[년./-][0-9A-Za-z?]+[월./-][0-9A-Za-z?]+(?:일|\.)?(?:분)?'
+    statement_day_prefix=re.compile(prefix+r'[:：]?'+full_date)
+    statement_day_suffix=re.compile(raw_day+suffix)
+    payment_day_prefix=re.compile(payment_field+r'[:：]?'+full_date)
+    payment_day_suffix=re.compile(raw_day+payment_field)
+    other_role=re.compile(r'(?:결제예정일|결제일|납부일|자동이체일|이용기간|결제연월|결제년월|결제월|납부연월|납부년월|납부월)[:：]?$|[~～〜]$')
+    statement_role=re.compile(statement_field+r'[:：]?$')
+    date_tail=re.compile(r'^(?:[./-][0-9A-Za-z?]+|[0-9A-Za-z?]+일)')
+    for y in cluster([z['y'] for z in top],.005):
+        zz=nearby(top,y,.005);line='';chunks=[]
+        for z in sorted(zz,key=lambda q:q['x']):
+            token=tight(z['t']);chunks.append((len(line),len(line)+len(token),z['s']));line+=token
+        def reliable(m):
+            scores=[q for a,b,q in chunks if a<m.end() and b>m.start()]
+            return bool(scores and all(.73<=q<=1 for q in scores))
+        def eligible_suffix(m):
+            # Do not borrow the value of a preceding labelled date/role.
+            before=line[:m.start()]
+            return not other_role.search(before) and not statement_role.search(before)
+        def explicit_claims(field,pref,suff,partial):
+            # A generic title (명세서) is allowed without a date. An explicit
+            # month field with a delimiter or value-like text is not absence.
+            # Check claims that the year+month regex could not even parse,
+            # e.g. 명세월:XX or 청구월:. Keep the same confidence requirement.
+            prefix_hits={m.start() for m in pref.finditer(line)}
+            suffix_hits={m.end() for m in suff.finditer(line) if eligible_suffix(m)}
+            claim=re.compile(field+r'([:：])?([0-9A-Za-z?./년월일-]+)?')
+            for m in claim.finditer(line):
+                colon,value=m.groups()
+                label_end=m.end()-len(colon or '')-len(value or '')
+                if m.start() in prefix_hits:continue
+                if not colon and label_end in suffix_hits:continue
+                if (colon or value) and reliable(m):
+                    # A legible month without a year is partial, not false.
+                    # Never invent a year; retain the month number only to
+                    # detect conflicting explicitly printed claims.
+                    v=re.fullmatch(r'(\d{1,2})(?:월)?',value or '')
+                    if v and 1<=int(v[1])<=12:partial.add(int(v[1]))
+                    else:return True
+            return False
+        if (any(reliable(m) for m in statement_day_prefix.finditer(line))
+            or any(reliable(m) and eligible_suffix(m) for m in statement_day_suffix.finditer(line))
+            or explicit_claims(statement_field,prefix_month,suffix_month,stated_partial)):
+            bad_statement=True
+        if (any(reliable(m) for m in payment_day_prefix.finditer(line))
+            or any(reliable(m) and eligible_suffix(m) for m in payment_day_suffix.finditer(line))
+            or explicit_claims(payment_field,payment_prefix,payment_suffix,payment_partial)):
+            bad_payment=True
+        # Payment months remain distinct from the statement month. They must
+        # agree with each other and with a full printed payment date, if any.
+        for pattern,values,is_payment,is_prefix in (
+            (prefix_month,stated,False,True),(suffix_month,stated,False,False),
+            (payment_prefix,payment_months,True,True),(payment_suffix,payment_months,True,False),
+        ):
+            for m in pattern.finditer(line):
+                if not reliable(m) or (not is_prefix and not eligible_suffix(m)):continue
+                yy,mo=m.groups()
+                if (not re.fullmatch(r'\d{1,2}',mo) or not 1900<=int(yy)<=2100
+                    or not 1<=int(mo)<=12
+                    or (is_prefix and date_tail.match(line[m.end():]))):
+                    if is_payment:bad_payment=True
+                    else:bad_statement=True
+                    continue
+                values.add(f'{int(yy):04d}-{int(mo):02d}')
+        # A printed payment date may omit its day/year. Do not guess either,
+        # but never treat an explicit invalid year-month as absent evidence.
+        for m in payment_date_month_claim.finditer(line):
+            if reliable(m):
+                yy,mo=m.groups()
+                if not re.fullmatch(r'\d{1,2}',mo) or not 1900<=int(yy)<=2100 or not 1<=int(mo)<=12:
+                    bad_payment=True
+                else:payment_partial.add(int(mo))
+        for m in payment_pattern.finditer(line):
+            if reliable(m):
+                d=iso(*m.groups())
+                if d:payments.add(d);payment_months.add(d[:7])
+                else:bad_payment=True
+    bad_statement=bad_statement or len(stated_partial|{int(v[5:]) for v in stated})>1
+    bad_payment=bad_payment or len(payment_partial|{int(v[5:]) for v in payment_months})>1
+    return (next(iter(stated)) if len(stated)==1 and not bad_statement else None,
+            next(iter(payment_months)) if len(payment_months)==1 and len(payments)<=1 and not bad_payment else None,
+            bad_statement or bad_payment or len(stated)>1 or len(payments)>1 or len(payment_months)>1)
+
+def statement_month_evidence(ts,total_y,scope_month,period,period_conflict=False):
+    """Preserve existing internal statement scope, never substitute another date role.
+
+    A receipt cutoff corroborates a usage window, not a printed payment date.
+    """
+    printed,payment,conflict=_header_month_evidence(ts)
+    usage=period[1][:7] if period else None
+    footer=tight(tjoin(z for z in ts if total_y<z['y']<total_y+.08))
+    cutoff=re.search(r'당사[에예]?(\d{1,2})월\d{1,2}일',footer)
+    cutoff_verified=bool(cutoff and period and '접수' in footer and '전표' in footer
+                         and int(cutoff[1])==int(period[1][5:7]))
+    if printed and scope_month and printed!=scope_month and not (cutoff_verified and usage==scope_month):conflict=True
+    if period_conflict:conflict=True
+    basis=None
+    if scope_month and not conflict:
+        if printed==scope_month:basis='printed_statement'
+        elif usage==scope_month and cutoff_verified:basis='usage_period_end'
+    return dict(statement_month_basis=basis,printed_statement_month=printed,
+                payment_month=payment,usage_period_end_month=usage),conflict
+
 def raw_blank(tab, y, col, dy=.0065):
     if source_val(tab.ts,y,*col,dy)[0]:return False
     if tab.img is None:return True # synthetic tokens only
@@ -181,7 +305,17 @@ def parse(doc):
         if period_conflict:error(r,label+' 일시불/할부 인쇄기간 상충')
         if not window:error(r,label+' 이용기간 범위 미확인')
         month=_month(ts,tot['y'])
-        if month is None:error(r,label+' 청구연월 인쇄 근거 미확인')
+        month_evidence,month_conflict=statement_month_evidence(ts,tot['y'],month,direct_period,period_conflict)
+        # Compatibility path: a previously unresolved scope can be established
+        # only by a unique explicit printed statement label corroborated by the
+        # same page's independently labelled purchase window. Payment dates
+        # alone never create the internal statement-month scope.
+        if (month is None and not month_conflict and direct_period and window==direct_period
+            and month_evidence['printed_statement_month']==direct_period[1][:7]):
+            month=month_evidence['printed_statement_month']
+            month_evidence,month_conflict=statement_month_evidence(ts,tot['y'],month,direct_period,period_conflict)
+        if month_conflict:error(r,label+' 명세월 인쇄 근거 상충')
+        if month is not None and not month_evidence['statement_month_basis']:error(r,label+' 명세월 출처 미확인')
         cols0={'date':(.047,.112),'card':(.113,.166),'merchant':(.166,.344),'orig':(.346,.408),
                'inst':(.412,.465),'principal':(.469,.54),'fee':(.543,.622),'benefit':(.625,.686),'adj':(.688,.754),'remaining':(.758,.835)}
         cols={k:(a+dx,b+dx) for k,(a,b) in cols0.items()}
@@ -239,7 +373,7 @@ def parse(doc):
                                   and all(not c[k][0] and not c[k][2] for k in ('card','orig','inst')))
             if card and not re.fullmatch(r'(?:본인|가족|법인)[0-9*]{1,5}',card):
                 error(r,loc+' 카드별칭 형식 미확인');card=None
-            row=dict(page=pn,physical_row_id=linked[ix-1],statement_month=month,date=dt,merchant=merchant or '',original_amount=orig,
+            row=dict(page=pn,physical_row_id=linked[ix-1],statement_month=month,**month_evidence,date=dt,merchant=merchant or '',original_amount=orig,
                      statement_scope=f'p{pn}',date_source='printed' if printed_date else None,date_role='usage' if printed_date else None,
                      date_blank_eligible=bool(annual_fee and merchant_confident and not dt),date_blank_verified=fee_row_verified,
                      date_blank_evidence=('native_raw_render_blank' if native_blank else 'explicit_ancillary_section_visible_blank') if fee_row_verified else None,
@@ -267,7 +401,7 @@ def parse(doc):
                 if not historical_ok:
                     issue_add(issues,'date','이전 이용일의 할부·취소 근거 미확정')
                     row['date_source']=None;row['date_role']=None
-            if month is None or period_conflict:issue_add(issues,'statement_month','청구연월 또는 인쇄 이용기간 미확인')
+            if period_conflict or month_conflict or (month is not None and not month_evidence['statement_month_basis']) or (month is None and month_evidence['printed_statement_month'] is not None):issue_add(issues,'statement_month','명세월 또는 인쇄 이용기간/출처 상충')
             optional={'fee':'fee','benefit_amount':'adj','remaining':'remaining','benefit_type':'benefit','card':'card','installment':'inst'}
             if not fx:optional['original_amount']='orig'
             # In a proven annual-fee section, card alias, original purchase
@@ -325,7 +459,12 @@ def parse(doc):
         # original date absence. Its date evidence depends on exact period,
         # section and whole-statement principal/count independently verified.
         date_scope_checks=[c for c in scope_checks if c.get('metric') in (None,'rows','billed_principal')]
-        scope_ok=(bool(month) and bool(direct_period) and not period_conflict and section_evidence and n is not None and n==len(page_rows)
+        # Optional billing month is not the physical statement identity. A
+        # direct, unconflicted purchase period and the independent controls
+        # can prove the annual-fee blank date without an inferred month.
+        month_scope_ok=(month is None and month_evidence['printed_statement_month'] is None
+                        or month is not None and bool(month_evidence['statement_month_basis']))
+        scope_ok=(month_scope_ok and not month_conflict and bool(direct_period) and not period_conflict and section_evidence and n is not None and n==len(page_rows)
                   and len(hpay)==len(hcount)==1 and hcount[0]==len(page_rows)
                   and all(c['ok'] for c in date_scope_checks))
         for ix,row in enumerate(page_rows,1):

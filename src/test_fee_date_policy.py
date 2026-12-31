@@ -45,4 +45,16 @@ class PolicyTests(unittest.TestCase):
     def test_prior_policy_date_not_source(self):
         v=fee();w=fee(date="2032-01-31",date_source=POLICY_END,date_blank_eligible=False)
         r=evaluate(v,tx("2032-01-02"),w);self.assertEqual(v["date"],"2032-01-02")
+    def test_optional_month_same_scope_and_period(self):
+        v=fee(statement_month=None,period_end="2032-01-31",period_end_source="printed_installment_window")
+        self.assertFalse(evaluate(v,tx("2032-01-20",statement_month=None))["errors"])
+        self.assertEqual(v["date"],"2032-01-31")
+        v=fee(statement_month=None)
+        r=evaluate(v,tx("2032-01-05",statement_month=None),tx("2032-01-07",statement_month=None),tx("2032-02-03",statement_scope="other",statement_month=None))
+        self.assertFalse(r["errors"]);self.assertEqual(v["date"],"2032-01-07")
+    def test_optional_month_mixed_scope_or_explicit_conflict_blocks(self):
+        for other in [tx("2032-01-01",statement_month="2032-01"),tx("2032-01-01",statement_month="2032-99"),tx("2032-01-01",statement_month=None,field_issues={"statement_month":["상충"]})]:
+            v=fee(statement_month=None,period_end="2032-01-31",period_end_source="printed_installment_window")
+            self.assertTrue(evaluate(v,other)["errors"]);self.assertIsNone(v["date"])
+
 if __name__=="__main__":unittest.main()

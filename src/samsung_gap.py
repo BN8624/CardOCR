@@ -42,7 +42,7 @@ def parse_gapped(doc):
             exclude(n,'독립 명세기간·카드·상세 구조 및 인쇄 합계 확인 불충분');continue
         month=next(iter(months))
         if cards & scopes.get(month,set()):
-            exclude(n,'동일 청구월·카드 범위 중첩; 합계를 중복 포함하지 않음');continue
+            exclude(n,'동일 이용기간 종료월·카드 범위 중첩; 합계를 중복 포함하지 않음');continue
         scopes.setdefault(month,set()).update(cards)
         if sig is not None:seen.add(sig)
         # Proven per-page controls remain visible, but don't enable reverse

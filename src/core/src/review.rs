@@ -79,15 +79,32 @@ pub(super) fn review_path(path: &Path) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     path.with_file_name(format!("{stem}_검토필요.xlsx"))
 }
-pub(super) fn matches_check(c: &Check, r: &Row) -> bool {
+fn structural_check_scope(c: &Check, r: &Row) -> bool {
     c.page.is_none_or(|v| r.page == Some(v))
-        && c.statement_month
-            .as_ref()
-            .is_none_or(|v| r.statement_month.as_ref() == Some(v))
-        && c.statement_scope
-            .as_ref()
-            .is_none_or(|v| r.statement_scope.as_ref() == Some(v))
+        && c.statement_scope.as_ref().is_none_or(|v| r.statement_scope.as_ref() == Some(v))
         && c.card.as_ref().is_none_or(|v| r.card.as_ref() == Some(v))
+}
+pub(super) fn check_month_scope_ok(c: &Check, bank: &[Row]) -> bool {
+    let Some(month) = c.statement_month.as_deref() else { return true; };
+    if !is_month(month) { return false; }
+    // Never select only the convenient rows of a control by an unattested
+    // or absent month. Every row in the structural scope needs evidence to
+    // either belong to or be excluded from a month-selected monetary sum.
+    let mut found=false;
+    for r in bank.iter().filter(|r| structural_check_scope(c,r)) {
+        if !scope_month_evidence_ok(r) || invalid_optional_month_evidence(r) || flagged(r,"statement_month") { return false; }
+        if r.statement_month.as_deref()==Some(month) { found=true; }
+    }
+    found
+}
+pub(super) fn matches_check(c: &Check, r: &Row) -> bool {
+    structural_check_scope(c,r)
+        && c.statement_month.as_deref().is_none_or(|v| {
+            is_month(v) && scope_month_evidence_ok(r)
+                && !invalid_optional_month_evidence(r)
+                && !flagged(r,"statement_month")
+                && r.statement_month.as_deref()==Some(v)
+        })
 }
 const CHARGE_FIELDS: [&str; 3] = ["billed_principal", "fee", "billed_amount"];
 fn charge_conflict(r: &Row) -> bool {
@@ -218,6 +235,7 @@ fn collect_row(
     r: &Row,
     i: usize,
     adj: bool,
+    proved_pages: &BTreeSet<u32>,
 ) {
     for (k, vs) in &r.field_issues {
         for v in vs {
@@ -227,11 +245,34 @@ fn collect_row(
     if !r.page.is_some_and(|x| p.covered_pages.contains(&x)) {
         add(map, adj, i, "source", "원본 상세 페이지 범위 미확인");
     }
+    if !r.page.is_some_and(|n| proved_pages.contains(&n)) {
+        add(
+            map,
+            adj,
+            i,
+            "source",
+            "원본 물리행 증거 미확정 (확정부분합에서 제외)",
+        );
+    }
+    if r.page
+        .is_some_and(|n| p.unread_pages.iter().any(|v| v.page == n))
+    {
+        add(
+            map,
+            adj,
+            i,
+            "source",
+            "원본 쪽이 상세 확인 및 미판독으로 중복 선언됨: 확정부분합에서 제외",
+        );
+    }
     if text(&r.merchant).trim().is_empty() {
         add(map, adj, i, "merchant", "가맹점 또는 명시 조정 설명 미판독");
     }
     if !r.date.as_deref().is_some_and(exact_iso_date) {
         add(map, adj, i, "date", "원문 이용일 미확정");
+    }
+    if invalid_optional_month_evidence(r) {
+        add(map, adj, i, "statement_month", "청구월 또는 검산 월 근거 형식/상충 확인 필요");
     }
     if adj {
         if !r.process_date.as_deref().is_some_and(exact_iso_date) {
@@ -244,9 +285,6 @@ fn collect_row(
             add(map, adj, i, "process_amount", "원문 처리금액 미확정");
         }
     } else {
-        if !r.statement_month.as_deref().is_some_and(is_month) {
-            add(map, adj, i, "statement_month", "원문 청구월 미확정");
-        }
         let linked = independently_nonbilling(p, i);
         if !linked {
             let issuer = p.issuer.as_str();
@@ -419,6 +457,7 @@ fn candidate_scope_ok(
         || k == "rows"
         || !c.printed_control_verified
         || !c.candidate_scope_verified
+        || !check_month_scope_ok(c, &p.rows)
         || c.statement_scope
             .as_deref()
             .is_none_or(|v| v.trim().is_empty())
@@ -454,10 +493,10 @@ fn candidate_scope_ok(
     let mut sources = BTreeSet::new();
     for i in indices {
         let r = &p.rows[*i];
-        if !r
-            .page
-            .is_some_and(|page| p.physical_pages.iter().any(|v| v.page == page))
-            || r.physical_row_id.is_none()
+        if !r.page.is_some_and(|page| {
+            p.physical_required_pages.contains(&page)
+                && p.physical_pages.iter().any(|v| v.page == page)
+        }) || r.physical_row_id.is_none()
         {
             return false;
         }
@@ -485,11 +524,12 @@ fn candidate_scope_ok(
 }
 pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
     let mut issues = BTreeMap::new();
+    let (proved_pages, _) = physical_evidence(p);
     for (i, r) in p.rows.iter().enumerate() {
-        collect_row(p, &mut issues, r, i, false);
+        collect_row(p, &mut issues, r, i, false, &proved_pages);
     }
     for (i, r) in p.adjustments.iter().enumerate() {
-        collect_row(p, &mut issues, r, i, true);
+        collect_row(p, &mut issues, r, i, true, &proved_pages);
     }
     // Values outside a successful printed scope are not part of a confirmed
     // document total. Keep a separate row-level review reason, not a fake 0.
@@ -558,6 +598,7 @@ pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
             continue;
         }
         let bank = if adj { &p.adjustments } else { &p.rows };
+        if !check_month_scope_ok(c, bank) { continue; }
         for (i, r) in bank.iter().enumerate().filter(|(_, r)| matches_check(c, r)) {
             if strict_metric(p, r, k, adj).is_none() && !key_has(&issues, adj, i, k) {
                 add(
@@ -600,8 +641,8 @@ pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
         if let Some(m) = c.metric.as_deref() {
             let adj = m.starts_with("adjustment_");
             let k = m.strip_prefix("adjustment_").unwrap_or(m);
-            if known_metric(k) {
-                let bank = if adj { &p.adjustments } else { &p.rows };
+            let bank = if adj { &p.adjustments } else { &p.rows };
+            if known_metric(k) && check_month_scope_ok(c, bank) {
                 let indices: Vec<_> = bank
                     .iter()
                     .enumerate()
@@ -721,14 +762,14 @@ pub(super) fn confirmed_total(p: &Parsed, k: &str, info: &ReviewInfo) -> Option<
         // show the confirmed portion of its scope. A wholly uncovered row
         // is not included in the confirmed document-level subtotal.
         if !p.checks.iter().any(|c| {
-            c.metric.as_deref().is_some_and(|m| primary.contains(&m)) && matches_check(c, r)
+            c.metric.as_deref().is_some_and(|m| primary.contains(&m)) && check_month_scope_ok(c, &p.rows) && matches_check(c, r)
         }) {
             continue;
         }
         if k == "fee"
             && r.fee.is_some_and(|x| x != 0)
             && !p.checks.iter().any(|c| {
-                matches!(c.metric.as_deref(), Some("fee" | "billed_amount")) && matches_check(c, r)
+                matches!(c.metric.as_deref(), Some("fee" | "billed_amount")) && check_month_scope_ok(c, &p.rows) && matches_check(c, r)
             })
         {
             continue;
@@ -742,11 +783,12 @@ pub(super) fn confirmed_total(p: &Parsed, k: &str, info: &ReviewInfo) -> Option<
 }
 pub(super) fn strict_required_issues(p: &Parsed) -> Vec<String> {
     let mut m = BTreeMap::new();
+    let (proved_pages, _) = physical_evidence(p);
     for (i, r) in p.rows.iter().enumerate() {
-        collect_row(p, &mut m, r, i, false);
+        collect_row(p, &mut m, r, i, false, &proved_pages);
     }
     for (i, r) in p.adjustments.iter().enumerate() {
-        collect_row(p, &mut m, r, i, true);
+        collect_row(p, &mut m, r, i, true, &proved_pages);
     }
     // Any field evidence (including an explicit source-required missing cell)
     // must block normal export even when its global parser error was omitted.
@@ -809,7 +851,10 @@ fn date_cell(
     Ok(())
 }
 fn with_provenance(r: &Row, date_bad: bool, period_bad: bool) -> String {
-    let mut note = text(&r.note).to_owned();
+    let mut note = text(&r.note).replace(
+        "청구월: 사용자 제공",
+        "검산기준월: 사용자 제공 (원문 청구월 아님)",
+    );
     let markers = [
         (
             r.date_source.as_deref() == Some("user"),
@@ -817,7 +862,7 @@ fn with_provenance(r: &Row, date_bad: bool, period_bad: bool) -> String {
         ),
         (
             r.period_source.as_deref() == Some("user"),
-            "청구월: 사용자 제공",
+            "검산기준월: 사용자 제공 (원문 청구월 아님)",
         ),
         (
             r.date_source.as_deref() == Some("policy_period_end"),
@@ -829,7 +874,7 @@ fn with_provenance(r: &Row, date_bad: bool, period_bad: bool) -> String {
         ),
     ];
     for (yes, t) in markers {
-        let bad = if t.starts_with("청구월") {
+        let bad = if t.starts_with("검산기준월") {
             period_bad
         } else {
             date_bad
@@ -845,6 +890,7 @@ fn with_provenance(r: &Row, date_bad: bool, period_bad: bool) -> String {
             note.push_str(t);
         }
     }
+    append_month_provenance(&mut note, r);
     note
 }
 fn col_letter(col: usize) -> String {
@@ -868,6 +914,86 @@ fn field_name(k: &IssueKey) -> String {
         .map(|i| hs[i].to_owned())
         .unwrap_or_else(|| k.field.clone())
 }
+#[derive(Serialize)]
+pub(super) struct ReviewSourceItem {
+    item_id: String,
+    excel_location: String,
+    field: String,
+    reason: String,
+    page: Option<u32>,
+    raw_merchant: Option<String>,
+    issuer: Option<String>,
+}
+fn review_location(k: &IssueKey) -> String {
+    let ks: &[&str] = if k.adj { &ADJ_KEYS } else { &KEYS };
+    let sheet_name = if k.adj {
+        "검토필요_별도조정"
+    } else {
+        "검토필요_거래내역"
+    };
+    ks.iter()
+        .position(|v| *v == k.field)
+        .map(|col| format!("{sheet_name}!{}{}", col_letter(col), k.index + 2))
+        .unwrap_or_else(|| format!("{sheet_name} {}행", k.index + 2))
+}
+pub(super) fn source_items(p: &Parsed, info: &ReviewInfo) -> Vec<ReviewSourceItem> {
+    let mut items = Vec::new();
+    for (k, why) in &info.issues {
+        let bank = if k.adj { &p.adjustments } else { &p.rows };
+        let row = &bank[k.index];
+        let page = row.page.filter(|n| {
+            *n > 0
+                && (*n as usize) <= p.source_page_count
+                && p.covered_pages.contains(n)
+                && !p.unread_pages.iter().any(|u| u.page == *n)
+                && !p.excluded_pages.iter().any(|u| u.page == *n)
+        });
+        items.push(ReviewSourceItem {
+            item_id: format!("{}:{}:{}", if k.adj { "a" } else { "t" }, k.index, k.field),
+            excel_location: review_location(k),
+            field: field_name(k),
+            reason: why.join(" / "),
+            page,
+            raw_merchant: if k.field == "merchant" {
+                row.raw_merchant.clone().filter(|v| !v.trim().is_empty())
+            } else {
+                None
+            },
+            issuer: Some(p.issuer.clone()),
+        });
+    }
+    for (i, u) in p.unread_pages.iter().enumerate() {
+        let page = Some(u.page).filter(|n| {
+            *n > 0
+                && (*n as usize) <= p.source_page_count
+                && p.unread_pages.iter().filter(|v| v.page == *n).count() == 1
+                && !p.covered_pages.contains(n)
+                && !p.excluded_pages.iter().any(|v| v.page == *n)
+        });
+        items.push(ReviewSourceItem {
+            item_id: format!("u:{i}"),
+            excel_location: String::new(),
+            field: "미판독 쪽".into(),
+            reason: u.reason.clone(),
+            page,
+            raw_merchant: None,
+            issuer: Some(p.issuer.clone()),
+        });
+    }
+    for (i, why) in info.globals.iter().enumerate() {
+        items.push(ReviewSourceItem {
+            item_id: format!("g:{i}"),
+            excel_location: String::new(),
+            field: "문서 검토".into(),
+            reason: why.clone(),
+            page: None,
+            raw_merchant: None,
+            issuer: Some(p.issuer.clone()),
+        });
+    }
+    items
+}
+
 pub(super) fn write_review(
     p: &Parsed,
     path: &Path,
@@ -953,7 +1079,7 @@ pub(super) fn write_review(
             sheet,
             at,
             9,
-            text(&r.statement_month),
+            explicit_billing_month(r).unwrap_or(""),
             b("statement_month"),
             &issue_fmt,
         )?;
@@ -1095,22 +1221,19 @@ pub(super) fn write_review(
         r.write_string_with_format(y, i as u16, *h, &head)?;
     }
     y += 1;
+    let mut link_count = 0u32;
     for (k, why) in &info.issues {
         let bank = if k.adj { &p.adjustments } else { &p.rows };
         let row = &bank[k.index];
-        let ks: &[&str] = if k.adj { &ADJ_KEYS } else { &KEYS };
-        let sheet_name = if k.adj {
-            "검토필요_별도조정"
-        } else {
-            "검토필요_거래내역"
-        };
-        let loc = ks
-            .iter()
-            .position(|v| *v == k.field)
-            .map(|col| format!("{sheet_name}!{}{}", col_letter(col), k.index + 2))
-            .unwrap_or_else(|| format!("{sheet_name} {}행", k.index + 2));
+        let loc = review_location(k);
         r.write_string(y, 0, if k.adj { "별도조정" } else { "거래" })?;
-        r.write_string(y, 1, loc)?;
+        // Only fixed in-workbook sheet/coordinates, never a PDF path or URL.
+        if let Some((sheet, cell)) = loc.rsplit_once('!').filter(|_| link_count < 60_000) {
+            r.write_url_with_text(y, 1, format!("internal:'{sheet}'!{cell}").as_str(), &loc)?;
+            link_count += 1;
+        } else {
+            r.write_string(y, 1, loc)?;
+        }
         r.write_string(
             y,
             2,
@@ -1198,10 +1321,10 @@ mod review_tests {
     use super::*;
     fn fixture() -> Parsed {
         serde_json::from_value(serde_json::json!({
-            "schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"physical_pages":[{"page":1,"row_ids":["p1:row1","p1:row2"]}],
+            "schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"physical_required_pages":[1],"physical_pages":[{"page":1,"row_ids":["p1:row1","p1:row2"]}],
             "rows":[
-             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake1","physical_row_id":"p1:row1","date":"2032-05-01","merchant":"가상업체A","original_amount":1000,"billed_principal":1000,"fee":20,"billed_amount":1020,"confirmed_fields":["fee"]},
-             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake2","physical_row_id":"p1:row2","date":"2032-05-02","merchant":"가상업체B","original_amount":2000,"billed_principal":2000,"fee":null,"billed_amount":null,"field_issues":{"fee":["가상 수수료 미판독"]},"arithmetic_candidate_fields":["fee"]}],
+             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake1","physical_row_id":"p1:row1","statement_month_basis":"printed_statement","printed_statement_month":"2032-05","date":"2032-05-01","merchant":"가상업체A","original_amount":1000,"billed_principal":1000,"fee":20,"billed_amount":1020,"confirmed_fields":["fee"]},
+             {"page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","source":"fake2","physical_row_id":"p1:row2","statement_month_basis":"printed_statement","printed_statement_month":"2032-05","date":"2032-05-02","merchant":"가상업체B","original_amount":2000,"billed_principal":2000,"fee":null,"billed_amount":null,"field_issues":{"fee":["가상 수수료 미판독"]},"arithmetic_candidate_fields":["fee"]}],
             "checks":[{"name":"count","expected":2,"actual":2,"ok":true,"metric":"rows","page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","printed_control_verified":true},
               {"name":"fee","expected":30,"actual":null,"ok":false,"metric":"fee","page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","printed_control_verified":true,"candidate_scope_verified":true,"count_control_name":"count"},
               {"name":"principal","expected":3000,"actual":3000,"ok":true,"metric":"billed_principal","page":1}] })).unwrap()
@@ -1215,6 +1338,37 @@ mod review_tests {
         assert_eq!(i.candidates.len(), 1);
         assert_eq!(*i.candidates.values().next().unwrap(), 10);
         assert_eq!(p.rows[1].fee, None);
+        assert_eq!(confirmed_total(&p, "fee", &i), Some(20));
+    }
+    #[test]
+    fn missing_required_marker_never_arithmetic_candidate() {
+        let mut p = fixture();
+        assert_eq!(build_review(&p, &validate(&p)).candidates.len(), 1);
+        p.physical_required_pages.clear();
+        assert!(!physical_evidence_errors(&p).is_empty());
+        let i = build_review(&p, &validate(&p));
+        assert!(i.candidates.is_empty());
+        assert_eq!(confirmed_total(&p, "fee", &i), None);
+    }
+    #[test]
+    fn covered_unread_overlap_never_confirmed_partial_sum() {
+        let mut p = fixture();
+        p.unread_pages.push(Exclusion {
+            page: 1,
+            reason: "synthetic overlap".into(),
+        });
+        let i = build_review(&p, &validate(&p));
+        assert!(i.candidates.is_empty());
+        assert_eq!(confirmed_total(&p, "fee", &i), None);
+        assert!(key_has(&i.issues, false, 0, "source"));
+        p.unread_pages.clear();
+        p.source_page_count = 2;
+        p.unread_pages.push(Exclusion {
+            page: 2,
+            reason: "synthetic missing other page".into(),
+        });
+        let i = build_review(&p, &validate(&p));
+        assert!(i.candidates.is_empty());
         assert_eq!(confirmed_total(&p, "fee", &i), Some(20));
     }
     #[test]
@@ -1331,6 +1485,7 @@ mod review_tests {
         p.physical_pages = vec![PhysicalPage {
             page: 1,
             row_ids: vec!["page1:row1".into(), "page1:row2".into()],
+            ..Default::default()
         }];
         assert!(physical_evidence_errors(&p).is_empty());
         p.rows[1].physical_row_id = p.rows[0].physical_row_id.clone();

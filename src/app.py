@@ -14,13 +14,15 @@ BASE=Path(__file__).resolve().parent
 class App:
     def __init__(self,root):
         self.root=root;root.title("카드 명세서 OCR · 시험판");root.geometry("760x510");root.minsize(700,455)
-        self.path=tk.StringVar(value=str(BASE/"synthetic"/"synthetic_ok.pdf") if sys.platform=="win32" else "");self.out=tk.StringVar();self.issuer=tk.StringVar(value="자동 판별")
+        self.path=tk.StringVar(value=str(BASE/"synthetic"/"synthetic_explicit_month_ok.pdf") if sys.platform=="win32" else "");self.out=tk.StringVar();self.issuer=tk.StringVar(value="자동 판별")
         self.review=tk.BooleanVar(value=True);self.status=tk.StringVar(value="PDF를 선택하세요.")
-        self.q=queue.Queue();self.running=False
+        self.q=queue.Queue();self.running=False;self.source_session=None;self._pending_source=None;self._pending_output=None
         self.period_context=[];self.period_text=tk.StringVar(value="연월 직접 입력")
         self.path.trace_add("write",self.clear_periods)
         box=ttk.Frame(root,padding=22);box.pack(fill="both",expand=True);box.columnconfigure(1,weight=1)
-        ttk.Label(box,text="카드 명세서 → 엑셀",font=("맑은 고딕",18,"bold")).grid(row=0,column=0,columnspan=3,sticky="w",pady=(0,14))
+        ttk.Label(box,text="카드 명세서 → 엑셀",font=("맑은 고딕",18,"bold")).grid(row=0,column=0,columnspan=2,sticky="w",pady=(0,14))
+        self.merchant_btn=ttk.Button(box,text="가맹점 사전 (별도 확인)",command=self.open_merchant_dictionary)
+        self.merchant_btn.grid(row=0,column=2,sticky="e",pady=(0,14))
         ttk.Label(box,text="로컬 CPU OCR · Windows: 동봉 가상 PDF 전용 · 실제 명세서 차단").grid(row=1,column=0,columnspan=3,sticky="w",pady=(0,18))
         ttk.Label(box,text="원본 PDF").grid(row=2,column=0,sticky="w")
         ttk.Entry(box,textvariable=self.path).grid(row=2,column=1,sticky="ew",padx=10);ttk.Button(box,text="찾아보기",command=self.open).grid(row=2,column=2)
@@ -35,7 +37,30 @@ class App:
         self.progress=ttk.Progressbar(box,mode="indeterminate");self.progress.grid(row=7,column=0,columnspan=3,sticky="ew",pady=(9,8))
         ttk.Label(box,textvariable=self.status,wraplength=660).grid(row=8,column=0,columnspan=3,sticky="w",pady=(0,8))
         self.log=tk.Text(box,height=7,wrap="word",font=("맑은 고딕",10),state="disabled");self.log.grid(row=9,column=0,columnspan=3,sticky="nsew");box.rowconfigure(9,weight=1)
+        self.source_btn=ttk.Button(box,text="검토 항목 → 원본 PDF 쪽 보기",command=self.show_source_review,state="disabled")
+        self.source_btn.grid(row=10,column=0,columnspan=3,sticky="ew",pady=(8,0))
         self.root.protocol("WM_DELETE_WINDOW",self.close)
+    def show_source_review(self):
+        if self.source_session is None:return
+        from source_review import open_window
+        try:
+            open_window(self.root,self.source_session,merchant_callback=self.open_merchant_dictionary)
+        except (ImportError,ValueError):
+            messagebox.showerror("\uc6d0\ubcf8 \ud655\uc778","\uc6d0\ubcf8 \ubdf0\uc5b4 \uc2e4\ud589\uc744 \uc900\ube44\ud558\uc9c0 \ubabb\ud588\uc2b5\ub2c8\ub2e4. \uc124\uce58 \uc0c1\ud0dc\ub97c \ud655\uc778\ud558\uc138\uc694.",parent=self.root)
+    def open_merchant_dictionary(self,item=None):
+        if self.running:return
+        from merchant_dictionary_ui import open_dialog
+        from merchant_dictionary import DictionaryError,ISSUERS
+        mapping={"\ub18d\ud611":"NH","\uc2e0\ud55c":"SHINHAN","\ud604\ub300":"HYUNDAI","\uc0bc\uc131":"SAMSUNG"}
+        raw=None;issuer=mapping.get(self.issuer.get())
+        if item is not None:
+            if not item.item_id.endswith(":merchant"):return
+            raw=item.raw_merchant
+            issuer=item.issuer if item.issuer in ISSUERS else None
+        try:
+            return open_dialog(self.root,raw_merchant=raw,issuer=issuer)
+        except (DictionaryError,OSError):
+            messagebox.showerror("\uac00\ub9f9\uc810 \uc0ac\uc804","\ub85c\uceec \uc0ac\uc804 \uacbd\ub85c/\ud30c\uc77c\uc744 \ud655\uc778\ud558\uc138\uc694. \uc0ac\uc804\uc740 \ubcc0\ud658 \uacb0\uacfc\ub97c \ubcc0\uacbd\ud558\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4.",parent=self.root)
     def clear_periods(self,*args):
         self.period_context=[];self.period_text.set("연월 직접 입력")
     def set_periods(self):
@@ -62,13 +87,17 @@ class App:
         self.log.configure(state="normal");self.log.delete("1.0","end");self.log.insert("1.0",s);self.log.configure(state="disabled")
     def start(self):
         if self.running:return
+        self.source_session=None;self.source_btn.configure(state="disabled")
+        self._pending_source=None;self._pending_output=None
         if not Path(self.path.get()).is_file() or not self.out.get().strip():
             messagebox.showwarning("확인","PDF와 엑셀 저장 위치를 선택하세요.");return
         if sys.platform=="win32":
             if not messagebox.askokcancel("오프라인 시험","동봉 가상 명세서만 시험할 수 있습니다. 인터넷/Wi-Fi/LAN 및 VPN 연결을 끄고, 변환 종료까지 연결하지 마세요. Windows 네이티브 송신 차단은 아직 독립 검증되지 않았습니다."):
                 return
         mapping={"자동 판별":"auto","농협":"NH","신한":"SHINHAN","현대":"HYUNDAI","삼성":"SAMSUNG","국민":"KB"}
-        args=[sys.executable,str(BASE/"convert.py"),self.path.get(),self.out.get(),"--issuer",mapping[self.issuer.get()]]
+        self._pending_source=Path(self.path.get()).resolve()
+        self._pending_output=Path(self.out.get()).resolve()
+        args=[sys.executable,str(BASE/"convert.py"),str(self._pending_source),str(self._pending_output),"--issuer",mapping[self.issuer.get()]]
         if self.review.get():args.append("--review")
         if self.period_context:
             if self.issuer.get() not in ("현대","자동 판별"):
@@ -103,6 +132,16 @@ class App:
                 if r.get("policy_date_rows",0):parts.append(f"원문에 날짜가 없는 부수항목 {r['policy_date_rows']}행의 이용일은 지정한 업무규칙으로 보완했습니다. 적요 출처를 확인하세요.")
                 if r.get("user_supplied_period_rows",0):parts.append("일부 이용일/청구월은 사용자가 직접 제공한 값입니다. 적요의 출처를 확인하세요.")
                 if r.get("review_saved"):
+                    try:
+                        from source_review import SourceSession
+                        expected=self._pending_output.with_name(self._pending_output.stem+"_검토필요.xlsx")
+                        if not output or Path(output).resolve()!=expected or not expected.is_file():
+                            raise ValueError("검토필요 파일 연결 불일치")
+                        self.source_session=SourceSession(self._pending_source,r)
+                        self.source_btn.configure(state="normal")
+                    except (ValueError,TypeError,AttributeError,OSError):
+                        self.source_session=None
+                        self.source_btn.configure(state="disabled")
                     parts.append(f"미확정 {r.get('review_unknown_cells',0)}칸 · {r.get('review_affected_rows',0)}행 · 미확정 쪽 {r.get('unread_pages',0)}개 · 역산 참고 {r.get('review_candidate_count',0)}건. 검토필요 탭에서 변환 당시 사유와 확정부분합을 확인하세요. 행·페이지 누락은 별도 표시됩니다. 정상 검산완료 파일이 아닙니다.")
                 if r.get("status")=="미검증":parts.append("검산이 끝나지 않은 자료입니다. 정상 회계 자료로 사용하지 마세요.")
                 parts+=["확인: "+str(x) for x in errors[:25]]+["안내: "+str(x) for x in warnings[:15]]

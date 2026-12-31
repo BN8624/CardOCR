@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image,ImageDraw,ImageFont
 SRC=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(SRC))
-from model_setup import checked_paths
+from model_setup import checked_paths, MODEL_DIR, MODELS
 
 
 def invoke(src,out,*args,env=None):
@@ -17,8 +17,14 @@ def invoke(src,out,*args,env=None):
 
 
 class TestOfflineReader(unittest.TestCase):
+    def require_models(self):
+        # Absence is an explicit skip; partial/corrupt models remain failures.
+        if not any((MODEL_DIR / name).exists() for name in MODELS):
+            self.skipTest('pinned OCR model files absent; tests never download models')
+        return checked_paths()
+
     def test_model_integrity(self):
-        self.assertEqual(len(checked_paths()),2)
+        self.assertEqual(len(self.require_models()),2)
 
     def test_missing_models_no_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -31,6 +37,7 @@ class TestOfflineReader(unittest.TestCase):
             self.assertNotIn(str(root).encode(),result.stderr)
 
     def test_scan_blank_second_page_does_not_commit(self):
+        self.require_models()
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); src=root/"demo.pdf"; out=root/"out.json"
             page=Image.new("RGB",(920,260),"white");d=ImageDraw.Draw(page)
@@ -51,3 +58,4 @@ class TestOfflineReader(unittest.TestCase):
 
 
 if __name__=="__main__":unittest.main()
+
