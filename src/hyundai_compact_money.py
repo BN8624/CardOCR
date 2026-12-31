@@ -417,7 +417,7 @@ def _pale_outer_rule(image,top,bottom,L,R,text_top,text_bottom,text_height):
     tolerance=max(1.5,text_height*.085)
     shift=max(4,round(text_height*.13));far=max(6,round(text_height*.20))
     offsets=np.arange(-radius,radius+1)[:,None]
-    best=None
+    best=None;alternatives=[]
     for rise in np.arange(-w*.02,w*.02+1,max(1,round(text_height*.03))):
         for y in np.arange(top+1,bottom-1,.5):
             line=np.rint(y+rise*frac).astype(int)
@@ -426,10 +426,19 @@ def _pale_outer_rule(image,top,bottom,L,R,text_top,text_bottom,text_height):
             rates=[hits[m].mean() for m in masks]
             key=(sum(v>=.03 for v in rates),min(hits[left].mean(),hits[right].mean()),np.mean(rates))
             if best is None or key>best[0]:best=(key,y,rise,line,hits)
+            p=hits[outside].mean()
+            if key[0]>=max(6,len(masks)-1) and key[1]>=.08 and p>=.12:
+                alternatives.append((y,rise,p))
     if best is None:return False
     (spread,both,_),y,rise,line,hits=best
     peak=hits[outside].mean()
     if spread<max(6,len(masks)-1) or both<.08 or peak<.12:return False
+    # A similarly supported different source line within the search window
+    # makes ownership ambiguous, even if the off-peak parallel samples are
+    # empty. Compare the independent fits at both boundaries of this cell.
+    for ay,ar,ap in alternatives:
+        if ap<.85*peak:continue
+        if max(abs(ay-y+(ar-rise)*(x-mid)/w) for x in (L,R))>tolerance:return False
     adjacent=max(np.any(image[line[None,:]+d+offsets,xs[None,:]]<245,axis=0)[outside].mean()
                  for d in (-far,-shift,shift,far))
     if peak<=3*adjacent:return False
