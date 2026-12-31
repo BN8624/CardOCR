@@ -42,3 +42,5 @@ jobs:
         run: python tools/run_rust_tests.py
       - name: Python full synthetic regression gate
         run: xvfb-run -a python tools/run_synthetic_tests.py --profile full
+      - name: Offline issuer evaluation gate tests
+        run: python -m unittest discover -s tools -p test_issuer_evaluation_gate.py -v
