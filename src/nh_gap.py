@@ -1,7 +1,7 @@
 """Complete independent NH segments before/after a recognition gap."""
 from collections import Counter
 import re
-from nh_parser import normalize,folded,cover_data,alignment,period_on_page,parse,baseline_lines,generic,summary,_HEADERS
+from nh_parser import normalize,folded,cover_data,alignment,period_on_page,parse,baseline_lines,generic,summary,_HEADERS,table_scope
 
 def footer(tok):
  values=[]
@@ -24,12 +24,13 @@ def independent_rows(page,image_path):
  from statistics import median
  image=cv2.imread(str(image_path),cv2.IMREAD_GRAYSCALE)
  if image is None or image.shape!=(page['height'],page['width']):return None
- h,w=image.shape;tok=normalize(page);bounds=alignment(tok)
- if not bounds:return None
- lines=baseline_lines(tok)
- try:top=max(t['bottom'] for t in tok if t['y']<.16 and folded(t['s']) in _HEADERS)
+ h,w=image.shape;tok=normalize(page)
+ appendix,prefix,lines,bounds,only,ambiguous=table_scope(tok)
+ if not bounds or only or ambiguous:return None
+ try:top=max(t['bottom'] for t in prefix if t['y']<.16 and folded(t['s']) in _HEADERS)
  except ValueError:return None
  end=min((median(t['y'] for t in line)-.006 for line in lines if summary(line)),default=.947)
+ if appendix.present:end=min(end,appendix.start)
  # Two independent source ink lanes. Reject unpaired or ambiguous physical lines.
  def lane(a,b):
   strip=image[:,round(a*w):round(b*w)]
@@ -81,9 +82,14 @@ def recover_review(doc,physical_count,failed_pages,review=False,physical_images=
   if any(j not in by for j in pages):continue
   # Entire independent segment has own printed position, detail headers,
   # exact date range, no nested cover; no inherited context.
-  details=[by[j] for j in pages[1:]]
-  if any(visible[j] is not None or footer(normalize(by[j]))!=(j-n+1,c['length']) or alignment(normalize(by[j])) is None for j in pages[1:]):continue
-  periods=[period_on_page(normalize(p)) for p in details]
+  if any(visible[j] is not None or footer(normalize(by[j]))!=(j-n+1,c['length']) for j in pages[1:]):continue
+  scopes={j:table_scope(normalize(by[j])) for j in pages[1:]}
+  if any(v[5] or (v[3] is None and not v[4]) for v in scopes.values()):continue
+  appendix_pages={j for j,v in scopes.items() if v[4]}
+  if any(j not in physical_images for j in appendix_pages):continue
+  details=[by[j] for j in pages[1:] if j not in appendix_pages]
+  if not details:continue
+  periods=[period_on_page(scopes[p['page']][1]) for p in details]
   if not periods[0] or any(q is not None and q!=periods[0] for q in periods):continue
   # Detect same-page repetition across visible source, independent of its numbering.
   signatures=[]
@@ -123,7 +129,7 @@ def recover_review(doc,physical_count,failed_pages,review=False,physical_images=
    date_errors.add(f"{row['source']}: 이용일 미확인")
   if not safe_fields or set(r['errors'])!=date_errors:continue
 
-  if set(r['covered_pages'])!=set(pages[1:]) or {a['page'] for a in r['excluded_pages']}!={n}:continue
+  if set(r['covered_pages'])!={p['page'] for p in details} or {a['page'] for a in r['excluded_pages']}!=({n}|appendix_pages):continue
   scope=f'nh-independent-cover-{n}'
   counts=Counter(row['page'] for row in r['rows'])
   if set(counts)!=set(source_rows) or any(counts[k]!=len(v) for k,v in source_rows.items()):continue

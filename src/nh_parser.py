@@ -1,6 +1,7 @@
 """농협 카드 명세서 국문 상세표 파서. 원문에 없는 날짜·금액을 합계로 역산하지 않는다."""
 from __future__ import annotations
 from pipeline_errors import OCRFatalError
+from nh_table_scope import detect_appendix, safe_appendix_only
 
 from collections import defaultdict
 import math
@@ -315,8 +316,23 @@ def summary(line):
     # subtotal at left counts; merchant names containing 합계 are never footers.
     l=''.join(folded(t['s']) for t in line if t['left']<.28 and t['x']<.37)
     if re.match(r'^소계(?:\(|:|$)',l):return 'subtotal'
-    if l in ('합계','총합계'):return 'total'
+    if l in ('합계','총계','총합계'):return 'total'
     return None
+
+
+def table_scope(tok, lines=None):
+    # Share the non-billing boundary with parser and source-row witness.
+    lines=baseline_lines(tok) if lines is None else lines
+    appendix=detect_appendix(lines)
+    prefix=[t for t in tok if appendix.contains(t)]
+    primary_lines=baseline_lines(prefix)
+    bounds=alignment(prefix)
+    only=safe_appendix_only(appendix,primary_lines,bounds)
+    # An uncertain heading *after* an already recognized final total cannot
+    # add billing rows. Before it, require review rather than claim coverage.
+    closed=any(summary(line)=='total' for line in primary_lines)
+    ambiguous=appendix.present and not appendix.confirmed and (not closed or appendix.resumed_primary)
+    return appendix,prefix,primary_lines,bounds,only,ambiguous
 
 
 def parse(doc):
@@ -382,23 +398,33 @@ def parse(doc):
                     errors.append(f'{n}쪽: 명세서 표지 사이에 결제계좌 표시가 다릅니다.')
                 seen_account=account[0]
             out['excluded_pages'].append(dict(page=n,reason='표지(월·청구액 대조에 사용)'));continue
-        bounds=alignment(tok)
-        if not bounds:
-            errors.append(f'{n}쪽: 농협 상세 표 머리글/열 위치를 확인하지 못했습니다.');continue
+        appendix,primary_tokens,primary_lines,bounds,appendix_only,ambiguous=table_scope(tok,lines)
         if active is None:
             errors.append(f'{n}쪽: 앞선 명세서 표지가 없습니다.');continue
-        # The old internal calculation scope stays intact. New printed-cover
-        # evidence cannot cross a missing, out-of-order or foreign physical page.
+        if not bounds and not appendix_only:
+            errors.append(f'{n}쪽: 농협 상세 표 머리글/열 위치를 확인하지 못했습니다.')
+            if appendix.present:errors.append(f'{n}쪽: 당월 거래표와 별도 할부가격 상세 범위 미확정')
+            continue
+        # All physical pages, including a proved separate installment-price
+        # schedule, must still satisfy the printed page sequence.
         expected_foot=(len(active['footer_seen'])+1,active['footer_total'])
-        active['month_evidence_contiguous'] &= (n==active['last_evidence_page']+1 and foot==expected_foot and active['total'] is None)
+        contiguous=n==active['last_evidence_page']+1 and foot==expected_foot
+        active['month_evidence_contiguous'] &= (contiguous and active['total'] is None)
         active['last_evidence_page']=n
         if foot and foot[1]==active['footer_total']:active['footer_seen'].append(foot[0])
         else:errors.append(f'{n}쪽: 인쇄된 쪽번호/전체 쪽수를 확인하지 못했습니다.')
+        if appendix_only:
+            if not contiguous or active['total'] is None or not active['rows']:
+                errors.append(f'{n}쪽: 별도 할부가격 상세 앞의 당월 거래표 종료 또는 쪽 연속성 미확정')
+            out['excluded_pages'].append(dict(page=n,reason='별도 할부가격 상세표(당월 거래 아님)'))
+            continue
+        if ambiguous:
+            errors.append(f'{n}쪽: 당월 거래표와 별도 할부가격 상세 범위 미확정')
         if active['total'] is not None:
             errors.append(f'{n}쪽: 합계가 끝난 명세서 뒤에 추가 상세 페이지가 있습니다.')
-        period=period_on_page(tok)
-        direct_end_month=direct_period_end_month(tok)
-        period_conflict=period_claim_conflict(tok)
+        period=period_on_page(primary_tokens)
+        direct_end_month=direct_period_end_month(primary_tokens)
+        period_conflict=period_claim_conflict(primary_tokens)
         if period_conflict:
             errors.append(f'{n}쪽: 인쇄 이용기간 날짜 형식 또는 기간 상충 확인이 필요합니다.')
             active['month_evidence_contiguous']=False
@@ -422,11 +448,11 @@ def parse(doc):
                 if active['month_hint'] not in (endmonth,endmonth%12+1):
                     errors.append(f'{n}쪽: 표지 인쇄 월과 상세 이용기간이 상충합니다.')
                     active['month_evidence_contiguous']=False
-        hdr=max(t['bottom'] for t in tok if folded(t['s']) in _HEADERS and t['y']<.16)
-        found=0;done=False;info=[];end_table=.947
-        for line in lines:
+        hdr=max(t['bottom'] for t in primary_tokens if folded(t['s']) in _HEADERS and t['y']<.16)
+        found=0;done=False;info=[];end_table=appendix.start if appendix.present else .947
+        for line in primary_lines:
             y=median(t['y'] for t in line)
-            if y<hdr-.001 or done:continue
+            if y<hdr-.001 or done or (appendix.present and y>=appendix.start):continue
             typ=summary(line);cells=generic(line,bounds)
             if typ:
                 end_table=min(end_table,y-.006)
