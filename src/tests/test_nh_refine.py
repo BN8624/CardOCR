@@ -19,8 +19,12 @@ class RefineTest(unittest.TestCase):
             return [('0',.99) for _ in crops]
         with tempfile.TemporaryDirectory() as td:
             path=str(Path(td)/'synthetic.png');cv2.imwrite(path,img)
-            pg=dict(image_path=path,height=h,width=w)
-            info=[(y,dict(y=y,left=.047),dict(merchant='TEST'))]
+            # Match the parser contract: the fee text and its primary OCR
+            # box come from the synthetic printed 0, not an inferred value.
+            x=round((bounds[6]+.002)*w)
+            pg=dict(image_path=path,height=h,width=w,
+                    tokens=[dict(text='0',score=.99,box=[x,cy-7,x+12,cy+6])])
+            info=[(y,dict(y=y,left=.047),dict(merchant='TEST',fee='0'))]
             with patch('ocr_worker.recognize_crops',reader):
                 result=measure(pg,info,bounds,.1,.4,None)
             self.assertTrue(all(k in result['readings'][0] for k in ('original','principal','fee')))
