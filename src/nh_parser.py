@@ -335,6 +335,35 @@ def table_scope(tok, lines=None):
     return appendix,prefix,primary_lines,bounds,only,ambiguous
 
 
+def _coverless_table(tok, lines, bounds):
+    """Strict detailed layout evidence, not a billing-scope or issuer proof."""
+    if not bounds:return False
+    headers={k:[t for t in tok if t['y']<.16 and folded(t['s'])==k]
+             for k in _HEADERS}
+    if any(len(v)!=1 for v in headers.values()):return False
+    ordered=[headers[k][0] for k in _HEADERS]
+    if (any(not math.isfinite(t['score']) or not .80<=t['score']<=1 for t in ordered)
+        or max(t['y'] for t in ordered)-min(t['y'] for t in ordered)>.04
+        or any(a['x']>=b['x'] for a,b in zip(ordered,ordered[1:]))):return False
+    bottom=max(t['bottom'] for t in ordered)
+    for line in lines:
+        if median(t['y'] for t in line)<=bottom or summary(line):continue
+        cells=generic(line,bounds)
+        if (printed_date_parts(cells['day']) and cells['merchant']
+            and amount(cells['principal']) is not None):return True
+    return False
+
+
+def coverless_detail_signature(pg):
+    """Only for auto-routing ambiguous brandless detail, always review-only."""
+    tok=normalize(pg)
+    appendix,pts,lines,bounds,only,ambiguous=table_scope(tok)
+    if only or ambiguous or not _coverless_table(pts,lines,bounds):return False
+    if period_claim_conflict(pts) or period_on_page(pts) is None:return False
+    totals=[generic(line,bounds) for line in lines if summary(line)=='total']
+    return len(totals)==1 and all(amount(totals[0][k]) is not None for k in ('principal','fee'))
+
+
 def parse(doc):
     out=dict(issuer='NH',layout='농협 이용대금명세서·당월 결제하실 금액 상세표',rows=[],checks=[],errors=[],
              warnings=[],covered_pages=[],excluded_pages=[])
@@ -368,7 +397,8 @@ def parse(doc):
                 got=sum(r[key] for r in rr) if all(r[key] is not None for r in rr) else None
                 ck(mo+' '+nm,active['total'][i],got,metric=key,statement_month=active['month'],statement_scope=active['scope'])
         got=sum(r['billed_amount'] for r in rr) if all(r['billed_amount'] is not None for r in rr) else None
-        ck(mo+' 표지 청구액',active['cover'],got,metric='billed_amount',statement_month=active['month'],statement_scope=active['scope'])
+        if not active.get('provisional'):
+            ck(mo+' 표지 청구액',active['cover'],got,metric='billed_amount',statement_month=active['month'],statement_scope=active['scope'])
     for pg in doc.get('pages',[]):
         n=pg['page'];tok=normalize(pg);lines=baseline_lines(tok)
         footer=[]
@@ -377,7 +407,12 @@ def parse(doc):
                 footer.extend((int(a),int(b)) for a,b in re.findall(r'\[(\d{1,3})/(\d{1,3})\]PAGE',folded(t['s']).upper()))
         foot=footer[0] if len(footer)==1 and 1<=footer[0][0]<=footer[0][1] else None
         cov=cover_data(tok)
-        if cov is not None:
+        appendix,primary_tokens,primary_lines,bounds,appendix_only,ambiguous=table_scope(tok,lines)
+        detailed_start=bool(n==1 and active is None and not appendix_only and not ambiguous
+                            and _coverless_table(primary_tokens,primary_lines,bounds))
+        # A title alone does not turn a complete detail table into a cover.
+        # A real cover with an independently printed payable total still takes precedence.
+        if cov is not None and (not detailed_start or cov[1] is not None):
             close();active=dict(month=cov[0],cover=cov[1],rows=[],period=None,total=None,split=0,footer_total=foot[1] if foot else None,footer_seen=[foot[0]] if foot else [])
             active['month_evidence'],month_conflict=cover_month_evidence(tok,cov[0])
             active['scope']=f'NH:cover:{n}';active['cover_page']=n
@@ -398,7 +433,15 @@ def parse(doc):
                     errors.append(f'{n}쪽: 명세서 표지 사이에 결제계좌 표시가 다릅니다.')
                 seen_account=account[0]
             out['excluded_pages'].append(dict(page=n,reason='표지(월·청구액 대조에 사용)'));continue
-        appendix,primary_tokens,primary_lines,bounds,appendix_only,ambiguous=table_scope(tok,lines)
+        if active is None and detailed_start:
+            # Preserve actual detailed rows but do not certify a complete statement.
+            # No implicit cover, month, page count, or billed total is constructed.
+            active=dict(month=None,cover=None,rows=[],period=None,total=None,split=0,
+                        footer_total=foot[1] if foot else None,footer_seen=[],
+                        month_evidence={},scope=f'NH:detail:{n}',cover_page=n,
+                        month_hint=None,month_conflict=False,month_evidence_contiguous=False,
+                        last_evidence_page=n-1,provisional=True)
+            errors.append(f'{n}쪽: 표지 없는 상세내역; 전체 명세서 범위 확인 필요')
         if active is None:
             errors.append(f'{n}쪽: 앞선 명세서 표지가 없습니다.');continue
         if not bounds and not appendix_only:

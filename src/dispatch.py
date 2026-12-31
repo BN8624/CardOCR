@@ -38,6 +38,14 @@ def identify(doc: dict)->tuple[str|None,dict]:
         scores[issuer]={"score":evidence,"layout_hits":len(features),"brand":bool(brand_score),
                         "eligible": (brand_score>0 and len(features)>0) or (structural>=6 and len(features)>=2)}
     candidates=sorted(((v["score"],k) for k,v in scores.items() if v["eligible"]),reverse=True)
+    if not candidates and not any(v['brand'] for k,v in scores.items() if k!='NH'):
+        from nh_parser import coverless_detail_signature
+        if any(coverless_detail_signature(p) for p in doc.get('pages',[]) if
+               p.get('tokens') and isinstance(p.get('width'),int) and p['width']>0
+               and isinstance(p.get('height'),int) and p['height']>0):
+            # Layout-specific fallback is review-only in the NH parser.
+            scores['NH'].update(score=max(scores['NH']['score'],6),eligible=True)
+            return 'NH',scores
     if not candidates or (len(candidates)>1 and candidates[0][0]-candidates[1][0]<3):return None,scores
     return candidates[0][1],scores
 def validate_doc(doc):

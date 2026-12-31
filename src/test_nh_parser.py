@@ -18,6 +18,91 @@ def fixture(mo=3):
     return {'schema':1,'pages':[{'page':j,'width':1000,'height':1000,'tokens':t} for j,t in [(1,cover),(2,table)]]}
 
 class NHTest(unittest.TestCase):
+    @staticmethod
+    def coverless():
+        d=fixture()
+        pg=d['pages'][1];pg['page']=1
+        pg['tokens']=[t for t in pg['tokens'] if 'PAGE' not in t['text']]
+        return {'schema':1,'pages':[pg]}
+
+    def test_coverless_exact_detail_review_and_auto_route(self):
+        from dispatch import identify,parse_document
+        d=self.coverless()
+        self.assertEqual(identify(d)[0],'NH')
+        r=parse_document(d,'auto')
+        self.assertEqual(len(r['rows']),2)
+        self.assertEqual([v['billed_principal'] for v in r['rows']],[90,-5])
+        self.assertEqual([v['fee'] for v in r['rows']],[9,0])
+        self.assertEqual([v['statement_month'] for v in r['rows']],[None,None])
+        self.assertTrue(r['errors'])
+        self.assertEqual(r['physical_required_pages'],[1])
+        self.assertFalse(r['physical_pages'])
+        self.assertFalse(r['excluded_pages'])
+        self.assertTrue(all(v['statement_scope']=='NH:detail:1' for v in r['rows']))
+
+    def test_coverless_without_period_keeps_full_date_not_guessed_year(self):
+        from dispatch import identify,parse_document
+        d=self.coverless()
+        d['pages'][0]['tokens']=[t for t in d['pages'][0]['tokens'] if '이용기간' not in t['text']]
+        self.assertIsNone(identify(d)[0])
+        r=parse_document(d,'NH')
+        self.assertEqual(len(r['rows']),2)
+        self.assertEqual([v['date'] for v in r['rows']],['2032-02-01',None])
+        self.assertEqual([v['statement_month'] for v in r['rows']],[None,None])
+        self.assertTrue(r['errors'])
+
+    def test_coverless_tall_title_and_missing_total_fail_closed(self):
+        from dispatch import identify,parse_document
+        d=self.coverless();d['pages'][0]['height']=2000
+        d['pages'][0]['tokens'].append(token('3월 이용대금명세서',.55,.012))
+        r=parse_document(d,'NH')
+        self.assertEqual(len(r['rows']),2)
+        self.assertTrue(r['errors'])
+        d['pages'][0]['tokens']=[t for t in d['pages'][0]['tokens'] if t['box'][1]<255]
+        r=parse_document(d,'NH')
+        self.assertEqual(len(r['rows']),2)
+        self.assertTrue(r['errors'])
+
+    def test_coverless_mixed_height_continuation(self):
+        from dispatch import parse_document
+        d=self.coverless();p1=d['pages'][0]
+        p2=copy.deepcopy(p1);p2.update(page=2,height=1800)
+        p1['tokens']=[t for t in p1['tokens'] if t['box'][1]<145]
+        p2['tokens']=[t for t in p2['tokens'] if not 105<t['box'][1]<145]
+        d['pages'].append(p2)
+        r=parse_document(d,'auto')
+        self.assertEqual([v['page'] for v in r['rows']],[1,2])
+        self.assertEqual([v['billed_principal'] for v in r['rows']],[90,-5])
+        self.assertTrue(r['errors'])
+        self.assertEqual(r['physical_required_pages'],[1,2])
+    def test_coverless_auto_route_conflicting_period_and_brand(self):
+        from dispatch import identify,parse_document
+        d=self.coverless()
+        d['pages'][0]['tokens'].append(token('이용기간 : [일시불/할부] 2032.03.07 ~ 2032.04.06',.6,.03))
+        self.assertIsNone(identify(d)[0])
+        r=parse_document(d,'NH')
+        self.assertEqual(len(r['rows']),2)
+        self.assertTrue(r['errors'])
+        self.assertTrue(all('statement_month' in v['field_issues'] for v in r['rows']))
+        d=self.coverless()
+        d['pages'][0]['tokens'].append(token('삼성카드',.12,.01))
+        self.assertNotEqual(identify(d)[0],'NH')
+        d=self.coverless()
+        d['pages'][0]['tokens']=[t for t in d['pages'][0]['tokens'] if t['box'][1]<255]
+        self.assertIsNone(identify(d)[0])
+    def test_coverless_incomplete_header_and_missing_transaction(self):
+        from dispatch import identify,parse_document
+        d=self.coverless()
+        d['pages'][0]['tokens']=[t for t in d['pages'][0]['tokens'] if t['text']!='구분']
+        self.assertIsNone(identify(d)[0])
+        self.assertEqual(parse_document(d,'NH')['rows'],[])
+        d=self.coverless()
+        d['pages'][0]['tokens']=[t for t in d['pages'][0]['tokens'] if not 145<t['box'][1]<175]
+        r=parse_document(d,'NH')
+        self.assertEqual(len(r['rows']),1)
+        self.assertTrue(r['errors'])
+        self.assertTrue(any(c.get('metric')=='billed_principal' and not c['ok'] for c in r['checks']))
+
     def test_normal_and_cancel(self):
         r=parse(fixture()); self.assertEqual(r['errors'],[]);self.assertEqual(len(r['rows']),2);self.assertEqual(r['rows'][0]['original_amount'],360)
         self.assertEqual(r['rows'][0]['billed_amount'],99);self.assertEqual(r['rows'][1]['cancel'],'취소');self.assertIsNone(r['rows'][1]['card'])
