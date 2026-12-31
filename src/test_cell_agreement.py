@@ -22,6 +22,14 @@ class Agreement(unittest.TestCase):
         r=start('KB','synthetic')
         field(r,['-1200',.99,'1200',.99],'금액',required=True)
         self.assertTrue(r['errors'])
+    def test_separate_numeric_boxes_not_concatenated(self):
+        self.assertIsNone(amount('1200 5'))
+        self.assertIsNone(amount('1 2'))
+        self.assertEqual(amount('1, 200'),1200)
+        self.assertEqual(amount('- 1,200'),-1200)
+        r=start('SHINHAN','synthetic')
+        self.assertIsNone(field(r,['1200 5',.99,'1200 5',.99],'money',required=True))
+        self.assertTrue(r['errors'])
     def test_optional_blank(self):
         r=start('KB','synthetic')
         self.assertIsNone(field(r,['',0.,'',-1.],'수수료'))
