@@ -230,7 +230,6 @@ def parse(doc):
                 if principal is None:
                     if name=='normal' and original is not None and ben==-original and fold(benefit)=='포인트사용' and opt_blank('principal') and not any(k in issues for k in ('original_amount','benefit_amount','benefit_type')):principal=0
                     else:issue('billed_principal','원금 칸이 비었지만 전액 포인트 사용 근거가 없습니다.')
-            if month is None:issue('statement_month','내부 이용기간 종료월을 확정하지 못했습니다.')
             textual('benefit','benefit_type')
             if name=='inst':
                 textual('installment','installment_months');textual('installment','installment_round')

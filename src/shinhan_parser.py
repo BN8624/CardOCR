@@ -71,7 +71,7 @@ def _month(ts,total_y):
 
 def _header_month_evidence(ts):
     """Printed statement and payment evidence are separate physical header roles."""
-    stated=set(); payments=set()
+    stated=set(); payments=set(); malformed=False
     top=[z for z in ts if z['y']<.12]
     month=r'(20\d{2})(?:년|[./-])(\d{1,2})(?:월)?(?!\d|[./-]\d|월\d|일)'
     full_date=r'(20\d{2})[.년/\-]+(\d{1,2})[.월/\-]+(\d{1,2})(?:일|\.)?(?!\d)'
@@ -80,6 +80,7 @@ def _header_month_evidence(ts):
         re.compile(month+r'(?:분)?(?:이용대금명세서|명세서|청구분|청구월|명세월)'),
     ]
     payment_pattern=re.compile(r'(?:결제예정일|결제일|납부일|자동이체일)[:：]?'+full_date)
+    malformed_statement=re.compile(r'(?:청구연월|청구월|명세연월|명세월|이용대금명세서|명세서)[:：]?'+full_date)
     for y in cluster([z['y'] for z in top],.005):
         zz=nearby(top,y,.005);line='';chunks=[]
         for z in sorted(zz,key=lambda q:q['x']):
@@ -87,6 +88,9 @@ def _header_month_evidence(ts):
         def reliable(m):
             scores=[q for a,b,q in chunks if a<m.end() and b>m.start()]
             return bool(scores and min(scores)>=.73)
+        # A full date labelled as a statement month is ambiguous, not a
+        # missing optional month. Keep it in the conflict/review path.
+        if any(reliable(m) for m in malformed_statement.finditer(line)):malformed=True
         for pattern in statement_patterns:
             for m in pattern.finditer(line):
                 if reliable(m) and 1<=int(m[2])<=12:
@@ -97,7 +101,7 @@ def _header_month_evidence(ts):
                 if d:payments.add(d)
     return (next(iter(stated)) if len(stated)==1 else None,
             next(iter(payments))[:7] if len(payments)==1 else None,
-            len(stated)>1 or len(payments)>1)
+            malformed or len(stated)>1 or len(payments)>1)
 
 def statement_month_evidence(ts,total_y,scope_month,period,period_conflict=False):
     """Preserve existing internal statement scope, never substitute another date role.
@@ -242,7 +246,6 @@ def parse(doc):
             month_evidence,month_conflict=statement_month_evidence(ts,tot['y'],month,direct_period,period_conflict)
         if month_conflict:error(r,label+' 명세월 인쇄 근거 상충')
         if month is not None and not month_evidence['statement_month_basis']:error(r,label+' 명세월 출처 미확인')
-        if month is None:error(r,label+' 청구연월 인쇄 근거 미확인')
         cols0={'date':(.047,.112),'card':(.113,.166),'merchant':(.166,.344),'orig':(.346,.408),
                'inst':(.412,.465),'principal':(.469,.54),'fee':(.543,.622),'benefit':(.625,.686),'adj':(.688,.754),'remaining':(.758,.835)}
         cols={k:(a+dx,b+dx) for k,(a,b) in cols0.items()}
@@ -328,7 +331,7 @@ def parse(doc):
                 if not historical_ok:
                     issue_add(issues,'date','이전 이용일의 할부·취소 근거 미확정')
                     row['date_source']=None;row['date_role']=None
-            if month is None or period_conflict or month_conflict or not month_evidence['statement_month_basis']:issue_add(issues,'statement_month','명세월 또는 인쇄 이용기간/출처 미확인')
+            if period_conflict or month_conflict or (month is not None and not month_evidence['statement_month_basis']) or (month is None and month_evidence['printed_statement_month'] is not None):issue_add(issues,'statement_month','명세월 또는 인쇄 이용기간/출처 상충')
             optional={'fee':'fee','benefit_amount':'adj','remaining':'remaining','benefit_type':'benefit','card':'card','installment':'inst'}
             if not fx:optional['original_amount']='orig'
             # In a proven annual-fee section, card alias, original purchase

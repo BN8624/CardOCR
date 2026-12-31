@@ -242,7 +242,6 @@ def parse(doc):
                 field_issues.setdefault(field,[]).append(reason)
             if dprob:bad(pp,'거래일 '+dprob);mark('date',dprob)
             if not dt or len(dt)!=10:mark('date','원문 거래연도 또는 이용일 미확정')
-            if not ym:mark('statement_month','청구월 미확정')
             if seg.get('period_conflict'):mark('statement_month','사용자 청구월과 원문 충돌')
             date_source='printed' if original_date and len(original_date)==10 else None
             if year and original_date and len(original_date)==5 and dt and len(dt)==10:date_source='user'

@@ -890,7 +890,7 @@ fn validate(p: &Parsed) -> Summary {
         errors.push(format!("{partial_date_count}행 이용일의 연도를 원문에서 확인하지 못했습니다. 검토필요 출력의 해당 날짜는 미확정으로 표시합니다."))
     }
     if missing_month_count > 0 {
-        errors.push(format!("{missing_month_count}행 청구월을 원문에서 확인하지 못했습니다. 검토필요 출력에서 해당 청구월을 공란으로 표시합니다."))
+        warnings.push(format!("{missing_month_count}행 청구월이 원문에 없어 공란으로 유지합니다."))
     }
     if policy_date_rows > 0 {
         warnings.push(format!("총 {policy_date_rows}개 행은 원문 무일자 부수항목에 대한 사용자 업무규칙으로 이용일을 보완했습니다. 원문 인쇄일이 아닌 근거는 적요에 표시합니다."));
@@ -1322,7 +1322,7 @@ mod tests {
         assert!(validate(&p).errors.is_empty(), "{:?}", validate(&p).errors);
         p.rows[0].printed_statement_month = None;
         assert_eq!(explicit_billing_month(&p.rows[0]), None);
-        assert!(!validate(&p).errors.is_empty());
+        assert!(validate(&p).errors.is_empty(), "{:?}", validate(&p).errors);
         p.rows[0].printed_statement_month = Some("2026-03".into());
         p.rows[0].usage_period_end_month = Some("2026-04".into());
         assert_eq!(explicit_billing_month(&p.rows[0]), None);

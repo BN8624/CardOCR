@@ -397,7 +397,6 @@ def parse(doc):
                     row['original_date']=mmdd
                     issue(row,'date',f'할부 원거래 연도 미확정 (원문 월일 {mmdd})')
                 else:issue(row,'date','인쇄 이용일 또는 연도/이용기간 미확정')
-            if not active['month']:issue(row,'statement_month','표지 청구월 미확정')
             if not cells['merchant']:issue(row,'merchant','가맹점명 누락')
             for k,v in [('original_amount',op),('billed_principal',pr),('fee',fe)]:
                 if v is None:issue(row,k,'원문 금액 누락 또는 숫자 형식 판독 불가')

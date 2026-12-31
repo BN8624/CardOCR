@@ -31,4 +31,4 @@
 
  
 ### #6 청구월 직접 원문 근거 합성 대조
-신규 synthetic_explicit_month_ok.pdf / synthetic_explicit_month_bad_total.pdf / synthetic_explicit_month_fee_policy.pdf에는 완전한 명시 명세연월을 추가했습니다. 초기 세 PDF는 바지 않았으며, 추가 명세연월 없는 절대 대조는 청구월 미확정으로 검토합니다. 정상/합계 오류/연회비 정책 종단 대조에는 명시 청구월 추가형을 사용합니다. 이 변경은 실물 목적이 아니며 해시 고정 가상만 허용합니다.
+신규 synthetic_explicit_month_ok.pdf / synthetic_explicit_month_bad_total.pdf / synthetic_explicit_month_fee_policy.pdf에는 완전한 명시 명세연월을 추가했습니다. 초기 세 PDF는 바꾸지 않았습니다. 명시 청구월이 없으면 J열은 공란으로 두고, 다른 검증에 문제가 없으면 정상 변환합니다. 정상/합계 오류/연회비 정책 종단 대조에는 명시 청구월 추가형을 사용합니다. 이 변경은 실물 목적이 아니며 해시 고정 가상만 허용합니다.

@@ -40,17 +40,30 @@ class Audit6CLI(unittest.TestCase):
             self.assertEqual(len([k for k in c if k.endswith("1")]),21)
             del r["printed_statement_month"]
             rc,s,o=run_core(CORE,p,folder,"strict_missing")
-            self.assertEqual(rc,2);self.assertFalse(o.exists())
-            rc,s,o=run_core(CORE,p,folder,"review_missing",review=True)
-            self.assertEqual(rc,2);self.assertTrue(s["review_saved"])
-            c=cells(Path(s["output"]))
-            self.assertEqual(c["J2"][0],None)
-            self.assertIsNotNone(c["J2"][1])
+            self.assertEqual(rc,0);self.assertTrue(o.is_file())
+            c=cells(o)
+            self.assertIsNone(c.get("J2",(None,None))[0])
             self.assertEqual(c["N2"][0],"1000")
             self.assertIn("2032-07",c["I2"][0]);self.assertIn("2032-06",c["I2"][0])
-            self.assertTrue(any(v["item_id"]=="t:0:statement_month" for v in s["review_source_items"]))
             r["printed_statement_month"]="2032-08"
             r["usage_period_end_month"]="2032-09"
             rc,s,o=run_core(CORE,p,folder,"conflict")
             self.assertEqual(rc,2);self.assertFalse(o.exists())
+    def test_missing_optional_month_does_not_bypass_money_or_physical_checks(self):
+        for issuer in ("NH","SHINHAN","SAMSUNG","HYUNDAI","KB"):
+            with self.subTest(issuer=issuer), tempfile.TemporaryDirectory() as td:
+                folder=Path(td); p=fixture(issuer); r=p["rows"][0]
+                for k in ("statement_month","statement_month_basis","printed_statement_month"):
+                    r.pop(k,None)
+                rc,s,o=run_core(CORE,p,folder,"no_month")
+                self.assertEqual(rc,0,(issuer,s)); self.assertTrue(o.is_file())
+                c=cells(o); self.assertIsNone(c.get("J2",(None,None))[0])
+                self.assertEqual(c["N2"][0],"1000")
+                r["billed_amount"]=999
+                rc,s,o=run_core(CORE,p,folder,"bad_money")
+                self.assertEqual(rc,2); self.assertFalse(o.exists())
+                r["billed_amount"]=1000; p.pop("physical_pages")
+                rc,s,o=run_core(CORE,p,folder,"bad_proof")
+                self.assertEqual(rc,2); self.assertFalse(o.exists())
+
 if __name__=="__main__":unittest.main()

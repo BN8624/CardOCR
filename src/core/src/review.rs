@@ -265,17 +265,16 @@ fn collect_row(
             add(map, adj, i, "process_amount", "원문 처리금액 미확정");
         }
     } else {
-        if !r.statement_month.as_deref().is_some_and(is_month) {
-            add(map, adj, i, "statement_month", "원문 청구월 미확정");
-        }
-        if explicit_billing_month(r).is_none() {
-            add(
-                map,
-                adj,
-                i,
-                "statement_month",
-                "원문 명시 청구월 또는 검산 월 근거 미확정 (결제월/이용기간 종료월로 대체 금지)",
-            );
+        // Billing month is optional metadata. Never substitute a payment or
+        // usage month for an absent printed billing month. Supplied evidence
+        // that is malformed or conflicts with its scope is still an error.
+        if r.statement_month.as_deref().is_some_and(|v| !v.trim().is_empty() && !is_month(v))
+            || r.printed_statement_month.as_deref().is_some_and(|v| !is_month(v))
+            || (r.statement_month.is_some() && r.statement_month_basis.is_some()
+                && !scope_month_evidence_ok(r))
+            || (r.printed_statement_month.is_some() && explicit_billing_month(r).is_none())
+        {
+            add(map, adj, i, "statement_month", "청구월 또는 검산 월 근거 형식/상충 확인 필요");
         }
         let linked = independently_nonbilling(p, i);
         if !linked {
