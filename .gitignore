@@ -4,6 +4,9 @@
 !src/synthetic/synthetic_ok.pdf
 !src/synthetic/synthetic_bad_total.pdf
 !src/synthetic/synthetic_fee_policy.pdf
+!src/synthetic/synthetic_explicit_month_ok.pdf
+!src/synthetic/synthetic_explicit_month_bad_total.pdf
+!src/synthetic/synthetic_explicit_month_fee_policy.pdf
 *.xlsx
 *.xls
 *.csv
@@ -31,3 +34,7 @@ render/
 .env.*
 *.pem
 *.key
+
+# Local synthetic development artifacts only
+/build_test_target/
+/fixture_work/

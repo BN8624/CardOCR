@@ -50,6 +50,54 @@ def period_of(page,grid):
     if len(set(ends))!=1 or len(set(found))>1:return None
     return found[0] if found else (None,ends[0])
 
+def printed_month_evidence(page):
+    """Explicit labelled header OCR only; never infer statement/payment month
+    from the usage interval, transaction, neighboring page or a bare date.
+    Date labels require a complete valid date, month labels a complete year/month.
+    Multiple conflicting labels are not resolved by score or usage-period month.
+    """
+    result={'printed_statement_month':None,'payment_month':None}
+    labels={
+        'printed_statement_month': ('청구연월','청구년월','청구월','명세연월','명세년월','명세월'),
+        'payment_month': ('결제연월','결제년월','결제월','납부연월','납부년월','납부월','결제일','납부일'),
+    }
+    year_month=r'((?:19|20)\d{2})(?:년(\d{1,2})월|[.\-/](\d{1,2}))'
+    full_date=r'((?:19|20)\d{2})(?:년(\d{1,2})월(\d{1,2})일|[.\-/](\d{1,2})[.\-/](\d{1,2}))'
+    warnings=[];conflicts=[]
+    for field,names in labels.items():
+        observed=[];missing=False
+        for t in page.get('tokens',[]):
+            box=t.get('box',[])
+            if len(box)!=4 or not 0<=box[1]<box[3]<=page['height']*.16:continue
+            text=fold(t.get('text',''))
+            m=re.match(r'^('+'|'.join(names)+r')[:：]?(\d.*)$',text)
+            if not m:continue
+            name,raw=m.groups()
+            is_date=name in ('결제일','납부일')
+            parsed=re.fullmatch(full_date if is_date else year_month,raw)
+            if not parsed:
+                missing=True;continue
+            try:
+                groups=parsed.groups()
+                if is_date:
+                    y=int(groups[0]);mo=int(groups[1] or groups[3]);d=int(groups[2] or groups[4])
+                    value=date(y,mo,d).strftime('%Y-%m')
+                else:
+                    value=date(int(groups[0]),int(groups[1] or groups[2]),1).strftime('%Y-%m')
+            except (TypeError,ValueError):
+                missing=True;continue
+            score=t.get('score')
+            observed.append((value,type(score) in (int,float) and .90<=score<=1))
+        vals={v for v,_ in observed}
+        label='원문 청구연월' if field=='printed_statement_month' else '원문 결제연월'
+        if len(vals)>1:
+            conflicts.append(label+' 표기 충돌 — 확정하지 않았습니다.')
+        elif len(vals)==1 and any(ok for _,ok in observed) and not missing:
+            result[field]=next(iter(vals))
+        elif observed or missing:
+            warnings.append(label+' 명시 판독 근거 미확정.')
+    return result,warnings,conflicts
+
 def explicit_installment_end(page,grid,period):
     """Only an exact printed 일시불/할부 usage heading can supply a default date."""
     if not period or period[0] is None:return None
@@ -104,9 +152,12 @@ def parse(doc):
             err.append(f'{base}: 페이지 구조 오류.');continue
         if not p:err.append(f'{base}: 인쇄된 이용기간을 확정하지 못했습니다.')
         month=p[1].strftime('%Y-%m') if p else None
-        if p and p[0] is None:out['warnings'].append(f'{base}: 명세월은 인쇄 이용기간 종료일로 확인했으나 시작일은 판독되지 않았습니다.')
+        labels,month_warnings,month_conflicts=printed_month_evidence(pg)
+        out['warnings'].extend(f'{base}: {m}' for m in month_warnings)
+        err.extend(f'{base}: {m}' for m in month_conflicts)
+        if p and p[0] is None:out['warnings'].append(f'{base}: 내부 이용기간 종료월은 확인했으나 시작일은 판독되지 않았습니다.')
         if month and month in done_months:
-            err.append(f'{base}: 한 청구월에 전체합계 상세표가 중복됩니다. 묶음 경계를 확인하세요.')
+            err.append(f'{base}: 동일 이용기간 종료월에 전체합계 상세표가 중복됩니다. 묶음 경계를 확인하세요.')
         if month:done_months.add(month)
         period_end=explicit_installment_end(pg,grid,p)
         statement_scope=f'SAMSUNG:page:{n}'
@@ -179,7 +230,7 @@ def parse(doc):
                 if principal is None:
                     if name=='normal' and original is not None and ben==-original and fold(benefit)=='포인트사용' and opt_blank('principal') and not any(k in issues for k in ('original_amount','benefit_amount','benefit_type')):principal=0
                     else:issue('billed_principal','원금 칸이 비었지만 전액 포인트 사용 근거가 없습니다.')
-            if month is None:issue('statement_month','명세월을 인쇄 이용기간에서 확정하지 못했습니다.')
+            if month is None:issue('statement_month','내부 이용기간 종료월을 확정하지 못했습니다.')
             textual('benefit','benefit_type')
             if name=='inst':
                 textual('installment','installment_months');textual('installment','installment_round')
@@ -198,7 +249,9 @@ def parse(doc):
                     issue('type','일시불 영역에 할부 표시가 있습니다.')
                 if any(k in issues for k in ('billed_principal','fee')):
                     issue('billed_amount','결제원금 또는 수수료 미확정.')
-            row=dict(page=n,statement_month=month,date=date_iso,merchant=merchant,original_amount=original,billed_principal=principal,
+            row=dict(page=n,statement_month=month,statement_month_basis='usage_period_end' if month else None,usage_period_end_month=month,
+                printed_statement_month=labels['printed_statement_month'],payment_month=labels['payment_month'],
+                date=date_iso,merchant=merchant,original_amount=original,billed_principal=principal,
                 fee=fee,billed_amount=principal+(fee or 0) if principal is not None else None,installment=installment or None,
                 installment_months=term,installment_round=step,type=typ,card=card or None,remaining=balance,benefit_amount=ben,benefit_type=benefit or None,
                 date_blank_eligible=discount_carry,date_blank_verified=date_blank_verified,

@@ -22,3 +22,13 @@
 `ORT_DISABLE_TELEMETRY=1`은 사전 설정하고 네트워크 차단 보호를 별도로 적용합니다. Windows 연결 상태 확인이나 Python 요청 차단만으로 네이티브 모든 통신이 차단된다고 보장하지 않습니다. 모델·패키지는 명시 설치 단계에서만 내려받고 해시 검사, 실제 실행에는 외부 API 또는 LLM 호출을 넣지 않습니다. Windows는 검증한 동봉 가상 PDF의 동일 불변 바이트를 PDFium에 전달해 원래 경로를 다시 열지 않습니다. 이는 Windows OS 네이티브 차단 검증을 대신하지 않습니다. 모델 및 의존성 출처 `src/licenses/`와 `src/model_setup.py`, 라이선스 범위 `LICENSING.md`.
 
 가상 회귀 및 공개 이슈별 변경: [안전 회귀 기록](docs/SAFETY_REGRESSION_KO.md), [팀 작업 규칙](docs/TEAM_WORKFLOW_KO.md).
+
+
+## Synthetic regression CI (#8)
+
+[CI synthetic gate and explicit model-less skip instructions](docs/CI_SYNTHETIC.md).
+
+
+ 
+### #6 청구월 직접 원문 근거 합성 대조
+신규 synthetic_explicit_month_ok.pdf / synthetic_explicit_month_bad_total.pdf / synthetic_explicit_month_fee_policy.pdf에는 완전한 명시 명세연월을 추가했습니다. 초기 세 PDF는 바지 않았으며, 추가 명세연월 없는 절대 대조는 청구월 미확정으로 검토합니다. 정상/합계 오류/연회비 정책 종단 대조에는 명시 청구월 추가형을 사용합니다. 이 변경은 실물 목적이 아니며 해시 고정 가상만 허용합니다.

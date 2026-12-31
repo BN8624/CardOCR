@@ -25,3 +25,7 @@ PDFium으로 300dpi 렌더 → 보이는 픽셀에서 문자와 박스 → 모�
 
 ## Linux에서 강제 네트워크 격리
 Linux에는 libseccomp2가 필요합니다. PDF/OCR 단계는 네이티브 라이브러리를 불러오거나 원본을 열기 전에 seccomp를 적용합니다. 임의 대상 프로그램 전체를 감싸려면 `python src/offline_linux.py src/convert.py 입력.pdf 결과.xlsx`를 사용하세요. 해당 프로세스에만 적용하며 호스트 방화벽·다른 앱은 바꾸지 않습니다. 상속된 소켓, 필터 적용 실패, native socket EPERM 미확인 시 중단합니다. 프로토타입에서 합성 자료로만 강제 차단을 검증했습니다. 이 동작은 Windows의 Python 네트워크 감사 훅과 다릅니다.
+
+
+For the complete no-model synthetic CI gate, see [CI synthetic regression](../docs/CI_SYNTHETIC.md). The worker test above needs preinstalled, hash-verified models for its model-dependent cases; missing models are explicitly skipped. Do not run model setup from CI.
+

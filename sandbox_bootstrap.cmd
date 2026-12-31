@@ -20,21 +20,25 @@ if not exist "%APP%\Python\python.exe" goto :fail
 echo Native outbound probe complete. Running synthetic CLI acceptance checks.
 if exist "%OUT%\synthetic_ok.xlsx" goto :fail
 if exist "%OUT%\synthetic_bad.xlsx" goto :fail
-"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_ok.pdf" "%OUT%\synthetic_ok.xlsx" > "%OUT%\synthetic_ok_result.json"
+"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_explicit_month_ok.pdf" "%OUT%\synthetic_ok.xlsx" > "%OUT%\synthetic_ok_result.json"
 if not "%ERRORLEVEL%"=="0" goto :fail
 if not exist "%OUT%\synthetic_ok.xlsx" goto :fail
-"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_bad_total.pdf" "%OUT%\synthetic_bad.xlsx" > "%OUT%\synthetic_bad_result.json"
+"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_explicit_month_bad_total.pdf" "%OUT%\synthetic_bad.xlsx" > "%OUT%\synthetic_bad_result.json"
 if not "%ERRORLEVEL%"=="2" goto :fail
 if exist "%OUT%\synthetic_bad.xlsx" goto :fail
-"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_bad_total.pdf" "%OUT%\synthetic_bad_review.xlsx" --review > "%OUT%\synthetic_bad_review_result.json"
+"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_explicit_month_bad_total.pdf" "%OUT%\synthetic_bad_review.xlsx" --review > "%OUT%\synthetic_bad_review_result.json"
 if not "%ERRORLEVEL%"=="2" goto :fail
 if exist "%OUT%\synthetic_bad_review.xlsx" goto :fail
 "%APP%\.venv\Scripts\python.exe" -c "import json,pathlib;d=json.load(open(r'%OUT%\synthetic_bad_review_result.json',encoding='utf-8'));assert d.get('review_saved') and d.get('review_totals_partial') and pathlib.Path(d['output']).is_file()" || goto :fail
 if exist "%OUT%\synthetic_fee_policy.xlsx" goto :fail
-"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_fee_policy.pdf" "%OUT%\synthetic_fee_policy.xlsx" > "%OUT%\synthetic_fee_policy_result.json"
+"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_explicit_month_fee_policy.pdf" "%OUT%\synthetic_fee_policy.xlsx" > "%OUT%\synthetic_fee_policy_result.json"
 if not "%ERRORLEVEL%"=="0" goto :fail
 if not exist "%OUT%\synthetic_fee_policy.xlsx" goto :fail
 "%APP%\.venv\Scripts\python.exe" -c "import json; d=json.load(open(r'%OUT%\synthetic_fee_policy_result.json',encoding='utf-8')); assert d.get('policy_date_rows')==2 and d.get('rows')==4 and d.get('passed_checks')==d.get('checks')" || goto :fail
+if exist "%OUT%\synthetic_missing_billing_month.xlsx" goto :fail
+"%APP%\.venv\Scripts\python.exe" "%APP%\src\convert.py" "%APP%\src\synthetic\synthetic_ok.pdf" "%OUT%\synthetic_missing_billing_month.xlsx" > "%OUT%\synthetic_missing_billing_month_result.json"
+if not "%ERRORLEVEL%"=="2" goto :fail
+if exist "%OUT%\synthetic_missing_billing_month.xlsx" goto :fail
 echo Synthetic CLI normal output, mismatch blocking, review workbook and undated-fee policy passed. Starting GUI. No real PDFs allowed.
 "%APP%\.venv\Scripts\python.exe" "%APP%\src\app.py"
 exit /b %errorlevel%

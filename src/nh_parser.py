@@ -166,6 +166,45 @@ def cover_data(tok):
     return month,exp
 
 
+def cover_month_evidence(tok, scope_month):
+    """Independent printed claims; never fill a title's missing year from a payment date."""
+    titles=[t for t in tok if t['y']<.23 and '이용대금명세서' in folded(t['s'])]
+    payment_tokens=[t for t in tok if '결제일' in folded(t['s'])]
+    printed=None; payment=None
+    if len(titles)==1 and titles[0]['score']>=.80:
+        title=folded(titles[0]['s'])
+        m=re.fullmatch(r'(20\d\d)년(\d{1,2})월이용대금명세서',title)
+        if m:
+            try:printed=Date(int(m[1]),int(m[2]),1).strftime('%Y-%m')
+            except ValueError:pass
+    if len(payment_tokens)==1 and payment_tokens[0]['score']>=.80:
+        m=re.fullmatch(r'결제일[:：]?(20\d\d)년(\d{1,2})월(\d{1,2})일',folded(payment_tokens[0]['s']))
+        if m:
+            try:payment=Date(*map(int,m.groups())).strftime('%Y-%m')
+            except ValueError:pass
+    conflict=printed is not None and payment is not None and printed!=payment
+    basis=None
+    if not conflict and scope_month:
+        if scope_month==printed:basis='printed_statement'
+        elif scope_month==payment:basis='payment_date'
+    return dict(statement_month_basis=basis,printed_statement_month=printed,payment_month=payment),conflict
+
+
+def direct_period_end_month(tok):
+    """Only this physical page's explicit date range, independent of active period inheritance."""
+    labels=[t for t in tok if t['y']<.2 and '이용기간' in folded(t['s'])]
+    if len(labels)!=1 or labels[0]['score']<.80:return None
+    rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
+    matches=list(re.finditer(rg,folded(labels[0]['s'])))
+    if len(matches)!=1:return None
+    try:
+        start=Date(*map(int,matches[0].groups()[:3]))
+        end=Date(*map(int,matches[0].groups()[3:]))
+    except ValueError:return None
+    if start>end:return None
+    return end.strftime('%Y-%m')
+
+
 def period_on_page(tok):
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     for t in tok:
@@ -246,6 +285,10 @@ def parse(doc):
         cov=cover_data(tok)
         if cov is not None:
             close();active=dict(month=cov[0],cover=cov[1],rows=[],period=None,total=None,split=0,footer_total=foot[1] if foot else None,footer_seen=[foot[0]] if foot else [])
+            active['month_evidence'],month_conflict=cover_month_evidence(tok,cov[0])
+            active['month_evidence_contiguous']=bool(foot and foot[0]==1)
+            active['last_evidence_page']=n
+            if month_conflict:errors.append(f'{n}쪽: 인쇄 명세서 연월과 결제 연월이 상충합니다.')
             if not any(('농협' in folded(t['s']) or 'NH' in folded(t['s']).upper()) for t in tok if t['y']<.17):errors.append(f'{n}쪽: 농협 표지 로고를 확인하지 못했습니다.')
             if cov[0]:
                 if cov[0] in seen_months:errors.append(f'{n}쪽: 같은 청구월의 명세서가 두 번 나타났습니다. 카드·계좌별 원본을 분리하세요.')
@@ -265,17 +308,27 @@ def parse(doc):
             errors.append(f'{n}쪽: 농협 상세 표 머리글/열 위치를 확인하지 못했습니다.');continue
         if active is None:
             errors.append(f'{n}쪽: 앞선 명세서 표지가 없습니다.');continue
+        # The old internal calculation scope stays intact. New printed-cover
+        # evidence cannot cross a missing, out-of-order or foreign physical page.
+        expected_foot=(len(active['footer_seen'])+1,active['footer_total'])
+        active['month_evidence_contiguous'] &= (n==active['last_evidence_page']+1 and foot==expected_foot and active['total'] is None)
+        active['last_evidence_page']=n
         if foot and foot[1]==active['footer_total']:active['footer_seen'].append(foot[0])
         else:errors.append(f'{n}쪽: 인쇄된 쪽번호/전체 쪽수를 확인하지 못했습니다.')
         if active['total'] is not None:
             errors.append(f'{n}쪽: 합계가 끝난 명세서 뒤에 추가 상세 페이지가 있습니다.')
         period=period_on_page(tok)
+        direct_end_month=direct_period_end_month(tok)
         if period:
-            if active['period'] and active['period']!=period:errors.append(f'{n}쪽: 상세 기간이 앞쪽과 다릅니다.')
+            if active['period'] and active['period']!=period:
+                errors.append(f'{n}쪽: 상세 기간이 앞쪽과 다릅니다.')
+                active['month_evidence_contiguous']=False
             active['period']=period
             if active['month']:
                 yd,md=map(int,active['month'].split('-'));ye,me,_=map(int,period[1].split('-'))
-                if not 0 <= (yd-ye)*12+md-me <= 1 or period[0]>period[1]:errors.append(f'{n}쪽: 표지 청구월과 상세 이용기간이 맞지 않습니다.')
+                if not 0 <= (yd-ye)*12+md-me <= 1 or period[0]>period[1]:
+                    errors.append(f'{n}쪽: 표지 청구월과 상세 이용기간이 맞지 않습니다.')
+                    active['month_evidence_contiguous']=False
         hdr=max(t['bottom'] for t in tok if folded(t['s']) in _HEADERS and t['y']<.16)
         found=0;done=False;info=[];end_table=.947
         for line in lines:
@@ -330,6 +383,11 @@ def parse(doc):
                      installment_round=inst[1] if inst else None,remaining=amount(cells['remaining']),
                      note=cells['benefit'] or None,cancel='취소' if neg else None,type='취소' if neg else '할부' if inst else '이용',card=None,
                      source=f'{n}쪽 {found+1}행',source_y=y)
+            if active['month_evidence_contiguous']:
+                row.update(active['month_evidence'])
+            else:
+                row.update(statement_month_basis=None,printed_statement_month=None,payment_month=None)
+            row['usage_period_end_month']=direct_end_month
             row['field_issues']={};row['confirmed_blank_fields']=[]
             if not day:
                 parts=printed_date_parts(cells['day'])

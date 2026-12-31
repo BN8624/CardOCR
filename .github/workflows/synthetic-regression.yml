@@ -1,0 +1,44 @@
+name: synthetic-regression
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: synthetic-regression-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  synthetic-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ORT_DISABLE_TELEMETRY: '1'
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install synthetic-test runtime (public package dependencies only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libseccomp2 python3-tk
+          python -m pip install --only-binary=:all: --require-hashes -r src/requirements-linux-cp312.lock
+          python -c 'import tkinter; print(tkinter.TkVersion)'
+      - name: Prepare explicitly empty model directory (never download models)
+        run: |
+          MODELS="$(mktemp -d "$RUNNER_TEMP/cardocr-empty-models.XXXXXX")"
+          test -z "$(ls -A "$MODELS")"
+          printf 'CARD_OCR_MODELS=%s\n' "$MODELS" >> "$GITHUB_ENV"
+          printf 'CARD_OCR_TEST_CORE=%s\n' "$GITHUB_WORKSPACE/src/core/target/debug/cardocr-core" >> "$GITHUB_ENV"
+      - name: Rust locked build for synthetic CLI tests
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --locked --manifest-path src/core/Cargo.toml
+      - name: Rust locked regression gate
+        run: python tools/run_rust_tests.py
+      - name: Python full synthetic regression gate
+        run: xvfb-run -a python tools/run_synthetic_tests.py --profile full

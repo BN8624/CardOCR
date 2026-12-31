@@ -123,6 +123,8 @@ def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verif
         if fingerprint(pdf)!=original:
             raise RuntimeError("변환 도중 원본 PDF가 변경되었습니다. 기존 결과는 저장하지 않았습니다.")
         code,summary=output_core(data,out,draft,exe,review)
+        if summary.get("review_saved"):
+            summary["source_pdf_sha256"]=original.hex()
         summary["ocr_seconds"]=round(ocr_elapsed,1)
         summary["total_seconds"]=round(time.monotonic()-start,1)
     return code,summary

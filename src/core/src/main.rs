@@ -14,9 +14,15 @@ type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 #[serde(default)]
 struct Row {
     page: Option<u32>,
+    // statement_month remains the internal financial scope month.
     statement_month: Option<String>,
+    statement_month_basis: Option<String>,
+    printed_statement_month: Option<String>,
+    payment_month: Option<String>,
+    usage_period_end_month: Option<String>,
     date: Option<String>,
     merchant: Option<String>,
+    raw_merchant: Option<String>,
     original_amount: Option<i64>,
     billed_principal: Option<i64>,
     fee: Option<i64>,
@@ -97,6 +103,7 @@ struct VerifiedSegment {
 struct PhysicalPage {
     page: u32,
     row_ids: Vec<String>,
+    adjustment_row_ids: Vec<String>,
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -138,6 +145,8 @@ struct Summary {
     user_supplied_period_rows: usize,
     policy_date_rows: usize,
     review_saved: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    review_source_items: Vec<review::ReviewSourceItem>,
     review_unknown_cells: usize,
     review_affected_rows: usize,
     review_candidate_count: usize,
@@ -524,55 +533,88 @@ fn independently_nonbilling(p: &Parsed, index: usize) -> bool {
     }
     index < end && value == principal
 }
-// Evidence is an independent original-pixel inventory carried from the
-// parser's geometry witness, not the count or arbitrary IDs of output rows.
-// If supplied, every final row on that page must match exactly once and in order.
-fn physical_evidence_errors(p: &Parsed) -> Vec<String> {
+// The core derives obligatory detail pages from covered_pages; omitted
+// parser requirements cannot turn a review into a normal workbook.
+// Excluded covers/notices are separate. Inventory covers transactions and
+// separate adjustments. This checks the evidence contract, not pixels.
+fn physical_evidence(p: &Parsed) -> (BTreeSet<u32>, Vec<String>) {
     let mut errors = Vec::new();
     let mut supplied = BTreeSet::new();
+    let mut proved = BTreeSet::new();
+    let valid_page = |n: u32| {
+        n > 0
+            && (n as usize) <= p.source_page_count
+            && p.covered_pages.contains(&n)
+            && !p.unread_pages.iter().any(|v| v.page == n)
+            && !p.excluded_pages.iter().any(|v| v.page == n)
+    };
     for pg in &p.physical_pages {
         let mut ids = BTreeSet::new();
-        if pg.page == 0
-            || !p.covered_pages.contains(&pg.page)
-            || !supplied.insert(pg.page)
-            || pg.row_ids.is_empty()
+        let distinct_page = supplied.insert(pg.page);
+        if !valid_page(pg.page)
+            || !distinct_page
+            || (pg.row_ids.is_empty() && pg.adjustment_row_ids.is_empty())
             || pg
                 .row_ids
                 .iter()
+                .chain(&pg.adjustment_row_ids)
                 .any(|x| x.trim().is_empty() || !ids.insert(x))
         {
+            proved.remove(&pg.page);
             errors.push(format!("{}쪽 독립 원본 물리행 증거 범위 미확정", pg.page));
             continue;
         }
         let rows: Vec<_> = p.rows.iter().filter(|r| r.page == Some(pg.page)).collect();
-        if rows.len() != pg.row_ids.len()
-            || rows
-                .iter()
-                .zip(&pg.row_ids)
-                .any(|(r, id)| r.physical_row_id.as_deref() != Some(id.as_str()))
-        {
+        let adjustments: Vec<_> = p
+            .adjustments
+            .iter()
+            .filter(|r| r.page == Some(pg.page))
+            .collect();
+        let matched = |rs: &[&Row], expected: &[String]| {
+            rs.len() == expected.len()
+                && rs
+                    .iter()
+                    .zip(expected)
+                    .all(|(r, id)| r.physical_row_id.as_deref() == Some(id.as_str()))
+        };
+        if !matched(&rows, &pg.row_ids) || !matched(&adjustments, &pg.adjustment_row_ids) {
             errors.push(format!(
                 "{}쪽 독립 원본 물리행과 최종 상세행 1:1 불일치",
                 pg.page
             ));
+        } else {
+            proved.insert(pg.page);
         }
     }
-    let mut required = BTreeSet::new();
+    let mut declared = BTreeSet::new();
     for &n in &p.physical_required_pages {
-        if n == 0 || !p.covered_pages.contains(&n) || !required.insert(n) || !supplied.contains(&n)
-        {
+        if !valid_page(n) || !declared.insert(n) || !proved.contains(&n) {
+            proved.remove(&n);
             errors.push(format!(
                 "{}쪽 필수 독립 원본 물리행 증거 누락/범위 불일치",
                 n
             ));
         }
     }
-    for r in &p.rows {
+    // Required proof is a core rule independent of parser declaration.
+    for &n in &p.covered_pages {
+        if !valid_page(n) || !declared.contains(&n) || !proved.contains(&n) {
+            proved.remove(&n);
+            let msg = format!("{}쪽 필수 독립 원본 물리행 증거 누락/범위 불일치", n);
+            if !errors.contains(&msg) {
+                errors.push(msg);
+            }
+        }
+    }
+    for r in p.rows.iter().chain(&p.adjustments) {
         if r.physical_row_id.is_some() && !r.page.is_some_and(|n| supplied.contains(&n)) {
             errors.push("독립 원본 증거 없는 물리행 ID가 제출되었습니다.".into());
         }
     }
-    errors
+    (proved, errors)
+}
+fn physical_evidence_errors(p: &Parsed) -> Vec<String> {
+    physical_evidence(p).1
 }
 fn validate(p: &Parsed) -> Summary {
     let mut errors = p.errors.clone();
@@ -890,11 +932,79 @@ fn validate(p: &Parsed) -> Summary {
         user_supplied_period_rows,
         policy_date_rows,
         review_saved: false,
+        review_source_items: Vec::new(),
         review_unknown_cells: 0,
         review_affected_rows: 0,
         review_candidate_count: 0,
         review_totals_partial: false,
         unread_pages: p.unread_pages.len(),
+    }
+}
+// Do not repurpose the existing internal statement_month scope in Excel J.
+// Typed alternatives retain different meanings even when their values coincide.
+fn scope_month_evidence_ok(r: &Row) -> bool {
+    let scope = r.statement_month.as_deref();
+    if !scope.is_some_and(is_month) {
+        return false;
+    }
+    for value in [
+        &r.printed_statement_month,
+        &r.payment_month,
+        &r.usage_period_end_month,
+    ] {
+        if value.as_deref().is_some_and(|v| !is_month(v)) {
+            return false;
+        }
+    }
+    match r.statement_month_basis.as_deref() {
+        Some("printed_statement") => r.printed_statement_month.as_deref() == scope,
+        Some("payment_date") => r.payment_month.as_deref() == scope,
+        Some("usage_period_end") => r.usage_period_end_month.as_deref() == scope,
+        Some("user_attested") => r.period_source.as_deref() == Some("user"),
+        _ => false,
+    }
+}
+fn explicit_billing_month(r: &Row) -> Option<&str> {
+    if !scope_month_evidence_ok(r)
+        || r.field_issues
+            .get("statement_month")
+            .is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    r.printed_statement_month.as_deref().filter(|v| is_month(v))
+}
+fn append_month_provenance(note: &mut String, r: &Row) {
+    let mut append = |label: &str, value: &Option<String>| {
+        if let Some(month) = value.as_deref().filter(|v| is_month(v)) {
+            let m = format!("{label}: {month}");
+            if !note.contains(&m) {
+                if !note.is_empty() {
+                    note.push_str(" / ");
+                }
+                note.push_str(&m);
+            }
+        }
+    };
+    // These are independently labeled source fields, not substitutions for J.
+    append("원문 결제월", &r.payment_month);
+    append("원문 이용기간 종료월", &r.usage_period_end_month);
+    if r.period_source.as_deref() == Some("user") {
+        append(
+            "검산기준월 사용자 입력값 (원문 청구월 아님)",
+            &r.statement_month,
+        );
+    }
+    if scope_month_evidence_ok(r) && r.statement_month_basis.as_deref() != Some("user_attested") {
+        let basis = match r.statement_month_basis.as_deref() {
+            Some("printed_statement") => "명시 명세월",
+            Some("payment_date") => "결제일",
+            Some("usage_period_end") => "이용기간 종료일",
+            Some("user_attested") => "사용자 확인",
+            _ => "",
+        };
+        let label = format!("검산 범위 기준월({basis})");
+        append(&label, &r.statement_month);
     }
 }
 fn write_xlsx(p: &Parsed, path: &Path) -> AnyResult<()> {
@@ -952,7 +1062,10 @@ fn write_xlsx(p: &Parsed, path: &Path) -> AnyResult<()> {
                 shown(&r.installment)
             },
         )?;
-        let mut note = text(&r.note).to_owned();
+        let mut note = text(&r.note).replace(
+            "청구월: 사용자 제공",
+            "검산기준월: 사용자 제공 (원문 청구월 아님)",
+        );
         for (user, mark) in [
             (
                 r.date_source.as_deref() == Some("user"),
@@ -960,7 +1073,7 @@ fn write_xlsx(p: &Parsed, path: &Path) -> AnyResult<()> {
             ),
             (
                 r.period_source.as_deref() == Some("user"),
-                "청구월: 사용자 제공",
+                "검산기준월: 사용자 제공 (원문 청구월 아님)",
             ),
         ] {
             if user && !note.contains(mark) {
@@ -983,8 +1096,9 @@ fn write_xlsx(p: &Parsed, path: &Path) -> AnyResult<()> {
             }
             note.push_str(policy_note);
         }
+        append_month_provenance(&mut note, r);
         write(8, &note)?;
-        write(9, text(&r.statement_month))?;
+        write(9, explicit_billing_month(r).unwrap_or(""))?;
         write(10, &shown(&r.installment_round))?;
         write(15, text(&r.benefit_type))?;
         write(17, text(&r.foreign_currency))?;
@@ -1110,6 +1224,7 @@ fn run() -> AnyResult<u8> {
         s.status = "검토필요 저장".into();
         s.output = Some(path.to_string_lossy().into_owned());
         s.review_saved = true;
+        s.review_source_items = review::source_items(&parsed, &info);
         s.review_unknown_cells = info.cell_count;
         s.review_affected_rows = info.row_count;
         s.review_candidate_count = info.candidates.len();
@@ -1140,7 +1255,78 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     fn sample() -> Parsed {
-        serde_json::from_value(serde_json::json!({"schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"rows":[{"page":1,"statement_month":"2026-01","date":"2025-12-31","merchant":"가상상점","original_amount":12000,"billed_principal":4000,"fee":10,"billed_amount":4010,"type":"할부","card":"0000000000000001","approval_no":"000012"}],"checks":[{"name":"당월 원금","expected":4000,"actual":4000,"ok":true,"metric":"billed_principal","statement_month":"2026-01"},{"name":"당월 수수료","expected":10,"actual":10,"ok":true,"metric":"fee","statement_month":"2026-01"}]})).unwrap()
+        serde_json::from_value(serde_json::json!({"schema":1,"issuer":"NH","layout":"가상","source_page_count":1,"covered_pages":[1],"physical_required_pages":[1],"physical_pages":[{"page":1,"row_ids":["p1:r1"]}],"rows":[{"page":1,"physical_row_id":"p1:r1","statement_month":"2026-01","statement_month_basis":"printed_statement","printed_statement_month":"2026-01","date":"2025-12-31","merchant":"가상상점","original_amount":12000,"billed_principal":4000,"fee":10,"billed_amount":4010,"type":"할부","card":"0000000000000001","approval_no":"000012"}],"checks":[{"name":"당월 원금","expected":4000,"actual":4000,"ok":true,"metric":"billed_principal","statement_month":"2026-01"},{"name":"당월 수수료","expected":10,"actual":10,"ok":true,"metric":"fee","statement_month":"2026-01"}]})).unwrap()
+    }
+    #[test]
+    fn audit7_missing_parser_marker_and_inventory_never_normal() {
+        for issuer in ["NH", "SHINHAN", "SAMSUNG", "HYUNDAI", "KB"] {
+            let mut p = sample();
+            p.issuer = issuer.into();
+            assert!(
+                validate(&p).errors.is_empty(),
+                "{issuer}: {:?}",
+                validate(&p).errors
+            );
+            p.physical_required_pages.clear();
+            assert!(
+                !validate(&p).errors.is_empty(),
+                "{issuer} missing declaration"
+            );
+            p.physical_pages.clear();
+            p.rows[0].physical_row_id = None;
+            assert!(
+                !validate(&p).errors.is_empty(),
+                "{issuer} missing all proof"
+            );
+        }
+    }
+    #[test]
+    fn audit7_covered_detail_page_and_separate_adjustment_require_proof() {
+        let mut p = sample();
+        p.source_page_count = 2;
+        p.covered_pages.push(2);
+        assert!(!physical_evidence_errors(&p).is_empty());
+        p.covered_pages.pop();
+        p.excluded_pages.push(Exclusion {
+            page: 2,
+            reason: "synthetic cover".into(),
+        });
+        assert!(validate(&p).errors.is_empty());
+        let mut a = sample().rows.pop().unwrap();
+        a.physical_row_id = Some("p1:a1".into());
+        a.process_amount = Some(-100);
+        a.process_date = Some("2026-01-01".into());
+        p.adjustments.push(a);
+        p.checks.push(Check {
+            name: "synthetic adjustment".into(),
+            expected: Some(-100),
+            actual: Some(-100),
+            ok: true,
+            metric: Some("adjustment_process_amount".into()),
+            page: Some(1),
+            ..Default::default()
+        });
+        assert!(!validate(&p).errors.is_empty());
+        p.physical_pages[0].adjustment_row_ids = vec!["p1:a1".into()];
+        assert!(validate(&p).errors.is_empty(), "{:?}", validate(&p).errors);
+    }
+    #[test]
+    fn audit6_printed_billing_month_not_inferred_from_scope() {
+        let mut p = sample();
+        let r = &mut p.rows[0];
+        r.statement_month_basis = Some("usage_period_end".into());
+        r.usage_period_end_month = Some("2026-01".into());
+        r.payment_month = Some("2026-02".into());
+        r.printed_statement_month = Some("2026-03".into());
+        assert_eq!(explicit_billing_month(r), Some("2026-03"));
+        assert!(validate(&p).errors.is_empty(), "{:?}", validate(&p).errors);
+        p.rows[0].printed_statement_month = None;
+        assert_eq!(explicit_billing_month(&p.rows[0]), None);
+        assert!(!validate(&p).errors.is_empty());
+        p.rows[0].printed_statement_month = Some("2026-03".into());
+        p.rows[0].usage_period_end_month = Some("2026-04".into());
+        assert_eq!(explicit_billing_month(&p.rows[0]), None);
+        assert!(!validate(&p).errors.is_empty());
     }
     #[test]
     fn valid_sample() {
@@ -1230,6 +1416,8 @@ mod tests {
         let mut a = sample().rows.pop().unwrap();
         a.process_amount = Some(-100);
         a.process_date = Some("2026-01-01".into());
+        a.physical_row_id = Some("p1:a1".into());
+        p.physical_pages[0].adjustment_row_ids = vec!["p1:a1".into()];
         p.adjustments.push(a);
         let a = Check {
             name: "가상 조정".into(),
@@ -1266,10 +1454,12 @@ mod tests {
             PhysicalPage {
                 page: 1,
                 row_ids: vec!["p1:r1".into()],
+                ..Default::default()
             },
             PhysicalPage {
                 page: 2,
                 row_ids: vec!["p2:r1".into()],
+                ..Default::default()
             },
         ];
         for c in &mut p.checks {
@@ -1324,6 +1514,8 @@ mod tests {
         let mut a = sample().rows.pop().unwrap();
         a.process_amount = Some(-100);
         a.process_date = Some("2026-01-01".into());
+        a.physical_row_id = Some("p1:a1".into());
+        p.physical_pages[0].adjustment_row_ids = vec!["p1:a1".into()];
         p.adjustments.push(a);
         assert!(!validate(&p).errors.is_empty());
         p.checks.push(Check {
@@ -1404,6 +1596,8 @@ mod tests {
         fee.date_source = Some("policy_latest_printed".into());
         fee.date_role = Some("ancillary_policy".into());
         fee.policy_evidence_date = fee.date.clone();
+        fee.physical_row_id = Some("p1:r2".into());
+        p.physical_pages[0].row_ids.push("p1:r2".into());
         p.rows.push(fee);
         p.checks[0].expected = Some(8000);
         p.checks[0].actual = Some(8000);
@@ -1415,9 +1609,9 @@ mod tests {
     }
     fn nonbilling_sample() -> Parsed {
         serde_json::from_value(serde_json::json!({
-          "schema":1,"issuer":"SAMSUNG","layout":"가상","source_page_count":1,"covered_pages":[1],
-          "rows":[{"page":1,"statement_month":"2032-06","statement_scope":"s1","source":"synthetic-parent","date":"2032-06-01","date_source":"printed","date_role":"usage","merchant":"가상상점","card":"0001","type":"일시불","original_amount":1000,"billed_principal":900,"fee":0,"billed_amount":900},
-          {"page":1,"statement_month":"2032-06","statement_scope":"s1","source":"synthetic-benefit","linked_source":"synthetic-parent","date":"2032-06-30","date_source":"policy_period_end","date_role":"ancillary_policy","date_blank_eligible":true,"date_blank_verified":true,"date_blank_evidence":"explicit_ancillary_section_visible_blank","period_end":"2032-06-30","period_end_source":"printed_installment_window","policy_evidence_date":"2032-06-30","merchant":"가상상점","card":"0001","type":"혜택차감","benefit_amount":-100,"ancillary_nonbilling_verified":true}],
+          "schema":1,"issuer":"SAMSUNG","layout":"가상","source_page_count":1,"covered_pages":[1],"physical_required_pages":[1],"physical_pages":[{"page":1,"row_ids":["p1:parent","p1:benefit"]}],
+          "rows":[{"page":1,"physical_row_id":"p1:parent","statement_month":"2032-06","statement_month_basis":"printed_statement","printed_statement_month":"2032-06","statement_scope":"s1","source":"synthetic-parent","date":"2032-06-01","date_source":"printed","date_role":"usage","merchant":"가상상점","card":"0001","type":"일시불","original_amount":1000,"billed_principal":900,"fee":0,"billed_amount":900},
+          {"page":1,"physical_row_id":"p1:benefit","statement_month":"2032-06","statement_month_basis":"printed_statement","printed_statement_month":"2032-06","statement_scope":"s1","source":"synthetic-benefit","linked_source":"synthetic-parent","date":"2032-06-30","date_source":"policy_period_end","date_role":"ancillary_policy","date_blank_eligible":true,"date_blank_verified":true,"date_blank_evidence":"explicit_ancillary_section_visible_blank","period_end":"2032-06-30","period_end_source":"printed_installment_window","policy_evidence_date":"2032-06-30","merchant":"가상상점","card":"0001","type":"혜택차감","benefit_amount":-100,"ancillary_nonbilling_verified":true}],
           "checks":[{"name":"가상 인쇄 원금","expected":900,"actual":900,"ok":true,"metric":"billed_principal"},{"name":"가상 전체 행","expected":2,"actual":2,"ok":true,"metric":"rows"}]})).unwrap()
     }
     #[test]

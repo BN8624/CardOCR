@@ -88,14 +88,14 @@ def assert_disconnected():
 
 
 # Windows is a synthetic-only pilot until native isolation is independently verified.
-_TRIAL_HASHES={'synthetic_ok.pdf': '86e088a82c339271c6e2e41e49ad78ea76e92d9fa31311276c390eab57a66e84', 'synthetic_bad_total.pdf': 'fba110d59efc6b33777eaeda95b86029f88132ce5db93b34f06b1e1951a5d067', 'synthetic_fee_policy.pdf': 'ce2e9907e957901341144d9c9e6ab95847ff57767147376faf11b2528c92bd41'}
+_TRIAL_HASHES={'synthetic_ok.pdf': '86e088a82c339271c6e2e41e49ad78ea76e92d9fa31311276c390eab57a66e84', 'synthetic_bad_total.pdf': 'fba110d59efc6b33777eaeda95b86029f88132ce5db93b34f06b1e1951a5d067', 'synthetic_fee_policy.pdf': 'ce2e9907e957901341144d9c9e6ab95847ff57767147376faf11b2528c92bd41', 'synthetic_explicit_month_ok.pdf': 'a47e28327568d8a6fb4c45c27b63b1fd3908ed4dd7c0cdbb790cb22b673e38fc', 'synthetic_explicit_month_bad_total.pdf': '74b6afd345ee263449e83ff6785c2d7ba6be6241fe9a72f62325e957749b125c', 'synthetic_explicit_month_fee_policy.pdf': '302f561385a78c3bc4e42a2d2ec93240df121339356fc9c7b54fcab507e06d8b'}
 _TRIAL_MAX_BYTES=5*1024*1024
 
 def _trial_path(path):
     folder=Path(__file__).resolve().parent/"synthetic"
     p=Path(path).resolve()
     if p.parent!=folder.resolve() or p.name not in _TRIAL_HASHES:
-        raise RuntimeError("Windows 시험판은 동봉한 가상 명세서 3종만 허용합니다. 실제 명세서는 네이티브 송신 차단이 독립 검증될 때까지 처리하지 않습니다.")
+        raise RuntimeError("Windows 시험판은 동봉한 해시 고정 가상 명세서만 허용합니다. 실제 명세서는 네이티브 송신 차단이 독립 검증될 때까지 처리하지 않습니다.")
     return p
 
 def verify_trial_bytes(path,data):
