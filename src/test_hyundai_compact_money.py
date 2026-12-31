@@ -4,20 +4,52 @@ from pathlib import Path
 from unittest.mock import patch
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
 from hyundai_compact import parse,header
 from hyundai_compact_money import signed,sign_proof,micro_blank,lanes
 from card_table import page_tokens
 from dispatch import parse_document
 
 W=1600;H=1600
+# Fixed 5x7 synthetic glyphs: OCR outcomes are explicitly mocked in these
+# evidence tests, but row geometry/sign strokes and cell boundaries are real
+# source pixels. Avoid installed-font availability and Korean tofu boxes.
+_DIGITS=(
+    ('01110','11011','11011','11011','11011','11011','01110'),
+    ('01100','11100','01100','01100','01100','01100','11111'),
+    ('01110','11011','00011','00110','01100','11000','11111'),
+    ('11110','00011','00011','01110','00011','00011','11110'),
+    ('11011','11011','11011','11111','00011','00011','00011'),
+    ('11111','11000','11000','11110','00011','00011','11110'),
+    ('01110','11000','11000','11110','11011','11011','01110'),
+    ('11111','00011','00110','00110','01100','01100','01100'),
+    ('01110','11011','11011','01110','11011','11011','01110'),
+    ('01110','11011','11011','01111','00011','00011','01110'),
+)
+_DASH=('00000','00000','00000','11111','00000','00000','00000')
+_POINT=('00000','00000','00000','00000','00000','01100','01100')
+_LABEL=('11110','11011','11111','11011','11111','11011','11110')
+
+def _glyph(char):
+    if char in '0123456789':return _DIGITS[int(char)]
+    if char=='-':return _DASH
+    if char=='.':return _POINT
+    return _LABEL
+
+def _stamp(image,t,cx,cy,ink):
+    # 2px integer scale and inter-glyph spacing: exact same boxes and raster
+    # bytes on Windows/Linux, including absent ink with a claimed OCR token.
+    advances=[8 if c==' ' else 12 for c in t]
+    width=sum(advances)-2;left=round(cx-width/2);top=cy-7;x=left
+    if ink:
+        for c,w in zip(t,advances):
+            if c!=' ':
+                z=np.array([[ch=='1' for ch in line] for line in _glyph(c)],dtype=bool)
+                z=z.repeat(2,0).repeat(2,1)
+                image[top:top+14,x:x+10][z]=0
+            x+=w
+    return [left-1,top-1,left+width+1,top+15]
 def fixture(folder, *,adjust=True,wrong_count=False,unknown_adjust=False,missing_lane=False,extra_row=False,duplicate=False,wrong_grand=False):
-    image=Image.new('L',(W,H),255);draw=ImageDraw.Draw(image)
-    # Portable fixture font, fallback still adequate for physical ink tests.
-    try:font=ImageFont.truetype("malgun.ttf",22)
-    except OSError:
-        try:font=ImageFont.truetype("DejaVuSans.ttf",22)
-        except OSError:font=ImageFont.load_default()
+    image=np.full((H,W),255,np.uint8)
     tokens=[]
     def head(text,x,w):
         return dict(text=text,score=.99,box=[W*(x-w/2),H*.077,W*(x+w/2),H*.083])
@@ -26,13 +58,9 @@ def fixture(folder, *,adjust=True,wrong_count=False,unknown_adjust=False,missing
         ('할부/회차 적립/할인율(%)',.58,.13),('예상적립/할인',.69,.07),
         ('결제원금',.78,.05),('결제후잔액 수수료(이자)',.88,.13)])
     tokens.append(dict(text='현대카드',score=.99,box=[W*.08,H*.017,W*.12,H*.023]))
-    def text(t,x,y,ink=True):
-        t=str(t);b=draw.textbbox((0,0),t,font=font)
-        cx,cy=round(W*x),round(H*y)
-        ox=round(cx-(b[0]+b[2])/2);oy=round(cy-(b[1]+b[3])/2)
-        if ink:draw.text((ox,oy),t,font=font,fill=0)
-        bounds=[ox+b[0]-1,oy+b[1]-1,ox+b[2]+1,oy+b[3]+1]
-        tokens.append(dict(text=t,score=.99,box=bounds))
+    def text(t,x,y,ink=True,record=True):
+        t=str(t);bounds=_stamp(image,t,round(W*x),round(H*y),ink)
+        if record:tokens.append(dict(text=t,score=.99,box=bounds))
     rows=[(.13,'2031.01.01 가상카드','가상갑','1000','600'),(.17,'2031.01.02 가상카드','가상갑','1000','600'),
           (.205,'2031.01.03 가상카드','가상취소','-300','-100')]
     if duplicate:rows[1]=(.17,rows[0][1],rows[0][2],rows[0][3],rows[0][4])
@@ -44,13 +72,13 @@ def fixture(folder, *,adjust=True,wrong_count=False,unknown_adjust=False,missing
     if extra_row:
         # Ink-bearing date row missing in OCR, cannot disappear from inventory.
         for s,x in [('2031.01.05',.10),('1500',.49),('1200',.78)]:
-            draw.text((int(x*W),int(.19*H)),s,font=font,fill=0)
+            text(s,x,.19,record=False)
     total=1100
     text('일시불 소계',.12,.235);text('4건' if wrong_count else '3건',.25,.235);text(total,.78,.235)
     if adjust:
         text('청구할인 소계',.12,.255);text('1건',.25,.255)
     text('총합계',.12,.275);text('4건' if wrong_grand else '3건',.25,.275);text(total,.78,.275)
-    fn=Path(folder)/'synthetic_a.png';image.save(fn)
+    fn=Path(folder)/'synthetic_a.png';cv2.imencode('.png',image)[1].tofile(fn)
     return {'schema':1,'pages':[dict(page=1,width=W,height=H,tokens=tokens,image_path=str(fn))]}
 def read_mock(expected):
     def read(engine,crops):
