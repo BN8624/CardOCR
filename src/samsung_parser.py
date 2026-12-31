@@ -198,7 +198,7 @@ def parse_cancel_row(r,page,index,witness_ok):
 
 
 def parse(doc):
-    out=dict(issuer='SAMSUNG',layout='삼성카드 팩스형 이용내역 (일시불·할부·혜택)',rows=[],adjustments=[],checks=[],warnings=[],errors=[],covered_pages=[],excluded_pages=[],physical_pages=[],physical_required_pages=[])
+    out=dict(issuer='SAMSUNG',layout='삼성카드 팩스형 이용내역 (일시불·할부·혜택)',rows=[],adjustments=[],checks=[],warnings=[],errors=[],covered_pages=[],excluded_pages=[],unread_pages=[],physical_pages=[],physical_required_pages=[])
     engine=None; done_months=set()
     for pg in doc.get('pages',[]):
         n=pg['page'];base=f'{n}쪽';err=out['errors'];page_err_start=len(err);rows=[];grid=pg.get('samsung_grid')
@@ -210,7 +210,8 @@ def parse(doc):
                 grid=extract(pg,engine)
             except OCRFatalError:raise
             except Exception as e:
-                err.append(f'{base}: 삼성 상세표의 칸과 인쇄 소계를 재판독할 수 없습니다.');continue
+                err.append(f'{base}: 삼성 상세표의 칸과 인쇄 소계를 재판독할 수 없습니다.')
+                out['unread_pages'].append({'page':n,'reason':'삼성 상세표 및 인쇄 소계의 원본 위치 미확정'});continue
         from samsung_row_witness import validate_witness
         witness_ok=validate_witness(grid)
         physical_ids=[v['physical_row_id'] for v in grid['physical_row_witness']] if witness_ok else None
@@ -220,7 +221,8 @@ def parse(doc):
             else:err.append(f'{base}: 원본 독립 도트행 및 전경 문자 밴드와 추출 상세행 1:1 확인 실패.')
         try:gs=grid['rows'];p=period_of(pg,grid)
         except (ValueError,KeyError,TypeError):
-            err.append(f'{base}: 페이지 구조 오류.');continue
+            err.append(f'{base}: 페이지 구조 오류.')
+            out['unread_pages'].append({'page':n,'reason':'삼성 상세표 페이지 구조 오류'});continue
         if not p:err.append(f'{base}: 인쇄된 이용기간을 확정하지 못했습니다.')
         month=p[1].strftime('%Y-%m') if p else None
         labels,month_warnings,month_conflicts=printed_month_evidence(pg)
@@ -234,7 +236,8 @@ def parse(doc):
         anchored=grid.get('layout_mode')=='anchored_rows'
         sections=grid.get('section_order') if anchored else ['normal','inst']
         if sections not in (['normal'],['inst'],['normal','inst']):
-            err.append(f'{base}: 일시불/할부 원본 구역 증거 미확정.');continue
+            err.append(f'{base}: 일시불/할부 원본 구역 증거 미확정.')
+            out['unread_pages'].append({'page':n,'reason':'삼성 일시불/할부 원본 구역 증거 미확정'});continue
         group=sections[0]; section_index=0; section_rows=0
         subtotals={}; subtotal_issues={}; subtotal_blank_confirmed={}; last=None
         for ix,r in enumerate(gs):

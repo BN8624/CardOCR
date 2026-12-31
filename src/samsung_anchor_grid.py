@@ -49,9 +49,13 @@ def line_runs(tokens,tol=5):
         for run in runs:
             yield ''.join(t for t,_ in run),(min(b[0] for _,b in run),min(b[1] for _,b in run),max(b[2] for _,b in run),max(b[3] for _,b in run))
 
+class HeaderEvidenceError(ValueError):
+    """Table header position/identity is not adequately witnessed."""
+
+
 def header_fit(tokens,h):
     dates=[b for t,b in tokens if t in HEADINGS['date'][0] and .025*N<b[0]<.16*N and b[1]<.20*h]
-    if not dates:raise ValueError('이용일 머리글 없음')
+    if not dates:raise HeaderEvidenceError('이용일 머리글 없음')
     y=min((b[1]+b[3])/2 for b in dates)
     candidates=[]
     for key,(labels,frac) in HEADINGS.items():
@@ -60,14 +64,126 @@ def header_fit(tokens,h):
         if len(q)==1:candidates.append((key,frac,q[0]))
     names={k for k,_,_ in candidates}
     if not {'date','principal','card','original'}<=names or len(candidates)<5:
-        raise ValueError('서로 다른 열 머리글 근거 부족')
+        raise HeaderEvidenceError('서로 다른 열 머리글 근거 부족')
     x=np.array([f for _,f,_ in candidates]);v=np.array([(b[0]+b[2])/2 for _,_,b in candidates])
     span,left=np.polyfit(x,v,1)
     if not (810<span<985 and .015*N<left<.14*N and left+span<=N+2
             and np.max(np.abs(v-(left+span*x)))<=9):
-        raise ValueError('인쇄 열 위치 충돌')
+        raise HeaderEvidenceError('인쇄 열 위치 충돌')
     return float(left),float(span),[b for _,_,b in candidates]
 
+
+def recover_merged_header(page,im,recognize):
+    """Recover a merged date/card label only using a visible blank column gap
+    and two independently recognized, original-pixel label cells.
+
+    The other printed column labels supply a preliminary geometry, not labels
+    or guessed coordinates for the merged text. The final ordinary header fit
+    remains mandatory. The caller keeps all transaction and total witnesses.
+    """
+    H,W=im.shape;f=N/W;h=H*f
+    original=list(page.get('tokens',[]))
+    tokens=[]
+    for i,t in enumerate(original):
+        b=t.get('box')
+        if not isinstance(b,(list,tuple)) or len(b)!=4:continue
+        if not (0<=b[0]<b[2]<=W and 0<=b[1]<b[3]<=H):continue
+        tokens.append((i,fold(t.get('text','')),tuple(float(v)*f for v in b)))
+    combos={a+c for a in HEADINGS['date'][0] for c in HEADINGS['card'][0]}
+    merged=[(i,b) for i,t,b in tokens if t in combos and .025*N<b[0]<.16*N
+            and b[1]<.20*h and b[2]<.22*N and 12<=b[3]-b[1]<=32]
+    if len(merged)!=1:raise HeaderEvidenceError('일시불 표의 병합 머리글 원본 근거 미확정')
+    at,b=merged[0];y=(b[1]+b[3])/2
+    # Never recover from a later receipt header or a competing exact
+    # top-table date/card label; preserve pre-existing proof when present.
+    for i,t,bb in tokens:
+        if i!=at and t in (*HEADINGS['date'][0],*HEADINGS['card'][0]) and abs((bb[1]+bb[3])/2-y)<=25 and bb[0]<.20*N:
+            raise HeaderEvidenceError('병합 머리글과 독립 머리글 후보 충돌')
+    q=[]
+    for name in ('original','sale','principal','fee','balance'):
+        labels,frac=HEADINGS[name]
+        matches=[bb for _,t,bb in tokens if t in labels and abs((bb[1]+bb[3])/2-y)<=25
+                 and abs((bb[0]+bb[2])/2-(.055+.9*frac)*N)<=.09*N]
+        if len(matches)>1:raise HeaderEvidenceError('병합 머리글 독립 열 중복')
+        if matches:q.append((name,frac,matches[0]))
+    names={k for k,_,_ in q}
+    if len(q)<4 or not {'original','principal','balance'}<=names:
+        raise HeaderEvidenceError('병합 머리글 독립 열 근거 부족')
+    x=np.array([v for _,v,_ in q]);v=np.array([(bb[0]+bb[2])/2 for _,_,bb in q])
+    span,left=np.polyfit(x,v,1)
+    if not (810<span<985 and .015*N<left<.14*N and left+span<=N+2
+            and np.max(np.abs(v-(left+span*x)))<=5):
+        raise HeaderEvidenceError('병합 머리글 독립 열 위치 충돌')
+    # Exact merged OCR bounds in original pixels; no glyph removal or
+    # interpolation. Require a unique clean, wide gap near the provisional
+    # date/card boundary. The numeric-heading fit cannot create a gap.
+    l,top,r,bot=round(b[0]/f),round(b[1]/f),round(b[2]/f),round(b[3]/f)
+    if not (0<=l<r<=W and 0<=top<bot<=H):raise HeaderEvidenceError('병합 머리글 원본 범위 오류')
+    raw=im[top:bot,l:r]
+    min_gap=max(3,round(.005*span/f))
+    blank=np.flatnonzero(np.all(raw>=245,axis=0))
+    boundary=(left+.049*span)/f-l
+    gaps=[a for a in band_runs(blank,gap=1) if len(a)>=min_gap
+          and 0<a[0]<=a[-1]<raw.shape[1]-1
+          and abs((a[0]+a[-1])/2-boundary)<=.025*span/f]
+    if len(gaps)!=1:raise HeaderEvidenceError('병합 머리글의 실제 빈 열 경계 미확정')
+    a=gaps[0];split=round((a[0]+a[-1])/2)
+    crops=[];bounds=[]
+    for lo,hi in ((0,split),(split,raw.shape[1])):
+        cell=raw[:,lo:hi]
+        # All original edge pixels remain visible. Touching ink means a
+        # potentially clipped glyph, not permission to remove that stroke.
+        if min(cell.shape)<3 or np.any(cell[:,[0,-1]]<225) or np.any(cell[[0,-1],:]<225):
+            raise HeaderEvidenceError('병합 머리글 원본 획 경계 미확정')
+        yy,xx=np.where(cell<225)
+        if len(xx)<max(8,round((1/f)**2*4)):
+            raise HeaderEvidenceError('병합 머리글 실제 문자 획 부족')
+        # Pixel-supported location, never proportional division of the
+        # merged OCR bounding box or splitting its recognized string.
+        box=[int(l+lo+xx.min()),int(top+yy.min()),int(l+lo+xx.max()+1),int(top+yy.max()+1)]
+        if (box[2]-box[0])*f<9 or (box[3]-box[1])*f<5:
+            raise HeaderEvidenceError('병합 머리글 독립 문자 위치 미확정')
+        bounds.append(box)
+        padded=cv2.copyMakeBorder(cell,3,3,4,4,cv2.BORDER_CONSTANT,value=255)
+        crops.append(cv2.cvtColor(padded,cv2.COLOR_GRAY2BGR))
+    result=recognize(crops)
+    if len(result)!=2:raise HeaderEvidenceError('병합 머리글 칸 재판독 응답 오류')
+    replacements=[]
+    for key,box,item in zip(('date','card'),bounds,result):
+        text,score=item
+        if fold(text) not in HEADINGS[key][0] or not np.isfinite(score) or not .8<=float(score)<=1.0:
+            raise HeaderEvidenceError('병합 머리글 독립 칸 판독 불일치')
+        replacements.append({'text':fold(text),'score':float(score),'box':box})
+    # A detector box can overhang a printed horizontal rule, even when the
+    # label itself is recognized correctly. Tighten only those numeric header
+    # y-bounds supported by a unique actual glyph band inside the box; other
+    # token coordinates remain untouched. No OCR pixels are removed.
+    head_boxes={tuple(bb) for _,_,bb in q}
+    kept=[]
+    for i,t in enumerate(original):
+        if i==at:continue
+        bb=t.get('box')
+        nb=tuple(float(v)*f for v in bb) if isinstance(bb,(list,tuple)) and len(bb)==4 else None
+        if nb in head_boxes:
+            x0,y0,x1,y1=map(round,bb)
+            cell=im[y0:y1,x0:x1]
+            if min(cell.shape)>=3:
+                density=(cell<225).mean(1)
+                bands=band_runs(np.flatnonzero((density>=.02)&(density<.7)),gap=1)
+                good=[a for a in bands if len(a)*f>=5]
+                other=[a for a in bands if len(a)*f>=1.5 and len(a)*f<5]
+                if len(good)==1 and not other and good[0][0]>0 and good[0][-1]<cell.shape[0]-1:
+                    aa=good[0]
+                    t={**t,'box':[bb[0],int(y0+aa[0]),bb[2],int(y0+aa[-1]+1)]}
+        kept.append(t)
+    corrected={**page,'tokens':kept+replacements}
+    # The original regular fit must accept the actual ink positions. Do not
+    # substitute the preliminary fit or assert a physical row witness.
+    fit=[(fold(t.get('text','')),tuple(float(v)*f for v in t['box']))
+         for t in corrected['tokens'] if isinstance(t.get('box'),(list,tuple)) and len(t['box'])==4
+         and 0<=t['box'][0]<t['box'][2]<=W and 0<=t['box'][1]<t['box'][3]<=H]
+    header_fit(fit,h)
+    return corrected
 def subtotal_labels(tokens,header_bottom,left,span):
     # Restrict to the actual subtotal label column; footer is not table data.
     tt=[(t,b) for t,b in tokens if left+.08*span<=b[0]<left+.36*span

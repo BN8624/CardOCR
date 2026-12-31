@@ -89,7 +89,7 @@ def extract(page, engine):
     if not path or not Path(path).is_file():raise ValueError('삼성 명세서의 칸 단위 재판독용 원본 이미지가 없습니다.')
     im=cv2.imdecode(np.fromfile(path,dtype='uint8'),cv2.IMREAD_GRAYSCALE)
     if im is None or im.shape!= (page['height'],page['width']):raise ValueError('삼성 원본 이미지의 크기가 일치하지 않습니다.')
-    from samsung_anchor_grid import discover,discover_cancel,cancellation_hint,legacy_anchor_conflict,AnchorEvidenceConflict
+    from samsung_anchor_grid import discover,discover_cancel,cancellation_hint,legacy_anchor_conflict,AnchorEvidenceConflict,HeaderEvidenceError,recover_merged_header
     from samsung_row_witness import separator_positions
     # Existing independently verified dot-rule layouts remain authoritative.
     # Discover the alternative as comparison evidence and choose it only if
@@ -100,8 +100,17 @@ def extract(page, engine):
         legacy_proof=separator_positions(legacy[0],legacy[4],legacy[1])
         legacy_verified=bool(legacy_proof) and all(v['match'] for v in legacy_proof.values())
     except (ValueError,IndexError) as e:legacy_error=e
-    candidate=None;anchor_error=None
+    candidate=None;anchor_error=None;header_recovered=False
     try:candidate=discover(page,im)
+    except HeaderEvidenceError as e:
+        anchor_error=e
+        if not legacy_verified:
+            try:
+                corrected=recover_merged_header(page,im,lambda z:recognize_crops(engine,z))
+                candidate=discover(corrected,im)
+                header_recovered=True
+                anchor_error=None
+            except ValueError as recrop_error:anchor_error=recrop_error
     except ValueError as e:anchor_error=e
     review_errors=[]
     anchored=None
@@ -248,6 +257,7 @@ def extract(page, engine):
     if anchored is not None:
         diag=anchored['diagnostics']
         result.update(layout_mode='anchored_rows',section_order=anchored['sections'],
+                      merged_header_recrop_verified=header_recovered,
                       physical_anchor_verified=not diag['anchor_ambiguous'],anchor_diagnostic=diag,
                       cancel_detected=cancellation['detected'],cancel_verified=cancellation['verified'],
                       cancel_reason=cancellation.get('reason'),adjustment_rows=adjustment_rows,
