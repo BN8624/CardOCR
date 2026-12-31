@@ -422,6 +422,13 @@ def _proven_subtotals(tab,cols,positions):
     return names
 
 
+
+def _explicit_fee_review_label(name):
+    # Recognize a fee field, not a subtotal or an unrelated undated merchant.
+    # Additional explicit generic labels are review-only, never date proof.
+    return bool((_FEE_LABELS(name) or name in ('연회비','카드연회비'))
+                and not any(word in name for word in ('합계','소계','총계')))
+
 def transaction_centers(tab,cols,y0,y1):
     dates=_centers(tab,cols['date'],y0,y1)
     ps=_centers(tab,cols['principal'],y0,y1)
@@ -443,6 +450,21 @@ def transaction_centers(tab,cols,y0,y1):
         if not candidates or not all(raw_blank(tab,z,cols['date']) for z,_ in candidates):continue
         if not all(_FEE_LABELS(n) for _,n in candidates):continue
         dates.extend(z for z,_ in candidates)
+    # Row existence and date-policy approval are separate. A clearly labelled
+    # fee on its own independent principal/merchant band may survive into a
+    # review workbook even when surrounding pale subtotal proof failed. Never
+    # synthesize an OCR-token-only row, repeat a dated/approved row, or hide an
+    # ambiguous physical band. Unproven rows do not gain date eligibility.
+    retained={}
+    if tab.img is not None and getattr(tab,'cv',None) is not None and getattr(tab,'ink',None) is not None:
+        for y,name in extra:
+            if y in dates or not _explicit_fee_review_label(name):continue
+            _,q=source_val(tab.ts,y,*cols['merchant'],.0065)
+            if not .73<=q<=1:continue
+            if sum(abs(y-v)<=.0045 for v in ps)!=1 or sum(abs(y-v)<=.0045 for v in ms)!=1:continue
+            retained[y]=name
+    tab._sh_retained_fee_rows=retained
+    dates.extend(retained)
     return sorted(dates),subtotals
 
 
@@ -531,7 +553,9 @@ def parse(doc):
         for ix,(y,c) in enumerate(zip(ys,cells),1):
             loc=f'{label} {ix}행';row_error_start=len(r['errors']);merchant_errors=len(r['errors']);merchant=name_field(r,c['merchant'],loc+' 가맹점')
             merchant_confident=len(r['errors'])==merchant_errors
-            annual_fee=explicit_annual_fee(y,merchant,subtotals,tab,cols)
+            retained_label=getattr(tab,'_sh_retained_fee_rows',{}).get(y)
+            retained_fee=retained_label is not None
+            annual_fee=not retained_fee and explicit_annual_fee(y,merchant,subtotals,tab,cols)
             date_errors=len(r['errors'])
             dt=field(r,c['date'],loc+' 이용일',short_date,not annual_fee)
             printed_date=bool(dt and len(r['errors'])==date_errors)
@@ -580,7 +604,7 @@ def parse(doc):
                      date_blank_evidence=('native_raw_render_blank' if native_blank else 'explicit_ancillary_section_visible_blank') if fee_row_verified else None,
                      period_end=direct_period[1] if direct_period else None,period_end_source='printed_installment_window' if direct_period else None,statement_card_verified=False,
                      billed_principal=principal,fee=fee,billed_amount=None if principal is None else principal+(fee or 0),
-                     installment=inst,type='연회비' if annual_fee else ('취소' if cancel else ('해외' if fx else ('할부' if inst else '일시불'))),
+                     installment=inst,type='연회비' if annual_fee or retained_fee else ('취소' if cancel else ('해외' if fx else ('할부' if inst else '일시불'))),
                      card=card,cancel=cancel,benefit_type=kind,benefit_amount=adj,remaining=remaining,
                      installment_months=int(inst.split('/')[0]) if inst else None,installment_round=int(inst.split('/')[1]) if inst else None,
                      foreign_amount=orig_text if fx else None,source=f'p{pn}:{ix}')
@@ -589,6 +613,26 @@ def parse(doc):
                 label_k,key={'date':('이용일','date'),'card':('카드별칭','card'),'inst':('할부 기간/회차','installment')}[k]
                 reason='인쇄 원액 연회비 원본 공란 강화 근거 미확증'
                 error(r,loc+' '+label_k+' '+reason);issue_add(issues,key,reason)
+            if retained_fee:
+                # Preserve only independently re-read fields, including the
+                # source sign and zero. Report incomplete scope even when every
+                # number agrees; this branch can never be a normal approval.
+                reason='연회비 인쇄 구간 소계 미확증: 원문 행 검토 필요'
+                error(r,loc+' '+reason);row['note']=reason
+                if not dt:issue_add(issues,'date',reason)
+                if dt and not _pair_matches(c['date'],short_date):
+                    issue_add(issues,'date','연회비 후보 이용일 복수 판독 미확증')
+                    row['date_source']=None;row['date_role']=None
+                if not merchant_confident or not _pair_matches(c['merchant'],tight) or tight(merchant)!=retained_label:
+                    issue_add(issues,'merchant','연회비 후보 이름 복수 판독 미확증')
+                    issue_add(issues,'type','연회비 후보 거래 구분 복수 판독 미확증')
+                reads=[('billed_principal','principal',amount),('fee','fee',amount),
+                       ('benefit_amount','adj',amount),('remaining','remaining',amount),
+                       ('card','card',tight),('installment','inst',_inst),('benefit_type','benefit',tight)]
+                reads.append(('foreign_amount','orig',fx_amount) if fx else ('original_amount','orig',amount))
+                for name,col,norm in reads:
+                    if row.get(name) not in (None,'') and not _pair_matches(c[col],norm):
+                        issue_add(issues,name,'연회비 후보 원본 복수 판독 미확증')
             if principal is None:issue_add(issues,'billed_principal','필수 원금 미판독')
             if not merchant:issue_add(issues,'merchant','필수 가맹점 미판독')
             if not dt and not annual_fee:issue_add(issues,'date','필수 이용일 미판독')
