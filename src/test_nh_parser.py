@@ -39,6 +39,55 @@ class NHTest(unittest.TestCase):
             if t['text']=='0':t['text']='O'
         r=parse(d); fee=[c for c in r['checks'] if c.get('metric')=='fee']
         self.assertEqual(len(fee),1);self.assertEqual(fee[0]['expected'],9);self.assertIsNone(fee[0]['actual']);self.assertFalse(fee[0]['ok'])
+    def test_zero_fee_residual_does_not_prove_two_unreadable_rows(self):
+        d=fixture()
+        # A charge and its reversal could have net fee 0 (+9 and -9).
+        # Cover, subtotal and total all reconcile at 85, but the two
+        # unreadable fee fields must not be assigned zero.
+        for t in d['pages'][0]['tokens']:
+            if t['text']=='94원':t['text']='85원'
+        for t in d['pages'][1]['tokens']:
+            if t['text'] in ('9','0'):
+                t['text']='?' if t['box'][1]<200 else '0'
+        r=parse(d)
+        self.assertEqual(len(r['rows']),2)
+        self.assertTrue(r['errors'])
+        self.assertEqual([x['fee'] for x in r['rows']],[None,None])
+        self.assertEqual([x['billed_amount'] for x in r['rows']],[None,None])
+        for row in r['rows']:
+            self.assertIn('fee',row['field_issues'])
+            self.assertIn('billed_amount',row['field_issues'])
+        fee=[c for c in r['checks'] if c.get('metric')=='fee']
+        self.assertEqual(len(fee),1)
+        self.assertEqual(fee[0]['expected'],0)
+        self.assertIsNone(fee[0]['actual'])
+        self.assertFalse(fee[0]['ok'])
+
+    def test_matching_subtotal_cannot_clear_offsetting_fee_reread_issues(self):
+        from unittest.mock import patch
+        d=fixture()
+        d['pages'][1]['image_path']='synthetic.png'
+        # The primary candidates 9 and 0 agree with the printed sum 9;
+        # the same sum also allows the reread candidates 10 and -1.
+        merchant=[r['merchant'] for r in parse(fixture())['rows']]
+        readings=[
+            dict(merchant=(merchant[0],.99),day=('2032-02-01',.99),
+                 original=('360',.99),principal=('90',.99),fee=('10',.99)),
+            dict(merchant=(merchant[1],.99),day=('03/03',.99),
+                 original=('-5',.99),principal=('-5',.99),fee=('-1',.99))]
+        extra=dict(printed_rows=2,centers=[.12,.16],readings=readings)
+        with patch('ocr_worker.make_engine',return_value=object()),patch('nh_refine.measure',return_value=extra):
+            r=parse(d)
+        self.assertEqual(len(r['rows']),2)
+        self.assertTrue(r['errors'])
+        for row in r['rows']:
+            self.assertIn('fee',row['field_issues'])
+            self.assertIn('billed_amount',row['field_issues'])
+        # Candidate totals can agree without validating either row.
+        self.assertEqual(sum(x['fee'] for x in r['rows']),9)
+        for row in r['rows']:
+            self.assertEqual(set(row['field_issues']),{'fee','billed_amount'})
+
     def test_changed_masked_account_stops(self):
         d=fixture();more=fixture(4)['pages'];more[0]['page']=3;more[1]['page']=4
         d['pages'][0]['tokens'].append(token('결제계좌 00*****31',.2,.27))
