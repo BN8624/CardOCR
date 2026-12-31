@@ -38,9 +38,54 @@ class Provenance(unittest.TestCase):
                        ['결제월2032-02','결제일2032-03-01'],
                        ['결제일2032-02-01','결제일2032-02-31']):
             r=parse({'pages':[pg(labels)]});self.assertIsNone(r['rows'][0]['payment_month'])
-            self.assertTrue(r['errors'] or r['warnings'])
+            self.assertTrue(r['errors'])
         r=parse({'pages':[pg(['청구월2032-02','명세월2032-03'])]})
         self.assertIsNone(r['rows'][0]['printed_statement_month']);self.assertTrue(r['errors'])
+    def test_absent_unbound_or_compound_label_is_optional(self):
+        baseline=parse({'pages':[pg()]})
+        r=parse({'pages':[pg(['청구월','2032-02','결제월','2032-03',
+                               '청구월별 이용내역','결제일정','이용일2032-01-02'])]})
+        self.assertFalse(r['errors']);self.assertEqual(r['rows'],baseline['rows'])
+        self.assertEqual(r['checks'],baseline['checks'])
+        self.assertEqual(r['physical_pages'],baseline['physical_pages'])
+
+    def test_malformed_explicit_value_blocks_normal_without_false_money_failure(self):
+        baseline=parse({'pages':[pg()]})
+        examples=[
+            ('printed_statement_month',['청구월2032-13']),
+            ('printed_statement_month',['청구월:XX']),
+            ('printed_statement_month',['청구월:']),
+            ('printed_statement_month',['청구월2032-02','명세월2032-XX']),
+            ('printed_statement_month',[token('청구월2032-02',.4)]),
+            ('printed_statement_month',['청구월2032-02','명세월2032-03']),
+            ('payment_month',['결제일2032-02-31']),
+            ('payment_month',['결제일 O2월03일']),
+            ('payment_month',['납부월:2032-13']),
+            ('payment_month',['결제월2032-02','결제일2032-03-01']),
+            ('payment_month',[token('결제월2032-02',.42)]),
+        ]
+        for field,labels in examples:
+            with self.subTest(field=field,labels=labels):
+                r=parse({'pages':[pg(labels)]})
+                self.assertTrue(r['errors'])
+                self.assertEqual(len(r['rows']),4)
+                self.assertTrue(all(row[field] is None for row in r['rows']))
+                self.assertEqual(r['checks'],baseline['checks'])
+                self.assertEqual(r['physical_pages'],baseline['physical_pages'])
+                self.assertEqual(r['rows'],baseline['rows'])
+
+    def test_malformed_month_does_not_bypass_other_original_guards(self):
+        for bad in ('amount','witness'):
+            with self.subTest(bad=bad):
+                p=pg(['청구월2032-13'])
+                if bad=='amount':p['samsung_grid']['rows'][-1]['principal']['text']='10,001'
+                else:p['samsung_grid']['physical_separator_verified']=False
+                r=parse({'pages':[p]})
+                self.assertTrue(r['errors'])
+                self.assertTrue(any('청구연월' in e for e in r['errors']))
+                if bad=='amount':self.assertTrue(any(not c['ok'] for c in r['checks']))
+                else:self.assertEqual(r['physical_pages'],[])
+
     def test_same_month_repeated_labels_allowed(self):
         r=parse({'pages':[pg(['청구월2032-02','명세월2032년2월','결제월2032.03','결제일2032.03.01'])]})
         self.assertFalse(r['errors'])

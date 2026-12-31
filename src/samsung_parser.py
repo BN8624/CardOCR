@@ -55,6 +55,8 @@ def printed_month_evidence(page):
     from the usage interval, transaction, neighboring page or a bare date.
     Date labels require a complete valid date, month labels a complete year/month.
     Multiple conflicting labels are not resolved by score or usage-period month.
+    No labelled value is optional; an explicit but malformed or unconfirmed
+    value is a document error, not equivalent to an absent month.
     """
     result={'printed_statement_month':None,'payment_month':None}
     labels={
@@ -69,10 +71,26 @@ def printed_month_evidence(page):
         for t in page.get('tokens',[]):
             box=t.get('box',[])
             if len(box)!=4 or not 0<=box[1]<box[3]<=page['height']*.16:continue
-            text=fold(t.get('text',''))
-            m=re.match(r'^('+'|'.join(names)+r')[:：]?(\d.*)$',text)
+            original=unicodedata.normalize('NFKC',str(t.get('text',''))).strip()
+            text=fold(original)
+            # Prefer exact longest label. A standalone heading (or a
+            # compound title such as 청구월별/결제일정) is not a labelled
+            # value. If OCR actually supplied a value after a delimiter
+            # or a date-like prefix, do not silently discard malformed
+            # characters merely because the value does not start with a digit.
+            m=re.match(r'^('+'|'.join(sorted(names,key=len,reverse=True))+r')(.*)$',text)
             if not m:continue
-            name,raw=m.groups()
+            name,tail=m.groups()
+            if not tail:continue
+            if tail.startswith(':'):
+                raw=tail[1:]
+            elif re.match(r'[0-9A-Za-z?./+−–-]',tail):
+                raw=tail
+            elif re.match(r'^'+r'\s*'.join(map(re.escape,name))+r'\s+',original):
+                # Explicitly separated nonnumeric text in the same OCR
+                # token is unconfirmed; do not borrow a neighboring token.
+                raw=tail
+            else:continue
             is_date=name in ('결제일','납부일')
             parsed=re.fullmatch(full_date if is_date else year_month,raw)
             if not parsed:
@@ -92,10 +110,12 @@ def printed_month_evidence(page):
         label='원문 청구연월' if field=='printed_statement_month' else '원문 결제연월'
         if len(vals)>1:
             conflicts.append(label+' 표기 충돌 — 확정하지 않았습니다.')
-        elif len(vals)==1 and any(ok for _,ok in observed) and not missing:
+        elif missing:
+            conflicts.append(label+' 명시 표기 형식 또는 날짜 오류 — 확정하지 않았습니다.')
+        elif len(vals)==1 and any(ok for _,ok in observed):
             result[field]=next(iter(vals))
-        elif observed or missing:
-            warnings.append(label+' 명시 판독 근거 미확정.')
+        elif observed:
+            conflicts.append(label+' 명시 판독 근거 미확정.')
     return result,warnings,conflicts
 
 def explicit_installment_end(page,grid,period):
@@ -154,7 +174,6 @@ def parse(doc):
         month=p[1].strftime('%Y-%m') if p else None
         labels,month_warnings,month_conflicts=printed_month_evidence(pg)
         out['warnings'].extend(f'{base}: {m}' for m in month_warnings)
-        err.extend(f'{base}: {m}' for m in month_conflicts)
         if p and p[0] is None:out['warnings'].append(f'{base}: 내부 이용기간 종료월은 확인했으나 시작일은 판독되지 않았습니다.')
         if month and month in done_months:
             err.append(f'{base}: 동일 이용기간 종료월에 전체합계 상세표가 중복됩니다. 묶음 경계를 확인하세요.')
@@ -363,6 +382,10 @@ def parse(doc):
             out['physical_pages'].append({'page':n,'row_ids':physical_ids})
             if [v.get('physical_row_id') for v in rows]!=physical_ids:
                 err.append(f'{base}: 원본 물리행 witness와 최종 거래행 순서/개수 불일치.')
+        # Month ambiguity is a document-level block for normal storage,
+        # without replacing the independent usage-period/physical/monetary
+        # controls above by a misleading arithmetic failure.
+        err.extend(f'{base}: {m}' for m in month_conflicts)
         out['rows'].extend(rows);out['covered_pages'].append(n);out['physical_required_pages'].append(n)
     if not out['rows']:out['errors'].append('확정할 삼성 상세 행이 없습니다.')
     if not out['checks']:out['errors'].append('독립 인쇄 합계 대조가 없습니다.')

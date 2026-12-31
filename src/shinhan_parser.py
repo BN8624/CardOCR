@@ -70,38 +70,51 @@ def _month(ts,total_y):
     return None
 
 def _header_month_evidence(ts):
-    """Printed statement and payment evidence are separate physical header roles."""
-    stated=set(); payments=set(); malformed=False
+    """Keep absent month metadata distinct from malformed or conflicting claims."""
+    stated=set();payments=set();bad_statement=False;bad_payment=False
     top=[z for z in ts if z['y']<.12]
-    month=r'(20\d{2})(?:년|[./-])(\d{1,2})(?:월)?(?!\d|[./-]\d|월\d|일)'
+    prefix=r'(?:청구연월|청구년월|청구월|명세연월|명세년월|명세월|이용대금명세서|명세서)'
+    suffix=r'(?:이용대금명세서|명세서|청구분|청구연월|청구년월|청구월|명세연월|명세년월|명세월)'
+    # Month OCR may contain a visibly wrong digit/letter. Do not parse a
+    # shorter numeric prefix ("1" from "1O", "05" from "051") as a month.
+    raw_month=r'(\d{4})(?:년|[./-])([0-9A-Za-z?]+)(?:월)?'
+    prefix_month=re.compile(prefix+r'[:：]?'+raw_month)
+    suffix_month=re.compile(raw_month+r'(?:분)?'+suffix)
     full_date=r'(20\d{2})[.년/\-]+(\d{1,2})[.월/\-]+(\d{1,2})(?:일|\.)?(?!\d)'
-    statement_patterns=[
-        re.compile(r'(?:청구연월|청구월|명세연월|명세월|이용대금명세서|명세서)[:：]?'+month+r'(?:분)?'),
-        re.compile(month+r'(?:분)?(?:이용대금명세서|명세서|청구분|청구월|명세월)'),
-    ]
     payment_pattern=re.compile(r'(?:결제예정일|결제일|납부일|자동이체일)[:：]?'+full_date)
-    malformed_statement=re.compile(r'(?:청구연월|청구월|명세연월|명세월|이용대금명세서|명세서)[:：]?'+full_date)
+    # Explicit full-date values labelled as a billing month are malformed
+    # in either label order, even when the date itself is a valid date.
+    statement_day_prefix=re.compile(prefix+r'[:：]?'+full_date)
+    statement_day_suffix=re.compile(r'\d{4}[년./-][0-9A-Za-z?]+[월./-][0-9A-Za-z?]+(?:일|\.)?(?:분)?'+suffix)
+    other_role=re.compile(r'(?:결제예정일|결제일|납부일|자동이체일|결제월|결제연월|납부월|납부연월|이용기간)[:：]?$|[~～〜]$')
+    date_tail=re.compile(r'^(?:[./-][0-9A-Za-z?]+|[0-9A-Za-z?]+일)')
     for y in cluster([z['y'] for z in top],.005):
         zz=nearby(top,y,.005);line='';chunks=[]
         for z in sorted(zz,key=lambda q:q['x']):
             token=tight(z['t']);chunks.append((len(line),len(line)+len(token),z['s']));line+=token
         def reliable(m):
             scores=[q for a,b,q in chunks if a<m.end() and b>m.start()]
-            return bool(scores and min(scores)>=.73)
-        # A full date labelled as a statement month is ambiguous, not a
-        # missing optional month. Keep it in the conflict/review path.
-        if any(reliable(m) for m in malformed_statement.finditer(line)):malformed=True
-        for pattern in statement_patterns:
+            return bool(scores and all(.73<=q<=1 for q in scores))
+        if (any(reliable(m) for m in statement_day_prefix.finditer(line))
+            or any(reliable(m) and not other_role.search(line[:m.start()]) for m in statement_day_suffix.finditer(line))):
+            bad_statement=True
+        for pattern in (prefix_month,suffix_month):
             for m in pattern.finditer(line):
-                if reliable(m) and 1<=int(m[2])<=12:
-                    stated.add(f'{int(m[1]):04d}-{int(m[2]):02d}')
+                if not reliable(m) or (pattern is suffix_month and other_role.search(line[:m.start()])):continue
+                yy,mo=m.groups()
+                if (not re.fullmatch(r'\d{1,2}',mo) or not 1900<=int(yy)<=2100
+                    or not 1<=int(mo)<=12
+                    or (pattern is prefix_month and date_tail.match(line[m.end():]))):
+                    bad_statement=True;continue
+                stated.add(f'{int(yy):04d}-{int(mo):02d}')
         for m in payment_pattern.finditer(line):
             if reliable(m):
                 d=iso(*m.groups())
                 if d:payments.add(d)
-    return (next(iter(stated)) if len(stated)==1 else None,
-            next(iter(payments))[:7] if len(payments)==1 else None,
-            malformed or len(stated)>1 or len(payments)>1)
+                else:bad_payment=True
+    return (next(iter(stated)) if len(stated)==1 and not bad_statement else None,
+            next(iter(payments))[:7] if len(payments)==1 and not bad_payment else None,
+            bad_statement or bad_payment or len(stated)>1 or len(payments)>1)
 
 def statement_month_evidence(ts,total_y,scope_month,period,period_conflict=False):
     """Preserve existing internal statement scope, never substitute another date role.
@@ -389,7 +402,12 @@ def parse(doc):
         # original date absence. Its date evidence depends on exact period,
         # section and whole-statement principal/count independently verified.
         date_scope_checks=[c for c in scope_checks if c.get('metric') in (None,'rows','billed_principal')]
-        scope_ok=(bool(month) and bool(month_evidence['statement_month_basis']) and not month_conflict and bool(direct_period) and not period_conflict and section_evidence and n is not None and n==len(page_rows)
+        # Optional billing month is not the physical statement identity. A
+        # direct, unconflicted purchase period and the independent controls
+        # can prove the annual-fee blank date without an inferred month.
+        month_scope_ok=(month is None and month_evidence['printed_statement_month'] is None
+                        or month is not None and bool(month_evidence['statement_month_basis']))
+        scope_ok=(month_scope_ok and not month_conflict and bool(direct_period) and not period_conflict and section_evidence and n is not None and n==len(page_rows)
                   and len(hpay)==len(hcount)==1 and hcount[0]==len(page_rows)
                   and all(c['ok'] for c in date_scope_checks))
         for ix,row in enumerate(page_rows,1):

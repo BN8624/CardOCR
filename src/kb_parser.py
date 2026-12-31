@@ -44,6 +44,7 @@ def parse(doc):
         # separately printed 매출전표 접수 기준 date corroborates the ending month.
         cutoff=[d for z in ts if .05<z['y']<head['y'] and ('접수' in z['t'] or '전표' in z['t']) for d in dates(tjoin(nearby(ts,z['y'],.005)))]
         month=rg[1][:7] if rg and any(iso(*d) and iso(*d)[:7]==rg[1][:7] for d in cutoff) else None
+        if not month:error(r,label+' 청구연월 근거 미확인')
         cols={k:(a+dx,b+dx) for k,(a,b) in {'card':(.055,.123),'date':(.125,.171),'merchant':(.174,.339),'location':(.345,.531),'orig':(.534,.655),'fx':(.66,.769),'pay':(.774,.891),'point':(.896,.953)}.items()}
         ys=tab.centers(*cols['date'],head['y']+.016,tot['y']-.009,.0048)
         # A cardholder 소계 lies just above the grand total: it has no date band.
@@ -69,6 +70,7 @@ def parse(doc):
             issues=collect_row_issues(r,row_error_start,loc,{'이용일':'date','가맹점 소재지':'location','가맹점':'merchant','이용금액':'original_amount','이번달 결제금액':'billed_amount','카드별칭':'card','현지금액':'foreign_amount','적립예정 포인트':'points'})
             for k in ('date','merchant','original_amount','billed_amount'):
                 if row.get(k) in (None,''):issue_add(issues,k,'필수값 미판독')
+            if month is None:issue_add(issues,'statement_month','청구연월 미확인')
             if any(k in issues for k in ('original_amount','billed_amount')):
                 issue_add(issues,'cancel','취소 여부 근거 미확인');issue_add(issues,'type','거래 구분 근거 미확인')
             blanks=optional_evidence(r,row,issues,tab,y,cols,c,loc,{'card':'card','location':'location','foreign_amount':'fx','points':'point'},.0054)

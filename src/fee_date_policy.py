@@ -14,6 +14,9 @@ def iso_date(value):
     except ValueError:return None
 def valid_month(value):
     return isinstance(value,str) and re.fullmatch(r"(?:19\d\d|20\d\d|2100)-(?:0[1-9]|1[0-2])",value) is not None
+def absent_month(value):
+    return value is None or isinstance(value,str) and not value.strip()
+
 def matching_card(a,b):
     card=a.get("card")
     if isinstance(card,str) and card.strip():
@@ -51,10 +54,23 @@ def apply_blank_adjustment_dates(result):
             continue
         scope=row.get("statement_scope")
         month=row.get("statement_month")
-        if not isinstance(scope,str) or not scope.strip() or not valid_month(month):
-            append_error(result,loc+" 동일 청구 명세서 범위를 확인하지 못해 날짜 대체 못함")
+        if not isinstance(scope,str) or not scope.strip() or not (valid_month(month) or absent_month(month)):
+            append_error(result,loc+" 원문 청구 명세서 범위를 확정하지 못해 날짜 대체 금지")
             continue
-        members=[x for x in rows if x.get("statement_scope")==scope and x.get("statement_month")==month]
+        scope_rows=[x for x in rows if x.get("statement_scope")==scope]
+        if absent_month(month):
+            # An absent optional month is safe only in a uniquely identified
+            # physical statement scope whose members all lack month evidence.
+            # Never borrow a date from another known or ambiguous month.
+            members=scope_rows
+            if any(not absent_month(x.get("statement_month")) for x in members):
+                append_error(result,loc+" 동일 명세서 내 청구월 근거 상충으로 날짜 대체 금지")
+                continue
+        else:
+            members=[x for x in scope_rows if x.get("statement_month")==month]
+        if any(x.get("field_issues",{}).get("statement_month") for x in members):
+            append_error(result,loc+" 청구월 증거 상충으로 날짜 대체 금지")
+            continue
         # Treat inconsistent period observations in the same logical statement
         # as a real data ambiguity; never mask this by picking a later date.
         period_values={x.get("period_end") for x in members if x.get("period_end") not in (None,"")}

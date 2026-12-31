@@ -79,15 +79,32 @@ pub(super) fn review_path(path: &Path) -> PathBuf {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     path.with_file_name(format!("{stem}_검토필요.xlsx"))
 }
-pub(super) fn matches_check(c: &Check, r: &Row) -> bool {
+fn structural_check_scope(c: &Check, r: &Row) -> bool {
     c.page.is_none_or(|v| r.page == Some(v))
-        && c.statement_month
-            .as_ref()
-            .is_none_or(|v| r.statement_month.as_ref() == Some(v))
-        && c.statement_scope
-            .as_ref()
-            .is_none_or(|v| r.statement_scope.as_ref() == Some(v))
+        && c.statement_scope.as_ref().is_none_or(|v| r.statement_scope.as_ref() == Some(v))
         && c.card.as_ref().is_none_or(|v| r.card.as_ref() == Some(v))
+}
+pub(super) fn check_month_scope_ok(c: &Check, bank: &[Row]) -> bool {
+    let Some(month) = c.statement_month.as_deref() else { return true; };
+    if !is_month(month) { return false; }
+    // Never select only the convenient rows of a control by an unattested
+    // or absent month. Every row in the structural scope needs evidence to
+    // either belong to or be excluded from a month-selected monetary sum.
+    let mut found=false;
+    for r in bank.iter().filter(|r| structural_check_scope(c,r)) {
+        if !scope_month_evidence_ok(r) || invalid_optional_month_evidence(r) || flagged(r,"statement_month") { return false; }
+        if r.statement_month.as_deref()==Some(month) { found=true; }
+    }
+    found
+}
+pub(super) fn matches_check(c: &Check, r: &Row) -> bool {
+    structural_check_scope(c,r)
+        && c.statement_month.as_deref().is_none_or(|v| {
+            is_month(v) && scope_month_evidence_ok(r)
+                && !invalid_optional_month_evidence(r)
+                && !flagged(r,"statement_month")
+                && r.statement_month.as_deref()==Some(v)
+        })
 }
 const CHARGE_FIELDS: [&str; 3] = ["billed_principal", "fee", "billed_amount"];
 fn charge_conflict(r: &Row) -> bool {
@@ -254,6 +271,9 @@ fn collect_row(
     if !r.date.as_deref().is_some_and(exact_iso_date) {
         add(map, adj, i, "date", "원문 이용일 미확정");
     }
+    if invalid_optional_month_evidence(r) {
+        add(map, adj, i, "statement_month", "청구월 또는 검산 월 근거 형식/상충 확인 필요");
+    }
     if adj {
         if !r.process_date.as_deref().is_some_and(exact_iso_date) {
             add(map, adj, i, "process_date", "원문 처리일 미확정");
@@ -265,17 +285,6 @@ fn collect_row(
             add(map, adj, i, "process_amount", "원문 처리금액 미확정");
         }
     } else {
-        // Billing month is optional metadata. Never substitute a payment or
-        // usage month for an absent printed billing month. Supplied evidence
-        // that is malformed or conflicts with its scope is still an error.
-        if r.statement_month.as_deref().is_some_and(|v| !v.trim().is_empty() && !is_month(v))
-            || r.printed_statement_month.as_deref().is_some_and(|v| !is_month(v))
-            || (r.statement_month.is_some() && r.statement_month_basis.is_some()
-                && !scope_month_evidence_ok(r))
-            || (r.printed_statement_month.is_some() && explicit_billing_month(r).is_none())
-        {
-            add(map, adj, i, "statement_month", "청구월 또는 검산 월 근거 형식/상충 확인 필요");
-        }
         let linked = independently_nonbilling(p, i);
         if !linked {
             let issuer = p.issuer.as_str();
@@ -448,6 +457,7 @@ fn candidate_scope_ok(
         || k == "rows"
         || !c.printed_control_verified
         || !c.candidate_scope_verified
+        || !check_month_scope_ok(c, &p.rows)
         || c.statement_scope
             .as_deref()
             .is_none_or(|v| v.trim().is_empty())
@@ -588,6 +598,7 @@ pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
             continue;
         }
         let bank = if adj { &p.adjustments } else { &p.rows };
+        if !check_month_scope_ok(c, bank) { continue; }
         for (i, r) in bank.iter().enumerate().filter(|(_, r)| matches_check(c, r)) {
             if strict_metric(p, r, k, adj).is_none() && !key_has(&issues, adj, i, k) {
                 add(
@@ -630,8 +641,8 @@ pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
         if let Some(m) = c.metric.as_deref() {
             let adj = m.starts_with("adjustment_");
             let k = m.strip_prefix("adjustment_").unwrap_or(m);
-            if known_metric(k) {
-                let bank = if adj { &p.adjustments } else { &p.rows };
+            let bank = if adj { &p.adjustments } else { &p.rows };
+            if known_metric(k) && check_month_scope_ok(c, bank) {
                 let indices: Vec<_> = bank
                     .iter()
                     .enumerate()
@@ -751,14 +762,14 @@ pub(super) fn confirmed_total(p: &Parsed, k: &str, info: &ReviewInfo) -> Option<
         // show the confirmed portion of its scope. A wholly uncovered row
         // is not included in the confirmed document-level subtotal.
         if !p.checks.iter().any(|c| {
-            c.metric.as_deref().is_some_and(|m| primary.contains(&m)) && matches_check(c, r)
+            c.metric.as_deref().is_some_and(|m| primary.contains(&m)) && check_month_scope_ok(c, &p.rows) && matches_check(c, r)
         }) {
             continue;
         }
         if k == "fee"
             && r.fee.is_some_and(|x| x != 0)
             && !p.checks.iter().any(|c| {
-                matches!(c.metric.as_deref(), Some("fee" | "billed_amount")) && matches_check(c, r)
+                matches!(c.metric.as_deref(), Some("fee" | "billed_amount")) && check_month_scope_ok(c, &p.rows) && matches_check(c, r)
             })
         {
             continue;

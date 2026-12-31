@@ -278,6 +278,9 @@ fn recompute(p: &Parsed, c: &Check) -> Option<i64> {
     let is_adj = metric.starts_with("adjustment_");
     let bank = if is_adj { &p.adjustments } else { &p.rows };
     let key = metric.strip_prefix("adjustment_").unwrap_or(metric);
+    if !review::check_month_scope_ok(c, bank) {
+        return None;
+    }
     for r in bank.iter().filter(|r| review::matches_check(c, r)) {
         count += 1;
         sum = sum.checked_add(review::strict_metric(p, r, key, is_adj)?)?;
@@ -376,15 +379,27 @@ fn independently_policy_date(p: &Parsed, r: &Row) -> Option<(&'static str, Strin
         .statement_scope
         .as_deref()
         .filter(|s| !s.trim().is_empty())?;
-    let month = r.statement_month.as_deref().filter(|m| is_month(m))?;
-    let members: Vec<_> = p
-        .rows
-        .iter()
-        .filter(|x| {
-            x.statement_scope.as_deref() == Some(scope)
-                && x.statement_month.as_deref() == Some(month)
-        })
-        .collect();
+    let month = match r.statement_month.as_deref() {
+        Some(m) if is_month(m) => Some(m),
+        v if absent_optional_month(v) => None,
+        _ => return None,
+    };
+    let scope_rows: Vec<_> = p.rows.iter()
+        .filter(|x| x.statement_scope.as_deref() == Some(scope)).collect();
+    let members: Vec<_> = match month {
+        Some(m) => scope_rows.into_iter()
+            .filter(|x| x.statement_month.as_deref() == Some(m)).collect(),
+        None => {
+            if scope_rows.iter().any(|x| !absent_optional_month(x.statement_month.as_deref())) {
+                return None;
+            }
+            scope_rows
+        }
+    };
+    if members.iter().any(|x| invalid_optional_month_evidence(x)
+        || x.field_issues.get("statement_month").is_some_and(|v| !v.is_empty())) {
+        return None;
+    }
     let periods: BTreeSet<_> = members
         .iter()
         .filter_map(|x| x.period_end.as_deref().filter(|s| !s.trim().is_empty()))
@@ -434,10 +449,19 @@ fn independently_policy_date(p: &Parsed, r: &Row) -> Option<(&'static str, Strin
         .max()?;
     Some(("policy_latest_printed", latest.to_owned()))
 }
+fn absent_optional_month(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim().is_empty())
+}
 fn exact_nonbilling_link(a: &Row, b: &Row) -> bool {
+    let compatible_month=(a.statement_month.as_deref().is_some_and(is_month)
+        && a.statement_month == b.statement_month)
+        || (absent_optional_month(a.statement_month.as_deref())
+            && absent_optional_month(b.statement_month.as_deref()));
     a.page == b.page
-        && a.statement_month.as_deref().is_some_and(is_month)
-        && a.statement_month == b.statement_month
+        && compatible_month
+        && !invalid_optional_month_evidence(a) && !invalid_optional_month_evidence(b)
+        && !a.field_issues.get("statement_month").is_some_and(|v| !v.is_empty())
+        && !b.field_issues.get("statement_month").is_some_and(|v| !v.is_empty())
         && a.statement_scope
             .as_deref()
             .is_some_and(|v| !v.trim().is_empty())
@@ -804,11 +828,11 @@ fn validate(p: &Parsed) -> Summary {
             Some(d) if partial_date(d) => partial_date_count += 1,
             _ => errors.push(format!("{n}행 이용일을 확인하지 못했습니다.")),
         }
-        match r.statement_month.as_deref() {
-            Some(s) if is_month(s) => {}
-            None => missing_month_count += 1,
-            Some(s) if s.trim().is_empty() => missing_month_count += 1,
-            _ => errors.push(format!("{n}행 청구월 형식 오류")),
+        if r.statement_month.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            missing_month_count += 1;
+        }
+        if invalid_optional_month_evidence(r) {
+            errors.push(format!("{n}행 청구월 또는 검산 월 근거 형식/상충 확인 필요"));
         }
         let no_primary_money = monetary(r).into_iter().take(4).all(|v| v.is_none());
         let nonbilling_valid =
@@ -850,6 +874,9 @@ fn validate(p: &Parsed) -> Summary {
         }
     }
     for (i, r) in p.adjustments.iter().enumerate() {
+        if invalid_optional_month_evidence(r) {
+            errors.push(format!("부가내역 {}행 청구월 또는 검산 월 근거 형식/상충 확인 필요", i + 1));
+        }
         if r.field_issues.values().any(|v| !v.is_empty()) {
             errors.push(format!("부가내역 {}행 원본 미확정 필드가 있습니다.", i + 1));
         }
@@ -963,6 +990,16 @@ fn scope_month_evidence_ok(r: &Row) -> bool {
         Some("user_attested") => r.period_source.as_deref() == Some("user"),
         _ => false,
     }
+}
+// Missing month metadata is legal; a supplied malformed typed label or an
+// unsubstantiated basis is not. An untyped legacy scope string alone may be
+// retained as metadata, but cannot act as a monetary check selector.
+fn invalid_optional_month_evidence(r: &Row) -> bool {
+    r.statement_month.as_deref().is_some_and(|v| !v.trim().is_empty() && !is_month(v))
+        || [&r.printed_statement_month, &r.payment_month, &r.usage_period_end_month]
+            .iter().any(|v| v.as_deref().is_some_and(|s| !is_month(s)))
+        || ((r.statement_month_basis.is_some() || r.printed_statement_month.is_some())
+            && !scope_month_evidence_ok(r))
 }
 fn explicit_billing_month(r: &Row) -> Option<&str> {
     if !scope_month_evidence_ok(r)
@@ -1623,6 +1660,24 @@ mod tests {
         assert_eq!(s.billed_principal_total, Some(900));
         assert_eq!(s.billed_amount_total, Some(900));
         assert_eq!(s.policy_date_rows, 1);
+    }
+    #[test]
+    fn linked_benefit_without_optional_month_keeps_physical_scope() {
+        let mut p = nonbilling_sample();
+        for row in &mut p.rows {
+            row.statement_month=None;
+            row.statement_month_basis=None;
+            row.printed_statement_month=None;
+        }
+        let s=validate(&p);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert_eq!(s.policy_date_rows,1);
+        assert_eq!(s.billed_principal_total,Some(900));
+        // Do not link across a conflicting/mixed month, card or physical scope.
+        p.rows[0].statement_month=Some("2032-06".into());
+        p.rows[0].statement_month_basis=Some("printed_statement".into());
+        p.rows[0].printed_statement_month=Some("2032-06".into());
+        assert!(!validate(&p).errors.is_empty());
     }
     #[test]
     fn linked_benefit_scope_and_amount_must_match() {

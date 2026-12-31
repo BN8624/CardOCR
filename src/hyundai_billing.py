@@ -8,7 +8,7 @@ validated before promoting this experimental path.
 import re
 from statistics import median
 from card_table import page_tokens,tight,amount,start,check,error,cluster
-from hyundai_parser import _date
+from hyundai_parser import _date,printed_billing_evidence,resolve_billing_month,month_metadata,verified_periods
 
 def header(pg):
     ts=page_tokens(pg)
@@ -45,12 +45,18 @@ def _int(ts):
 
 def parse(doc):
     r=start('HYUNDAI','현대 이용대금명세서 10열 청구 상세표(시험)')
+    verified=verified_periods(doc,r);used=set()
     # Full billing cover is not a separate transaction page. Only dated
     # rows under verified detail headers are eligible.
     for pg in doc.get('pages',[]):
         no=pg['page'];ts=page_tokens(pg);head=header(pg)
         if head is None:error(r,f'{no}쪽 10열 표머리 근거 미확인');continue
         top,scale,shift=head
+        user_month=None
+        if no in verified:
+            used.add(no);user_month,_=verified[no]
+        ym,period_source,period_error=resolve_billing_month(printed_billing_evidence(pg,top),user_month)
+        if period_error:error(r,f'{no}쪽 {period_error}')
         b=[scale*v+shift for v in (.065,.151,.263,.407,.524,.550,.600,.655,.744,.852,.95)]
         # actual printed order: date, card, merchant, original, round,
         # benefit rate, benefit, payment, balance, fee
@@ -70,11 +76,13 @@ def parse(doc):
             original=_int(cells[3]);round_no=_int(cells[4]);benefit=_int(cells[6]);bill=_int(cells[7]);rem=_int(cells[8]);fee=_int(cells[9])
             if dt is None or not merchant or original is None or bill is None or fee is None:error(r,f'{no}쪽 거래 필수 칸 미확인')
             if dt and len(dt)!=10:error(r,f'{no}쪽 거래연도 미확인')
+            if dt and len(dt)==10 and ym and dt[:7]>ym:error(r,f'{no}쪽 이용일이 청구월 이후')
             # The printed heading is 회차 alone, not installment duration.
             field_issues={k:['10열 청구표 원본 셀 독립 재판독 미완'] for k in ('date','merchant','original_amount','billed_principal','fee','billed_amount','benefit_amount','remaining','installment_round','installment_months','cancel','type')}
-            field_issues['statement_month']=['원문 청구월 미확정']
+            if period_error:field_issues['statement_month']=[period_error]
+            if dt and len(dt)==10 and ym and dt[:7]>ym:field_issues['date'].append('청구월 이후 거래일')
             if not dt or len(dt)!=10:field_issues['date'].append('이용일 연도 미확정')
-            rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',page=no,date=dt,statement_month=None,merchant=merchant,card=None,
+            rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',page=no,date=dt,**month_metadata(ym,period_source),merchant=merchant,card=None,period_source=period_source,segment_start_page=no,
                 original_amount=original,billed_principal=bill,fee=fee,billed_amount=None,
                 installment_months=None,installment_round=round_no,benefit_amount=benefit,remaining=rem,
                 cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용',
@@ -96,5 +104,6 @@ def parse(doc):
                 check(r,'원문 최종 총합계 건수',counts[0],len(r['rows']),'rows')
             else:error(r,'원문 최종 총합계 건수 미확인')
     if len(r['covered_pages'])!=len(doc.get('pages',[])):error(r,'10열 청구표와 다른 서식 또는 미확인 페이지가 섞였습니다.')
-    error(r,'10열 청구 상세표의 거래 범위·청구월·독립 이미지 칸·총합계 및 조정 행 미검증')
+    if set(verified)-used:error(r,'사용자 확인 구간의 시작 쪽 원문 불일치')
+    error(r,'10열 청구 상세표의 거래 범위·독립 이미지 칸·총합계 및 조정 행 미검증')
     return r

@@ -23,7 +23,7 @@ REQUIRED_METHODS={
  '#7 direct CLI':('test_audit7_core_entry','test_missing_original_proof_blocks_every_issuer'),
 }
 # #6 modules to be supplied by the parser contract fixes. A missing test is a CI failure.
-REQUIRED_MODULES={'test_nh_month_evidence','test_samsung_month_provenance','test_shinhan_month_basis'}
+REQUIRED_MODULES={'test_nh_month_evidence','test_samsung_month_provenance','test_shinhan_month_basis','test_nh_optional_month_contract','test_shinhan_optional_month','test_hyundai_month_optional'}
 EXPECTED_SKIPS={
  ('test_ocr_worker','test_model_integrity'):'pinned OCR model files absent; tests never download models',
  ('test_ocr_worker','test_scan_blank_second_page_does_not_commit'):'pinned OCR model files absent; tests never download models',

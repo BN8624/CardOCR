@@ -7,7 +7,7 @@ compact format's independent field rereads and summary scope are validated.
 import re
 from statistics import median
 from card_table import page_tokens,cluster,start,check,error,tight,amount
-from hyundai_parser import _date,_top
+from hyundai_parser import _date,printed_billing_evidence,resolve_billing_month,month_metadata,verified_periods
 
 def header(pg):
     ts=page_tokens(pg)
@@ -49,28 +49,18 @@ def _read_integer(tokens):
 
 def parse(doc):
     r=start('HYUNDAI','현대카드 압축형 결제원금 상세표(시험)')
-    verified={};used=set();fingerprints=set()
-    entries=doc.get('verified_segments',[])
-    if not isinstance(entries,list):error(r,'사용자 확인 구간 형식 오류');entries=[]
-    for v in entries:
-        if not isinstance(v,dict):error(r,'사용자 확인 구간 형식 오류');continue
-        no=v.get('start_page');ym=v.get('statement_month');yy=v.get('transaction_year')
-        if not (type(no) is int and 1<=no<=len(doc.get('pages',[])) and isinstance(ym,str)
-                and re.fullmatch(r'20\d{2}-(?:0[1-9]|1[0-2])',ym) and type(yy) is int and 1900<=yy<=2100 and v.get('attestation') is True):
-            error(r,'사용자 확인 구간 형식 오류');continue
-        if no in verified:error(r,'사용자 확인 구간 중복');continue
-        verified[no]=(ym,yy)
-    r['verified_segments']=[dict(start_page=k,statement_month=v[0],transaction_year=v[1],attestation=True) for k,v in sorted(verified.items())]
+    verified=verified_periods(doc,r);used=set();fingerprints=set()
     for pg in doc.get('pages',[]):
         no=pg['page'];g=header(pg);tokens=page_tokens(pg)
         if not g:
             error(r,f'{no}쪽 압축형 머리글 확인 불가');continue
-        _,_,ym=_top(pg);year=None;period_source='printed' if ym else None
-        if no in verified:
-            used.add(no);v,year=verified[no]
-            if ym and ym!=v:error(r,f'{no}쪽 사용자 청구월과 원문 충돌')
-            elif not ym:ym=v;period_source='user'
         baseline=median(z['y'] for z in g.values())
+        evidence=printed_billing_evidence(pg,baseline)
+        year=None;user_month=None
+        if no in verified:
+            used.add(no);user_month,year=verified[no]
+        ym,period_source,period_error=resolve_billing_month(evidence,user_month)
+        if period_error:error(r,f'{no}쪽 {period_error}')
         # Split boundaries derived from printed grouping; merged headings do not
         # identify the separate installment, balance and finance-charge cells.
         edge=lambda a,b:(g[a]['x1']+g[b]['x0'])/2
@@ -108,11 +98,10 @@ def parse(doc):
             if not merchant or original is None or principal is None:error(r,f'{no}쪽 원금/이용액/가맹점 미확인')
             if dt and len(dt)!=10:error(r,f'{no}쪽 원문 거래연도 미표기')
             field_issues={k:['압축형 원본 셀 독립 재판독 미완'] for k in ('date','merchant','original_amount','billed_principal','fee','billed_amount','benefit_amount','remaining','installment_months','installment_round','cancel','type')}
-            if not ym:field_issues['statement_month']=['원문 청구월 미확정']
+            if period_error:field_issues['statement_month']=[period_error]
             if date_source=='user' and dt:field_issues['date']=['사용자 연도 확인됨; 원문 날짜 셀 독립 판독 미확정']
-            if period_source=='user':field_issues.pop('statement_month',None)
             if not dt or len(dt)!=10:field_issues['date'].append('이용일 연도 미확정')
-            page_rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',page=no,date=dt,statement_month=ym,merchant=merchant,card=None,segment_start_page=no,date_source=date_source,period_source=period_source,note='이용카드 표기는 미검증'+(' / 거래연도: 사용자 직접 확인' if date_source=='user' else '')+(' / 청구월: 사용자 직접 확인' if period_source=='user' else ''),original_amount=original,billed_principal=principal,fee=None,billed_amount=None,benefit_amount=benefit,cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용'))
+            page_rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',page=no,date=dt,**month_metadata(ym,period_source),merchant=merchant,card=None,segment_start_page=no,date_source=date_source,period_source=period_source,note='이용카드 표기는 미검증'+(' / 거래연도: 사용자 직접 확인' if date_source=='user' else '')+(' / 청구월: 사용자 직접 확인' if period_source=='user' else ''),original_amount=original,billed_principal=principal,fee=None,billed_amount=None,benefit_amount=benefit,cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용'))
         fp=tuple((v.get('date'),v.get('merchant'),v.get('original_amount'),v.get('billed_principal')) for v in page_rows)
         if fp in fingerprints:error(r,f'{no}쪽 거래 순서 전체 중복 확인 필요')
         fingerprints.add(fp)
@@ -131,5 +120,5 @@ def parse(doc):
     if set(verified)-used:error(r,'사용자 확인 구간의 시작 쪽 원문 불일치')
     # No unsupported assumption about omitted cells, month, duplicated monthly
     # blocks or whether a printed subtotal is cumulative; no normal output.
-    error(r,'압축형 서식의 수수료/잔액·할부 분할, 요약 범위, 원문 청구월 및 이미지 독립 재판독 미검증')
+    error(r,'압축형 서식의 수수료/잔액·할부 분할, 요약 범위 및 이미지 독립 재판독 미검증')
     return r
