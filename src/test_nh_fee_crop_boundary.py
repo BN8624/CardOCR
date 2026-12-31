@@ -80,6 +80,36 @@ class NHFeeAperture(unittest.TestCase):
                 result=measure(pg,rows,B,.1,.9,object())
             self.assertEqual(result['readings'][0]['fee'],('0',.99));self.assertNotIn('fee',result['readings'][1]);self.assertEqual(len(calls),1)
 
+    def test_oversized_detector_box_is_not_actual_vertical_clipping(self):
+        src=np.full((90,W),255,np.uint8);circle(src[20:59],HI+7)
+        own=box(HI-12,HI+8,y0=12,y1=67)
+        v,changed=_fee_aperture(src[20:59],20,39.5,B,'0',[own],2,source=src,physical_window=(8,75))
+        self.assertTrue(changed);self.assertEqual(int((v<255).sum()),int((src<255).sum()))
+    def test_connected_actual_vertical_stroke_retained(self):
+        src=np.full((90,W),255,np.uint8);cv2.ellipse(src,(HI-1,50),(8,12),0,0,360,0,2)
+        own=box(HI-12,HI+9,y0=32,y1=69)
+        v,changed=_fee_aperture(src[20:59],20,39.5,B,'0',[own],2,source=src,physical_window=(8,75))
+        self.assertTrue(changed);self.assertEqual(int((v<255).sum()),int((src<255).sum()))
+    def test_vertical_component_meets_adjacent_row_limit_veto(self):
+        src=np.full((90,W),255,np.uint8);cv2.ellipse(src,(HI-1,50),(8,12),0,0,360,0,2)
+        own=box(HI-12,HI+9,y0=32,y1=69)
+        self.assertIsNone(_fee_aperture(src[20:59],20,39.5,B,'0',[own],2,source=src,physical_window=(8,62)))
+    def test_neighbor_box_white_padding_not_a_neighbor_glyph(self):
+        im=blank();circle(im,HI+7);im[8:30,HI+31:HI+39]=0
+        # Neighbor detector padding overlaps the fee cut; actual pixels do not.
+        v,changed=aperture(im,[box(HI-12,HI+8),box(HI+3,HI+58,'neighbor')]);self.assertTrue(changed)
+        self.assertEqual(int((v<165).sum()),int((im[:,:HI+30]<165).sum()))
+    def test_shifted_new_layout_holdout_preserves_signed_source(self):
+        for width,shift,value in [(1680,.012,'-47'),(3000,-.015,'527'),(1920,.010,'0')]:
+            with self.subTest(width=width,shift=shift,value=value):
+                b=[x+shift for x in B];hi=round((b[7]-.001)*width);lo=round((b[6]+.001)*width)
+                im=np.full((52,width),255,np.uint8);font=cv2.FONT_HERSHEY_SIMPLEX;sz,_=cv2.getTextSize(value,font,.9,2)
+                right=hi+4;left=right-sz[0];cv2.putText(im,value,(left,37),font,.9,0,2,cv2.LINE_8)
+                neighbor=int(hi+max(15,width*.012));im[12:37,neighbor:neighbor+7]=0
+                own=(left-1,9,right+2,40,value);other=(neighbor-1,9,neighbor+9,40,'neighbor')
+                v,changed=_fee_aperture(im,0,26,b,value,[own,other],2)
+                self.assertTrue(changed);self.assertEqual(int((v<165).sum()),int((im[:,:neighbor-1]<165).sum()))
+
     def test_blank_with_primary_claim_not_promoted(self):
         im=blank();v,changed=aperture(im,[box(HI-27,HI-7)])
         self.assertFalse(changed);self.assertFalse((v<165).any())

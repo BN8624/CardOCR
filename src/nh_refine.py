@@ -17,7 +17,7 @@ def _fee_boxes(pg):
     return boxes
 
 
-def _fee_aperture(row, a, cy, bounds, base, boxes, pad):
+def _fee_aperture(row, a, cy, bounds, base, boxes, pad, *, source=None, physical_window=None):
     """Expand only a clipped fee cell, to a witnessed white separator.
 
     Do not expand a blank cell, cross a neighboring OCR box, or guess a digit.
@@ -46,12 +46,40 @@ def _fee_aperture(row, a, cy, bounds, base, boxes, pad):
         if x0<lo:clip_l=clip_l or bool((row[:,max(0,math.floor(x0)):lo]<255).any())
         if x1>hi:clip_r=clip_r or bool((row[:,hi:min(w,math.ceil(x1))]<255).any())
     if not (clip_l or clip_r):return row[:,lo:hi],False
-    if not anchored or any(x[1]<a-pad or x[3]>a+row.shape[0]+pad for x in own):return None
+    if not anchored:return None
     # Expansion can complete an existing cut glyph, not import a digit into
     # a truly blank aperture. Require original strong ink inside an anchored
     # fee-box portion, before widening in either direction.
     if not any((row[:,max(lo,math.floor(x[0])):min(hi,math.ceil(x[2]))]<165).any()
                for x in own if max(lo,math.floor(x[0]))<min(hi,math.ceil(x[2]))):return None
+    # A detector's tall rectangle is not a clipped printed digit. Inspect
+    # the original pixels, bounded by the midpoints between physical rows.
+    # Widen vertically only to include actual ink; do not take another row.
+    old_b=a+row.shape[0]
+    if any(x[1]<a-pad or x[3]>old_b+pad for x in own):
+        if source is None or physical_window is None:return None
+        wa,wb=physical_window
+        if source.ndim!=2 or source.shape[1]!=w or not 0<=wa<=a<old_b<=wb<=source.shape[0]:return None
+        lx,rx=max(0,math.floor(x0)),min(w,math.ceil(x1))
+        if rx<=lx:return None
+        # Exclude distant table rulings: inspect actual connected ink
+        # touching the existing row, not all dark marks in a padded box.
+        import cv2
+        ta=max(wa,math.floor(min(x[1] for x in own)))
+        tb=min(wb,math.ceil(max(x[3] for x in own)))
+        if ta>=tb:return None
+        bands=source[ta:tb,lx:rx]
+        n,_,st,_=cv2.connectedComponentsWithStats((bands<253).astype('uint8'),8)
+        ya,yb=a,old_b
+        for i in range(1,n):
+            t=int(st[i,cv2.CC_STAT_TOP])+ta;u=t+int(st[i,cv2.CC_STAT_HEIGHT])
+            if t<old_b and u>a and (t<a or u>old_b):
+                ya=min(ya,t);yb=max(yb,u)
+        # Never extend a stroke beyond its own independently bounded row.
+        if (ya<a and ya<=wa) or (yb>old_b and yb>=wb):return None
+        na=max(wa,ya-pad) if ya<a else a
+        nb=min(wb,yb+pad) if yb>old_b else old_b
+        row=source[na:nb,:];a=na
     reach=max(pad*2,min(round(w*.018),round((right-left)*.35)))
     search_l=max(0,lo-reach);search_r=min(w,hi+reach)
     white=~np.any(row<255,axis=0)
@@ -73,9 +101,21 @@ def _fee_aperture(row, a, cy, bounds, base, boxes, pad):
         if not choices:return None
         x,y=min(choices,key=lambda z:z[0]);new_r=(x+y)//2
     if new_l>math.floor(x0) or new_r<math.ceil(x1) or new_l>=new_r:return None
-    # Do not acquire a principal, kind or points token. In particular do not
-    # convert a merged primary/fee token or neighboring digit to a zero.
-    if any(x not in own and x[0]<new_r and x[2]>new_l for x in local):return None
+    # Require actual separation from adjacent text, not just disjoint OCR
+    # rectangles. OCR boxes often include white padding of the next cell.
+    # A neighboring token center must remain outside the aperture; ink in
+    # its overlap not also inside the witnessed fee-box range is ambiguous.
+    for x in local:
+        if x in own:continue
+        center=(x[0]+x[2])/2
+        if new_l<=center<new_r:return None
+        ovl=max(new_l,math.floor(x[0]));ovr=min(new_r,math.ceil(x[2]))
+        if ovl>=ovr:continue
+        # If any strong neighboring ink lies inside our crop outside the
+        # fee token span, do not assign it to the fee. A measured all-white
+        # cut between centers permits harmless detector-box padding.
+        if ovl<min(ovr,math.floor(x0)) and (row[:,ovl:min(ovr,math.floor(x0))]<245).any():return None
+        if max(ovl,math.ceil(x1))<ovr and (row[:,max(ovl,math.ceil(x1)):ovr]<245).any():return None
     crop=row[:,new_l:new_r]
     if not (crop<165).any():return None
     return crop,True
@@ -126,6 +166,18 @@ def measure(pg, line_info, bounds, top, end, engine):
             crops.append(cv2.cvtColor(crop,cv2.COLOR_GRAY2BGR));index.append((j,field))
             if field=='merchant':alternate[j]=(cy,left,min(right,lo+x1+pad))
     fee_boxes=_fee_boxes(pg)
+    row_y=[(left['y'] if left is not None else y)*h for y,left,_ in line_info]
+    pitch=[b-a for a,b in zip(row_y,row_y[1:]) if 0<b-a<=h*.035]
+    half=median(pitch)/2 if pitch else h*.0055
+    # Adjacent actual physical row centers delimit the largest safe band.
+    fee_windows=[]
+    for j,y in enumerate(row_y):
+        above=(row_y[j-1]+y)/2 if j else y-half
+        below=(row_y[j+1]+y)/2 if j+1<len(row_y) else y+half
+        a=max(0,round(y-h*.0055));b=min(h,round(y+h*.0055))
+        wa=max(0,math.ceil(max(above,y-half,top*h)))
+        wb=min(h,math.floor(min(below,y+half,end*h)))
+        fee_windows.append((wa,wb) if wa<=a<b<=wb else None)
     # Read signed monetary cells directly from grayscale with margins intact.
     # Do not erase rules or force numeric alphabets: a lost minus changes a refund.
     for j,(y,leftcell,base) in enumerate(line_info):
@@ -136,7 +188,7 @@ def measure(pg, line_info, bounds, top, end, engine):
             pad=max(2,round(h*.0007))
             expanded=False
             if field=='fee':
-                proof=_fee_aperture(image[a:b,:],a,cy*h,bounds,base['fee'],fee_boxes,pad)
+                proof=_fee_aperture(image[a:b,:],a,cy*h,bounds,base['fee'],fee_boxes,pad,source=image,physical_window=fee_windows[j])
                 if proof is None:continue
                 crop,expanded=proof
             else:crop=image[a:b,max(0,lo):min(w,hi)]
