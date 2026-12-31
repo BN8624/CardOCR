@@ -82,6 +82,27 @@ def rectified(im):
     groups=[('normal',r) for r in delim(b,c,ns[0])]+[('normal_total',(c,d))]+[('inst',r) for r in delim(d,e,ns[1])]+[('inst_total',(e,f)),('total',(f,g))]
     return full,box,a,b,groups,slope
 
+def printed_horizontal_rule(full, bounds, y, h):
+    """Witness a thin row rule across both neighboring columns, not a glyph.
+
+    Coordinates are in the unmodified rectified source. No pixels are erased.
+    A stroke touching the cell edge remains a veto unless this independent
+    cross-column geometry proves the component is confined to the row rule.
+    """
+    left,top,right,bottom=bounds
+    ch,cw=bottom-top,right-left
+    if h>2 or not (y<2 or y+h>ch-2):return False
+    margin=max(12,round(cw*.5))
+    if left<margin or right+margin>full.shape[1]:return False
+    for yy in range(top+y,top+y+h):
+        row=full[yy]
+        a=row[left-margin:left];b=row[left:right];c=row[right:right+margin]
+        if (len(a)==margin and len(c)==margin
+                and (a<245).mean()>=.75 and (b<245).mean()>=.80
+                and (c<245).mean()>=.75):
+            return True
+    return False
+
 def extract(page, engine):
     import cv2,numpy as np
     from ocr_worker import recognize_crops
@@ -89,10 +110,50 @@ def extract(page, engine):
     if not path or not Path(path).is_file():raise ValueError('삼성 명세서의 칸 단위 재판독용 원본 이미지가 없습니다.')
     im=cv2.imdecode(np.fromfile(path,dtype='uint8'),cv2.IMREAD_GRAYSCALE)
     if im is None or im.shape!= (page['height'],page['width']):raise ValueError('삼성 원본 이미지의 크기가 일치하지 않습니다.')
-    full,box,a,b,groups,slope=rectified(im)
+    from samsung_anchor_grid import discover,discover_cancel,cancellation_hint,legacy_anchor_conflict,AnchorEvidenceConflict,HeaderEvidenceError,recover_merged_header
     from samsung_row_witness import separator_positions
-    separators=separator_positions(full,groups,box)
-    physical_separator_verified=bool(separators) and all(v['match'] for v in separators.values())
+    # Existing independently verified dot-rule layouts remain authoritative.
+    # Discover the alternative as comparison evidence and choose it only if
+    # the legacy proof is unavailable.
+    legacy=None;legacy_proof={};legacy_verified=False;legacy_error=None
+    try:
+        legacy=rectified(im)
+        legacy_proof=separator_positions(legacy[0],legacy[4],legacy[1])
+        legacy_verified=bool(legacy_proof) and all(v['match'] for v in legacy_proof.values())
+    except (ValueError,IndexError) as e:legacy_error=e
+    candidate=None;anchor_error=None;header_recovered=False
+    try:candidate=discover(page,im)
+    except HeaderEvidenceError as e:
+        anchor_error=e
+        if not legacy_verified:
+            try:
+                corrected=recover_merged_header(page,im,lambda z:recognize_crops(engine,z))
+                candidate=discover(corrected,im)
+                header_recovered=True
+                anchor_error=None
+            except ValueError as recrop_error:anchor_error=recrop_error
+    except ValueError as e:anchor_error=e
+    review_errors=[]
+    anchored=None
+    if legacy_verified or (legacy is not None and candidate is None):
+        full,box,a,b,groups,slope=legacy
+        separators=legacy_proof;physical_separator_verified=legacy_verified
+        if candidate is not None and legacy_anchor_conflict(groups,candidate):
+            review_errors.append('기존 점선 증거와 독립 날짜/원금 행 후보 충돌.')
+        if isinstance(anchor_error,AnchorEvidenceConflict):
+            if not anchor_error.evidence or any(not any(abs((a+b)/2-y)<=6 for _,(a,b) in groups)
+                                                for y in anchor_error.evidence):
+                review_errors.append('독립 날짜/원금 행의 미확정 추가 후보.')
+        hint=cancellation_hint(page)
+        cancellation={'detected':hint,'rows':[],'verified':not hint,
+                      'reason':'취소접수 별도 행 경계 확인 필요' if hint else None}
+    elif candidate is not None:
+        anchored=candidate
+        full,box,a,b,groups,slope=(anchored[k] for k in ('full','box','a','b','groups','slope'))
+        separators={};physical_separator_verified=False
+        cancellation=discover_cancel(anchored)
+    else:
+        raise ValueError('삼성 상세표와 독립 물리행 경계를 확인하지 못했습니다.') from (anchor_error or legacy_error)
     witness=[]
     crops=[]; dest=[]; meta={}; rows=[]; scale=im.shape[1]/1040
     def blank_optical_candidate(bbox,key):
@@ -132,6 +193,36 @@ def extract(page, engine):
             obj[key]={'text':'','score':0,'ink':False,'_blank_candidate':True,'_blank_key':key}
             crops.append(cv2.cvtColor(cell,cv2.COLOR_GRAY2BGR));dest.append(obj[key])
             return
+        if anchored is not None:
+            # Alternate layout uses a raw ink envelope. Never drop tiny,
+            # detached minus signs or neighboring digit fragments by area.
+            ys,xs=np.where(cell<245)
+            if not len(xs):return
+            # Isolated JPEG ringing at the border is not a clipped
+            # glyph. Keep its pixels in OCR, but veto a coherent connected
+            # stroke touching either edge (including a detached minus).
+            _,_,stats,_=cv2.connectedComponentsWithStats((cell<245).astype('uint8'),8)
+            source_boundary=any((x==0 or x+w==cell.shape[1]) and
+                                a>=max(3,round(.8*scale*scale)) and
+                                max(w,h)>=max(3,round(2*scale)) and
+                                not printed_horizontal_rule(full,(left,y0,right,y1),y,h)
+                                for x,y,w,h,a in stats[1:])
+            pad=max(2,round(scale))
+            xlo=max(0,int(xs.min())-pad);xhi=min(cell.shape[1],int(xs.max())+pad+1)
+            ylo=max(0,int(ys.min())-pad);yhi=min(cell.shape[0],int(ys.max())+pad+1)
+            v=cell[ylo:yhi,xlo:xhi].copy()
+            v=cv2.copyMakeBorder(v,2,2,4,4,cv2.BORDER_CONSTANT,value=255)
+            obj[key]={'text':'','score':0,'ink':True,'edge_ink':source_boundary}
+            whole=[]
+            for t in page.get('tokens',[]):
+                x0,by0,x1,by1=t['box'];cx2=(x0+x1)*.5;cy2=(by0+by1)*.5-slope*cx2
+                if y0<=cy2<=y1 and left<=cx2<right:
+                    if left-3*scale<=x0 and x1<=right+3*scale and by1-by0<=2*(y1-y0):whole.append(t)
+                    # OCR word-box overhang is not itself raw ink.
+                    # A genuinely clipped source stroke is vetoed above.
+            if len(whole)==1:obj[key]['alt']={'text':whole[0]['text'],'score':whole[0].get('score',0)}
+            crops.append(cv2.cvtColor(v,cv2.COLOR_GRAY2BGR));dest.append(obj[key])
+            return
         # Remove only narrow column rules flush with crop edges.
         mask=(cell<180).astype('uint8'); cy,cx=cell.shape
         for j in range(cx):
@@ -153,7 +244,7 @@ def extract(page, engine):
         for t in page.get('tokens',[]):
             x0,by0,x1,by1=t['box'];cx2=(x0+x1)*.5; cy2=(by0+by1)*.5-slope*cx2
             if left-3*scale<=x0 and x1<=right+3*scale and y0<=cy2<=y1 and by1-by0<=2.0*(y1-y0):whole.append((x0,t))
-        if len(whole)==1:obj[key]['alt']={'text':whole[0][1]['text'],'score':whole[0][1]['score']}
+        if len(whole)==1:obj[key]['alt']={'text':whole[0][1]['text'],'score':whole[0][1].get('score',0)}
         crops.append(cv2.cvtColor(v,cv2.COLOR_GRAY2BGR));dest.append(obj[key])
     add(meta,'period',box(a-19,a-1,.326,.644))
     add(meta,'header1',box(a+2,b-1,0,.523))
@@ -167,6 +258,15 @@ def extract(page, engine):
         for key,x0,x1 in COLS:
             if group.endswith('total') and key not in ('merchant','principal','fee','balance','points'):continue
             add(row,key,box(y0+1.6,y1-1.2,x0,x1))
+    adjustment_rows=[];adjustment_witness=[]
+    if anchored is not None and cancellation['verified']:
+        for v in cancellation['rows']:
+            row={'group':'cancel','physical_row_id':v['row_id']}
+            adjustment_rows.append(row);adjustment_witness.append(v['row_id'])
+            for key,x0,x1 in [('date',0,.115),('card',.115,.25),('merchant',.25,.70),('product',.70,.83),('process_amount',.83,1)]:
+                bbox=(round((v['left']+x0*v['span'])*scale),round((v['y0']+1)*scale),
+                      round((v['left']+x1*v['span'])*scale),round((v['y1']-1)*scale))
+                add(row,key,bbox)
     for i in range(0,len(crops),32):
         for dst,(sx,sc) in zip(dest[i:i+32],recognize_crops(engine,crops[i:i+32])):
             dst.update(text=sx.strip(), score=sc)
@@ -175,4 +275,16 @@ def extract(page, engine):
                 if not sx.strip():
                     dst.update(optical_blank_verified=True)
                     if key=='date':dst.update(blank_verified=True,blank_evidence='explicit_ancillary_section_visible_blank')
-    return {'meta':meta,'rows':rows,'physical_row_witness':witness,'physical_separator_verified':physical_separator_verified,'separator_diagnostic':separators}
+    result={'meta':meta,'rows':rows,'physical_row_witness':witness,'physical_separator_verified':physical_separator_verified,'separator_diagnostic':separators}
+    if anchored is not None:
+        diag=anchored['diagnostics']
+        result.update(layout_mode='anchored_rows',section_order=anchored['sections'],
+                      merged_header_recrop_verified=header_recovered,
+                      physical_anchor_verified=not diag['anchor_ambiguous'],anchor_diagnostic=diag,
+                      cancel_detected=cancellation['detected'],cancel_verified=cancellation['verified'],
+                      cancel_reason=cancellation.get('reason'),adjustment_rows=adjustment_rows,
+                      adjustment_witness=adjustment_witness)
+    elif cancellation['detected']:
+        result.update(cancel_detected=True,cancel_verified=False,cancel_reason=cancellation['reason'])
+    if review_errors:result['layout_review_errors']=review_errors
+    return result

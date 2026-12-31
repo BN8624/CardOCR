@@ -149,8 +149,56 @@ def as_date(raw,period,step,term,inst):
 def similar(s,k):
     s=fold(s);return bool(s) and (k in s or SequenceMatcher(None,s,k).ratio()>=.61)
 
+def anchor_number(cell):
+    # The anchored route has not passed real OCR regression. Require two
+    # high-confidence coherent readings in the original full cell. A lucky
+    # offsetting error that preserves a subtotal is still unverified.
+    if not isinstance(cell,dict) or cell.get('edge_ink'):return None
+    alt=cell.get('alt')
+    if not isinstance(alt,dict):return None
+    def good(q):return type(q) in (int,float) and .80<=q<=1
+    if not good(cell.get('score')) or not good(alt.get('score')):return None
+    a,b=cell.get('text',''),alt.get('text','')
+    x,y=cash(a),cash(b)
+    def sign(v):
+        v=fold(v).replace('−','-').replace('–','-')
+        return v[:1] if v.startswith(('-', '+')) else ''
+    return x if x is not None and x==y and sign(a)==sign(b) else None
+
+
+def parse_cancel_row(r,page,index,witness_ok):
+    # Receipt amount is not the current billing principal. Only the actual
+    # signed printed amount can be retained; never infer the missing year or
+    # a processing/completion date from the statement.
+    issues={}
+    def issue(k,msg):issues.setdefault(k,[]).append(msg)
+    amountcell=r.get('process_amount') or {};value=anchor_number(amountcell)
+    if value is None:issue('process_amount','취소금액 독립 고신뢰 원문 판독 미확정.')
+    merchant=word(r,'merchant');mc=r.get('merchant') or {};ma=mc.get('alt') or {}
+    if not merchant or mc.get('edge_ink') or mc.get('score',0)<.88 or (ma.get('text') and fold(ma['text'])!=fold(merchant)):
+        issue('merchant','취소접수 가맹점 판독 미확정.')
+    raw=word(r,'date');dt=None
+    m=re.fullmatch(r'((?:19|20)\d{2})[-./](\d{1,2})[-./](\d{1,2})',fold(raw))
+    if m:
+        try:dt=date(*map(int,m.groups())).isoformat()
+        except ValueError:pass
+    dc=r.get('date') or {};da=dc.get('alt') or {}
+    if dc.get('edge_ink') or dc.get('score',0)<.69 or (da.get('text') and fold(da['text'])!=fold(raw)):
+        dt=None
+    if dt is None:issue('date','취소접수 이용일 연도 또는 날짜 원문 미확정.')
+    note='취소매출 접수내역(당월 청구 합계와 분리)'
+    if raw:note+=' / 원문 이용일 '+raw
+    product=word(r,'product');user=word(r,'card')
+    if user:note+=' / 원문 이용자 '+user
+    if product:note+=' / 원문 상품명 '+product
+    return dict(page=page,source=f'{page}쪽 취소접수 {index+1}행',
+                physical_row_id=r.get('physical_row_id') if witness_ok else None,
+                date=dt,date_source='printed' if dt else None,merchant=merchant or None,
+                process_amount=value,process_result='취소매출 접수',note=note,field_issues=issues)
+
+
 def parse(doc):
-    out=dict(issuer='SAMSUNG',layout='삼성카드 팩스형 이용내역 (일시불·할부·혜택)',rows=[],checks=[],warnings=[],errors=[],covered_pages=[],excluded_pages=[],physical_pages=[],physical_required_pages=[])
+    out=dict(issuer='SAMSUNG',layout='삼성카드 팩스형 이용내역 (일시불·할부·혜택)',rows=[],adjustments=[],checks=[],warnings=[],errors=[],covered_pages=[],excluded_pages=[],unread_pages=[],physical_pages=[],physical_required_pages=[])
     engine=None; done_months=set()
     for pg in doc.get('pages',[]):
         n=pg['page'];base=f'{n}쪽';err=out['errors'];page_err_start=len(err);rows=[];grid=pg.get('samsung_grid')
@@ -162,14 +210,19 @@ def parse(doc):
                 grid=extract(pg,engine)
             except OCRFatalError:raise
             except Exception as e:
-                err.append(f'{base}: 삼성 상세표의 칸과 인쇄 소계를 재판독할 수 없습니다.');continue
+                err.append(f'{base}: 삼성 상세표의 칸과 인쇄 소계를 재판독할 수 없습니다.')
+                out['unread_pages'].append({'page':n,'reason':'삼성 상세표 및 인쇄 소계의 원본 위치 미확정'});continue
         from samsung_row_witness import validate_witness
         witness_ok=validate_witness(grid)
         physical_ids=[v['physical_row_id'] for v in grid['physical_row_witness']] if witness_ok else None
-        if not witness_ok:err.append(f'{base}: 원본 독립 도트행 및 전경 문자 밴드와 추출 상세행 1:1 확인 실패.')
+        if not witness_ok:
+            if grid.get('layout_mode')=='anchored_rows':
+                err.append(f'{base}: 독립 날짜/원금 물리행 증거 미확정 — 미판독 행 가능성.')
+            else:err.append(f'{base}: 원본 독립 도트행 및 전경 문자 밴드와 추출 상세행 1:1 확인 실패.')
         try:gs=grid['rows'];p=period_of(pg,grid)
         except (ValueError,KeyError,TypeError):
-            err.append(f'{base}: 페이지 구조 오류.');continue
+            err.append(f'{base}: 페이지 구조 오류.')
+            out['unread_pages'].append({'page':n,'reason':'삼성 상세표 페이지 구조 오류'});continue
         if not p:err.append(f'{base}: 인쇄된 이용기간을 확정하지 못했습니다.')
         month=p[1].strftime('%Y-%m') if p else None
         labels,month_warnings,month_conflicts=printed_month_evidence(pg)
@@ -180,7 +233,13 @@ def parse(doc):
         if month:done_months.add(month)
         period_end=explicit_installment_end(pg,grid,p)
         statement_scope=f'SAMSUNG:page:{n}'
-        group='normal'; subtotals={}; subtotal_issues={}; subtotal_blank_confirmed={}; last=None
+        anchored=grid.get('layout_mode')=='anchored_rows'
+        sections=grid.get('section_order') if anchored else ['normal','inst']
+        if sections not in (['normal'],['inst'],['normal','inst']):
+            err.append(f'{base}: 일시불/할부 원본 구역 증거 미확정.')
+            out['unread_pages'].append({'page':n,'reason':'삼성 일시불/할부 원본 구역 증거 미확정'});continue
+        group=sections[0]; section_index=0; section_rows=0
+        subtotals={}; subtotal_issues={}; subtotal_blank_confirmed={}; last=None
         for ix,r in enumerate(gs):
             where=f'{base} 표 {ix+1}행'
             name=r['group']; merchant=word(r,'merchant');benefit=word(r,'benefit')
@@ -195,6 +254,7 @@ def parse(doc):
                 return c.get('optical_blank_verified') is True and c.get('ink') is False and not word(r,k) and not (c.get('alt') or {}).get('text')
             def textual(k,field,threshold=.69):
                 c=r.get(k) or {};value=word(r,k);alt=(c.get('alt') or {}).get('text')
+                if anchored and c.get('edge_ink'):issue(field,f'{k} 원문 열 경계 잉크 미확정.')
                 if value and c.get('score',1)<threshold:issue(field,f'{k} 판독 신뢰도가 낮습니다.')
                 normalize=card_identity if k=='card' else fold
                 if alt and value and normalize(value)!=normalize(alt):issue(field,f'{k} 전체/칸 판독 불일치.')
@@ -202,27 +262,43 @@ def parse(doc):
                 if not r.get(k) or opt_blank(k):return None
                 field=numeric_fields.get(k,k)
                 cell=r[k];primary=cell.get('text','');alt=cell.get('alt') or {}
+                if anchored:
+                    val=anchor_number(cell)
+                    if val is None:issue(field,f'{k} 독립 고신뢰 원문 숫자/부호 판독 미확정.')
+                    return val
                 reads=[(cash(primary),cell.get('score',1))]
                 if alt.get('text'):reads.append((cash(alt['text']),alt.get('score',0)))
                 valid=[(v,c) for v,c in reads if v is not None]
                 if not valid:issue(field,f'{k} 숫자가 불명확합니다.');return None
                 if any(v is None for v,_ in reads):issue(field,f'{k} 판독 경로 중 숫자가 불명확합니다.')
-                if len(set(v for v,_ in valid))>1:issue(field,f'{k} 전체/칸 숫자 판독 불일치.')
+                if len(set(v for v,_ in valid))>1:
+                    issue(field,f'{k} 전체/칸 숫자 판독 불일치.')
                 if max(c for _,c in valid)<.69:issue(field,f'{k} 숫자 판독 신뢰도가 낮습니다.')
                 return max(valid,key=lambda vc:vc[1])[0]
             if name.endswith('total'):
                 target={'normal_total':'일시불합계','inst_total':'할부합계','total':'이용금액합계'}.get(name)
                 if not target or not similar(merchant,target):err.append(f'{where}: 소계/총계 제목을 확인하지 못했습니다.')
                 if name in subtotals:err.append(f'{where}: 중복된 소계/총계.')
+                if anchored:
+                    expected=group+'_total' if group in ('normal','inst') else 'total' if group=='total' else None
+                    if name!=expected or (group in ('normal','inst') and section_rows==0):
+                        err.append(f'{where}: 상세행/소계 원본 순서 불일치.')
                 subtotals[name]={k:readnum(k) for k in ('principal','fee','balance','points')}
                 subtotal_issues[name]=set(issues)
                 subtotal_blank_confirmed[name]={k for k in ('fee','balance','points') if opt_blank(k)}
                 if subtotals[name]['principal'] is None:err.append(f'{where}: 인쇄 결제원금 합계가 비어 있습니다.')
-                if name=='normal_total':group='inst'
+                if anchored:
+                    if name in ('normal_total','inst_total'):
+                        section_index+=1
+                        group=sections[section_index] if section_index<len(sections) else 'total'
+                        section_rows=0
+                    else:group='done'
+                elif name=='normal_total':group='inst'
                 elif name=='inst_total':group='total'
                 else:group='done'
                 last=None;continue
             if name!=group or name not in ('normal','inst'):err.append(f'{where}: 일시불/할부 범위가 맞지 않습니다.');continue
+            section_rows+=1
             original,principal,fee,balance,ben,pts,sale=[readnum(k) for k in ('original','principal','fee','balance','benefit_amount','points','sale')]
             rawdate=word(r,'date'); card=word(r,'card'); installment=word(r,'installment'); step=term=None
             if name=='inst':
@@ -267,10 +343,13 @@ def parse(doc):
                     issue('type','일시불 영역에 할부 표시가 있습니다.')
                 if any(k in issues for k in ('billed_principal','fee')):
                     issue('billed_amount','결제원금 또는 수수료 미확정.')
+            billed=principal+(fee or 0) if principal is not None else None
+            if anchored and ('billed_principal' in issues or 'fee' in issues or
+                             (fee is None and not opt_blank('fee'))):billed=None
             row=dict(page=n,statement_month=month,statement_month_basis='usage_period_end' if month else None,usage_period_end_month=month,
                 printed_statement_month=labels['printed_statement_month'],payment_month=labels['payment_month'],
                 date=date_iso,merchant=merchant,original_amount=original,billed_principal=principal,
-                fee=fee,billed_amount=principal+(fee or 0) if principal is not None else None,installment=installment or None,
+                fee=fee,billed_amount=billed,installment=installment or None,
                 installment_months=term,installment_round=step,type=typ,card=card or None,remaining=balance,benefit_amount=ben,benefit_type=benefit or None,
                 date_blank_eligible=discount_carry,date_blank_verified=date_blank_verified,
                 ancillary_nonbilling_verified=False,
@@ -285,7 +364,7 @@ def parse(doc):
                 _group=name,_extra=0)
             if not discount_carry:last=row
             rows.append(row)
-        if group!='done' or set(subtotals)!={'normal_total','inst_total','total'}:
+        if group!='done' or set(subtotals)!={k+'_total' for k in sections}|{'total'}:
             err.append(f'{base}: 일시불·할부·최종 합계가 모두 끝나지 않았습니다.')
         # Independent printed monetary checks for each block and page; never solve unknown values from totals.
         def check(desc,ex,av,metric=None,known=True):
@@ -375,18 +454,45 @@ def parse(doc):
                 v['date_blank_evidence']=None
                 v['note']='직전 거래의 부속 혜택(동일 명세서 구조 검산 확인 필요)'
                 err.append(f"{v['source']}: 부속 혜택 날짜 공란의 구조 검산 확인 필요.")
+        adjustment_rows=[]
+        if grid.get('cancel_detected'):
+            if not grid.get('cancel_verified'):
+                err.append(f'{base}: 취소접수 별도 행 경계 확인 필요.')
+            for j,r in enumerate(grid.get('adjustment_rows',[])):
+                adj=parse_cancel_row(r,n,j,witness_ok)
+                adjustment_rows.append(adj)
+                if adj['field_issues']:err.append(f'{base}: 취소접수 별도 행 판독 확인 필요.')
+            # The cancellation receipt section has no independently printed
+            # section total here. Never invent a total or include cancellations
+            # in the printed current-billing amount. Core's review output
+            # preserves actual adjustment fields separately.
+            err.append(f'{base}: 취소접수 별도 인쇄합계 검증 필요.')
         if witness_ok:
             # Keep the physical inventory independently of final Row creation.
             # If a later parser stage loses/reorders a row the core still sees
             # the original independent witness and rejects normal storage.
-            out['physical_pages'].append({'page':n,'row_ids':physical_ids})
+            proof={'page':n,'row_ids':physical_ids}
+            if anchored:proof['adjustment_row_ids']=grid.get('adjustment_witness',[])
+            out['physical_pages'].append(proof)
+            if anchored and [v.get('physical_row_id') for v in adjustment_rows]!=proof['adjustment_row_ids']:
+                err.append(f'{base}: 취소접수 물리행 순서/개수 불일치.')
             if [v.get('physical_row_id') for v in rows]!=physical_ids:
                 err.append(f'{base}: 원본 물리행 witness와 최종 거래행 순서/개수 불일치.')
+        if anchored:
+            # The legacy dot-rule path can continue its established normal
+            # save contract. This new no-dot path is review-only until
+            # independent real-document OCR validation is achieved.
+            err.append(f'{base}: 신규 삼성 독립 날짜/원금 ROI 경로 — 실제 판독 검증 전 검토용.')
+            q=grid.get('anchor_diagnostic') or {}
+            if q.get('anchor_ambiguous') is not False or not witness_ok:
+                err.append(f'{base}: 명암 후보 물리행 불일치/추가 행 가능성 — 추정 행은 추가하지 않았습니다.')
+        for why in grid.get('layout_review_errors',[]):
+            err.append(f'{base}: {why}')
         # Month ambiguity is a document-level block for normal storage,
         # without replacing the independent usage-period/physical/monetary
         # controls above by a misleading arithmetic failure.
         err.extend(f'{base}: {m}' for m in month_conflicts)
-        out['rows'].extend(rows);out['covered_pages'].append(n);out['physical_required_pages'].append(n)
+        out['rows'].extend(rows);out['adjustments'].extend(adjustment_rows);out['covered_pages'].append(n);out['physical_required_pages'].append(n)
     if not out['rows']:out['errors'].append('확정할 삼성 상세 행이 없습니다.')
     if not out['checks']:out['errors'].append('독립 인쇄 합계 대조가 없습니다.')
     out['errors']=list(dict.fromkeys(out['errors']))

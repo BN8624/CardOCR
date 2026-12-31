@@ -48,8 +48,31 @@ def separator_positions(full,groups,box):
     return result
 
 def validate_witness(grid):
+    import math
     w=grid.get('physical_row_witness')
-    if not isinstance(w,list) or not grid.get('physical_separator_verified'):return False
+    if not isinstance(w,list) or any(not isinstance(v,dict) for v in w):return False
     ids=[v.get('physical_row_id') for v in w]
-    actual=[v.get('physical_row_id') for v in grid.get('rows',[]) if v.get('group') in ('normal','inst')]
-    return bool(ids and all(isinstance(v,str) and v for v in ids) and len(set(ids))==len(ids) and actual==ids)
+    detail=[v for v in grid.get('rows',[]) if v.get('group') in ('normal','inst')]
+    actual=[v.get('physical_row_id') for v in detail]
+    if not (ids and all(isinstance(v,str) and v for v in ids) and len(set(ids))==len(ids) and actual==ids):return False
+    if grid.get('layout_mode')=='anchored_rows':
+        # The two lane witnesses are never represented as printed dot rules.
+        if grid.get('physical_separator_verified') is not False or grid.get('physical_anchor_verified') is not True:return False
+        if [v.get('group') for v in w]!=[v.get('group') for v in detail]:return False
+        q=grid.get('anchor_diagnostic')
+        if not isinstance(q,dict) or q.get('method')!='header_total_roi_date_principal_1to1' or type(q.get('row_count')) is not int or q['row_count']!=len(ids):return False
+        centers=q.get('matched_centers');valid=q.get('valid_thresholds');threshold=q.get('threshold')
+        if not isinstance(centers,list) or len(centers)!=len(ids) or not all(type(y) in (float,int) and math.isfinite(y) for y in centers):return False
+        if any(b-a<11 for a,b in zip(centers,centers[1:])):return False
+        if not isinstance(valid,list) or threshold not in valid or any(v not in (165,205,225) for v in valid):return False
+        if q.get('anchor_ambiguous') is not False or q.get('different_valid_candidates') is not False or q.get('unpaired_candidates')!=[] or q.get('paired_conflicts')!=[]:return False
+        evidence=q.get('threshold_evidence')
+        if not isinstance(evidence,list) or len(evidence)!=3 or any(not isinstance(v,dict) for v in evidence):return False
+        if {v.get('threshold') for v in evidence}!={165,205,225}:return False
+        chosen=next((v for v in evidence if v.get('threshold')==threshold),None)
+        if not chosen or chosen.get('valid') is not True or chosen.get('labels_ok') is not True or chosen.get('spacing_ok') is not True or chosen.get('orphan_bands')!=[] or chosen.get('paired_centers')!=centers:return False
+        adj=grid.get('adjustment_witness',[]);actual_adj=[r.get('physical_row_id') for r in grid.get('adjustment_rows',[])]
+        if not isinstance(adj,list) or adj!=actual_adj or any(not isinstance(i,str) or not i for i in adj):return False
+        if len(set(ids+adj))!=len(ids+adj):return False
+        return True
+    return grid.get('physical_separator_verified') is True

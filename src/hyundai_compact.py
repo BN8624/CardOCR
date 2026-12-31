@@ -5,6 +5,7 @@ Unknown date/fee/summary cells remain missing, not zero. Diagnostic until the
 compact format's independent field rereads and summary scope are validated.
 """
 import re
+from copy import deepcopy
 from statistics import median
 from card_table import page_tokens,cluster,start,check,error,tight,amount
 from hyundai_parser import _date,printed_billing_evidence,resolve_billing_month,month_metadata,verified_periods
@@ -49,7 +50,7 @@ def _read_integer(tokens):
 
 def parse(doc):
     r=start('HYUNDAI','현대카드 압축형 결제원금 상세표(시험)')
-    verified=verified_periods(doc,r);used=set();fingerprints=set()
+    verified=verified_periods(doc,r);used=set();fingerprints=set();money_reader={}
     for pg in doc.get('pages',[]):
         no=pg['page'];g=header(pg);tokens=page_tokens(pg)
         if not g:
@@ -101,7 +102,23 @@ def parse(doc):
             if period_error:field_issues['statement_month']=[period_error]
             if date_source=='user' and dt:field_issues['date']=['사용자 연도 확인됨; 원문 날짜 셀 독립 판독 미확정']
             if not dt or len(dt)!=10:field_issues['date'].append('이용일 연도 미확정')
-            page_rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',page=no,date=dt,**month_metadata(ym,period_source),merchant=merchant,card=None,segment_start_page=no,date_source=date_source,period_source=period_source,note='이용카드 표기는 미검증'+(' / 거래연도: 사용자 직접 확인' if date_source=='user' else '')+(' / 청구월: 사용자 직접 확인' if period_source=='user' else ''),original_amount=original,billed_principal=principal,fee=None,billed_amount=None,benefit_amount=benefit,cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용'))
+            page_rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',source_y=y,page=no,date=dt,**month_metadata(ym,period_source),merchant=merchant,card=None,segment_start_page=no,date_source=date_source,period_source=period_source,note='이용카드 표기는 미검증'+(' / 거래연도: 사용자 직접 확인' if date_source=='user' else '')+(' / 청구월: 사용자 직접 확인' if period_source=='user' else ''),original_amount=original,billed_principal=principal,fee=None,billed_amount=None,benefit_amount=benefit,cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용'))
+        # Recover *only* independently read monetary cells in a verified
+        # physical purchase group. All other compact diagnostic flags stand.
+        purchase_proof=None
+        if pg.get('image_path'):
+            from pipeline_errors import OCRFatalError
+            from hyundai_compact_money import recover
+            try:
+                # No failed optional witness pass can leave partially
+                # confirmed monetary fields or leaked scope identifiers.
+                candidate_rows=deepcopy(page_rows);evidence_result={'checks':[]}
+                purchase_proof=recover(pg,g,baseline,end,candidate_rows,evidence_result,money_reader)
+                page_rows=candidate_rows
+                for k,v in evidence_result.items():r.setdefault(k,[]).extend(v)
+            except OCRFatalError:raise
+            except Exception:
+                error(r,f'{no}쪽 압축형 원본 금액 독립 확인 미완료')
         fp=tuple((v.get('date'),v.get('merchant'),v.get('original_amount'),v.get('billed_principal')) for v in page_rows)
         if fp in fingerprints:error(r,f'{no}쪽 거래 순서 전체 중복 확인 필요')
         fingerprints.add(fp)
@@ -110,12 +127,30 @@ def parse(doc):
             y=terminal[0]['y'];z=[v for v in tokens if abs(v['y']-y)<.005]
             c=[int(m[1]) for v in z if v['x']<xorig for m in re.finditer(r'(\d+)건',tight(v['t']))]
             principal=_read_integer([v for v in z if xprincipal<=v['x']<xright])
-            if len(c)==1:
-                check(r,f'{no}쪽 인쇄 거래건수',c[0],len(page_rows),'rows',no)
-            else:error(r,f'{no}쪽 인쇄 거래건수 미확인')
-            if all(v['billed_principal'] is not None for v in page_rows):
-                check(r,f'{no}쪽 인쇄 결제원금',principal,sum(v['billed_principal'] for v in page_rows),'billed_principal',no)
-            else:error(r,f'{no}쪽 인쇄 원금 미검산')
+            if purchase_proof:
+                # Each monetary purchase segment has a separately scoped
+                # recomputable metric. The final printed grand total excludes
+                # the independently identified non-money M-point use rows;
+                # never compare it to the unadjusted physical row count.
+                if len(c)==1:
+                    check(r,f'{no}쪽 인쇄 구매 총건수',c[0],purchase_proof['purchase_count'])
+                else:error(r,f'{no}쪽 인쇄 구매 총건수 미확인')
+                if purchase_proof.get('grand_amount_verified',True):
+                    check(r,f'{no}쪽 인쇄 구매 총결제원금',principal,purchase_proof['purchase_principal'])
+                else:
+                    # Preserve only the separately verified purchase subtotal.
+                    # An inconclusive printed grand value never becomes a
+                    # passed check or a value inferred from the subtotal.
+                    r['checks'].append(dict(name=f'{no}쪽 인쇄 구매 총결제원금 독립 재판독 미확정',
+                                             expected=principal,actual=None,ok=False,printed_control_verified=False))
+                    error(r,f'{no}쪽 인쇄 구매 총합계 금액 미확정 — 구매 소계 범위만 확인')
+            else:
+                if len(c)==1:
+                    check(r,f'{no}쪽 인쇄 거래건수',c[0],len(page_rows),'rows',no)
+                else:error(r,f'{no}쪽 인쇄 거래건수 미확인')
+                if all(v['billed_principal'] is not None for v in page_rows):
+                    check(r,f'{no}쪽 인쇄 결제원금',principal,sum(v['billed_principal'] for v in page_rows),'billed_principal',no)
+                else:error(r,f'{no}쪽 인쇄 원금 미검산')
     if len(r['covered_pages'])!=len(doc.get('pages',[])):error(r,'압축형과 다른 서식 또는 미확인 페이지가 섞였습니다.')
     if set(verified)-used:error(r,'사용자 확인 구간의 시작 쪽 원문 불일치')
     # No unsupported assumption about omitted cells, month, duplicated monthly
