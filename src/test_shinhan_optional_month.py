@@ -109,6 +109,59 @@ class OptionalMonth(unittest.TestCase):
                 self.assertTrue(r['errors'])
                 self.assertTrue(all(not x.get('date_blank_verified') and 'date' in x['field_issues']
                                     for x in r['rows'][-2:]))
+    def test_unparsed_explicit_month_fields_are_not_absent(self):
+        # Independent audit #16: every case has complete row/count/amount
+        # evidence. The explicit malformed claim alone must prevent approval.
+        from fee_date_policy import apply_blank_adjustment_dates
+        for label in ('명세월:XX','청구월:','결제월2032-13','결제일2032-13',
+                      '청구연월：??','청구월20XX-05','결제월:','결제월2032.1O',
+                      '2032년13월 결제월','결제월2032.05.14','2032.05.14 결제월'):
+            with self.subTest(label=label):
+                r=annual(cutoff=False,labels=[label])
+                self.assertTrue(any('명세월 인쇄 근거 상충' in e for e in r['errors']))
+                self.assertTrue(all('statement_month' in row['field_issues'] for row in r['rows']))
+                apply_blank_adjustment_dates(r)
+                self.assertEqual(r['policy_date_rows'],0)
+                self.assertTrue(all(x['date'] is None for x in r['rows'][-2:]))
+    def test_generic_title_and_low_confidence_unparsed_value_are_not_claims(self):
+        for labels in ((),('이용대금명세서',),('명세서',),('청구월',)):
+            with self.subTest(labels=labels):
+                r=annual(cutoff=False,labels=labels)
+                self.assertEqual(r['errors'],[])
+                self.assertTrue(all(x['statement_month'] is None for x in r['rows']))
+        low=token('명세월:XX',.22,.018,.2);low['score']=.40
+        r=sh.parse(ordinary([low],cutoff=False))
+        self.assertEqual(r['errors'],PHYSICAL_ONLY)
+        # Separately recognized label and value must each meet the confidence
+        # floor. A high-confidence empty delimiter alone remains malformed.
+        label=token('명세월:',.14,.017,.08);value=token('XX',.21,.017,.03)
+        r=sh.parse(ordinary([label,value],cutoff=False))
+        self.assertTrue(any('명세월 인쇄 근거 상충' in e for e in r['errors']))
+        value['score']=.40
+        r=sh.parse(ordinary([label,value],cutoff=False));self.assertEqual(r['errors'],PHYSICAL_ONLY)
+    def test_explicit_payment_month_does_not_create_statement_month(self):
+        for label in ('결제월2032-06','2032년6월 결제월','납부월2032.06'):
+            with self.subTest(label=label):
+                r=annual(cutoff=False,labels=[label]);self.assertEqual(r['errors'],[])
+                self.assertTrue(all(x['statement_month'] is None and x['printed_statement_month'] is None
+                                    and x['payment_month']=='2032-06' for x in r['rows']))
+        r=annual(cutoff=False,labels=['결제월2032.06','결제월2032.06']);self.assertEqual(r['errors'],[])
+        r=annual(cutoff=False,labels=['결제월2032.06','결제월2032.07']);self.assertTrue(r['errors'])
+        for day,ok in (('2032.06.01',True),('2032.07.01',False)):
+            r=sh.parse(ordinary(['결제월2032.06',token('결제일'+day,.85,.095,.20)],cutoff=False))
+            if ok:self.assertEqual(r['errors'],PHYSICAL_ONLY)
+            else:self.assertTrue(any('명세월 인쇄 근거 상충' in e for e in r['errors']))
+    def test_legible_month_without_year_is_not_guessed(self):
+        r=annual(cutoff=False,labels=['청구월5월','결제월6월'])
+        self.assertEqual(r['errors'],[])
+        self.assertTrue(all(x['statement_month'] is None and x['printed_statement_month'] is None
+                            and x['payment_month'] is None for x in r['rows']))
+        for labels in (('명세월5월','청구월6월'),('명세월5월','청구월2032.06'),
+                       ('결제월6월','결제월2032.07'),('결제월13월',)):
+            with self.subTest(labels=labels):
+                r=annual(cutoff=False,labels=labels)
+                self.assertTrue(any('명세월 인쇄 근거 상충' in e for e in r['errors']))
+
     def test_actual_period_conflict_and_monetary_mismatch_still_fail(self):
         r=sh.parse(ordinary(['일시불/할부 2032.03.15~2032.04.14']))
         self.assertTrue(r['errors'])

@@ -71,22 +71,32 @@ def _month(ts,total_y):
 
 def _header_month_evidence(ts):
     """Keep absent month metadata distinct from malformed or conflicting claims."""
-    stated=set();payments=set();bad_statement=False;bad_payment=False
+    stated=set();payments=set();payment_months=set();stated_partial=set();payment_partial=set();bad_statement=False;bad_payment=False
     top=[z for z in ts if z['y']<.12]
     prefix=r'(?:청구연월|청구년월|청구월|명세연월|명세년월|명세월|이용대금명세서|명세서)'
     suffix=r'(?:이용대금명세서|명세서|청구분|청구연월|청구년월|청구월|명세연월|명세년월|명세월)'
+    statement_field=r'(?:청구연월|청구년월|청구월|명세연월|명세년월|명세월)'
+    payment_field=r'(?:결제연월|결제년월|결제월|납부연월|납부년월|납부월)'
     # Month OCR may contain a visibly wrong digit/letter. Do not parse a
     # shorter numeric prefix ("1" from "1O", "05" from "051") as a month.
     raw_month=r'(\d{4})(?:년|[./-])([0-9A-Za-z?]+)(?:월)?'
     prefix_month=re.compile(prefix+r'[:：]?'+raw_month)
     suffix_month=re.compile(raw_month+r'(?:분)?'+suffix)
+    payment_prefix=re.compile(payment_field+r'[:：]?'+raw_month)
+    payment_suffix=re.compile(raw_month+r'(?:분)?'+payment_field)
     full_date=r'(20\d{2})[.년/\-]+(\d{1,2})[.월/\-]+(\d{1,2})(?:일|\.)?(?!\d)'
-    payment_pattern=re.compile(r'(?:결제예정일|결제일|납부일|자동이체일)[:：]?'+full_date)
-    # Explicit full-date values labelled as a billing month are malformed
-    # in either label order, even when the date itself is a valid date.
+    payment_date_field=r'(?:결제예정일|결제일|납부일|자동이체일)'
+    payment_pattern=re.compile(payment_date_field+r'[:：]?'+full_date)
+    payment_date_month_claim=re.compile(payment_date_field+r'[:：]?'+raw_month)
+    # Explicit full-date values labelled as a month are malformed in either
+    # label order, even when the date itself is a valid date.
+    raw_day=r'\d{4}[년./-][0-9A-Za-z?]+[월./-][0-9A-Za-z?]+(?:일|\.)?(?:분)?'
     statement_day_prefix=re.compile(prefix+r'[:：]?'+full_date)
-    statement_day_suffix=re.compile(r'\d{4}[년./-][0-9A-Za-z?]+[월./-][0-9A-Za-z?]+(?:일|\.)?(?:분)?'+suffix)
-    other_role=re.compile(r'(?:결제예정일|결제일|납부일|자동이체일|결제월|결제연월|납부월|납부연월|이용기간)[:：]?$|[~～〜]$')
+    statement_day_suffix=re.compile(raw_day+suffix)
+    payment_day_prefix=re.compile(payment_field+r'[:：]?'+full_date)
+    payment_day_suffix=re.compile(raw_day+payment_field)
+    other_role=re.compile(r'(?:결제예정일|결제일|납부일|자동이체일|이용기간|결제연월|결제년월|결제월|납부연월|납부년월|납부월)[:：]?$|[~～〜]$')
+    statement_role=re.compile(statement_field+r'[:：]?$')
     date_tail=re.compile(r'^(?:[./-][0-9A-Za-z?]+|[0-9A-Za-z?]+일)')
     for y in cluster([z['y'] for z in top],.005):
         zz=nearby(top,y,.005);line='';chunks=[]
@@ -95,26 +105,73 @@ def _header_month_evidence(ts):
         def reliable(m):
             scores=[q for a,b,q in chunks if a<m.end() and b>m.start()]
             return bool(scores and all(.73<=q<=1 for q in scores))
+        def eligible_suffix(m):
+            # Do not borrow the value of a preceding labelled date/role.
+            before=line[:m.start()]
+            return not other_role.search(before) and not statement_role.search(before)
+        def explicit_claims(field,pref,suff,partial):
+            # A generic title (명세서) is allowed without a date. An explicit
+            # month field with a delimiter or value-like text is not absence.
+            # Check claims that the year+month regex could not even parse,
+            # e.g. 명세월:XX or 청구월:. Keep the same confidence requirement.
+            prefix_hits={m.start() for m in pref.finditer(line)}
+            suffix_hits={m.end() for m in suff.finditer(line) if eligible_suffix(m)}
+            claim=re.compile(field+r'([:：])?([0-9A-Za-z?./년월일-]+)?')
+            for m in claim.finditer(line):
+                colon,value=m.groups()
+                label_end=m.end()-len(colon or '')-len(value or '')
+                if m.start() in prefix_hits:continue
+                if not colon and label_end in suffix_hits:continue
+                if (colon or value) and reliable(m):
+                    # A legible month without a year is partial, not false.
+                    # Never invent a year; retain the month number only to
+                    # detect conflicting explicitly printed claims.
+                    v=re.fullmatch(r'(\d{1,2})(?:월)?',value or '')
+                    if v and 1<=int(v[1])<=12:partial.add(int(v[1]))
+                    else:return True
+            return False
         if (any(reliable(m) for m in statement_day_prefix.finditer(line))
-            or any(reliable(m) and not other_role.search(line[:m.start()]) for m in statement_day_suffix.finditer(line))):
+            or any(reliable(m) and eligible_suffix(m) for m in statement_day_suffix.finditer(line))
+            or explicit_claims(statement_field,prefix_month,suffix_month,stated_partial)):
             bad_statement=True
-        for pattern in (prefix_month,suffix_month):
+        if (any(reliable(m) for m in payment_day_prefix.finditer(line))
+            or any(reliable(m) and eligible_suffix(m) for m in payment_day_suffix.finditer(line))
+            or explicit_claims(payment_field,payment_prefix,payment_suffix,payment_partial)):
+            bad_payment=True
+        # Payment months remain distinct from the statement month. They must
+        # agree with each other and with a full printed payment date, if any.
+        for pattern,values,is_payment,is_prefix in (
+            (prefix_month,stated,False,True),(suffix_month,stated,False,False),
+            (payment_prefix,payment_months,True,True),(payment_suffix,payment_months,True,False),
+        ):
             for m in pattern.finditer(line):
-                if not reliable(m) or (pattern is suffix_month and other_role.search(line[:m.start()])):continue
+                if not reliable(m) or (not is_prefix and not eligible_suffix(m)):continue
                 yy,mo=m.groups()
                 if (not re.fullmatch(r'\d{1,2}',mo) or not 1900<=int(yy)<=2100
                     or not 1<=int(mo)<=12
-                    or (pattern is prefix_month and date_tail.match(line[m.end():]))):
-                    bad_statement=True;continue
-                stated.add(f'{int(yy):04d}-{int(mo):02d}')
+                    or (is_prefix and date_tail.match(line[m.end():]))):
+                    if is_payment:bad_payment=True
+                    else:bad_statement=True
+                    continue
+                values.add(f'{int(yy):04d}-{int(mo):02d}')
+        # A printed payment date may omit its day/year. Do not guess either,
+        # but never treat an explicit invalid year-month as absent evidence.
+        for m in payment_date_month_claim.finditer(line):
+            if reliable(m):
+                yy,mo=m.groups()
+                if not re.fullmatch(r'\d{1,2}',mo) or not 1900<=int(yy)<=2100 or not 1<=int(mo)<=12:
+                    bad_payment=True
+                else:payment_partial.add(int(mo))
         for m in payment_pattern.finditer(line):
             if reliable(m):
                 d=iso(*m.groups())
-                if d:payments.add(d)
+                if d:payments.add(d);payment_months.add(d[:7])
                 else:bad_payment=True
+    bad_statement=bad_statement or len(stated_partial|{int(v[5:]) for v in stated})>1
+    bad_payment=bad_payment or len(payment_partial|{int(v[5:]) for v in payment_months})>1
     return (next(iter(stated)) if len(stated)==1 and not bad_statement else None,
-            next(iter(payments))[:7] if len(payments)==1 and not bad_payment else None,
-            bad_statement or bad_payment or len(stated)>1 or len(payments)>1)
+            next(iter(payment_months)) if len(payment_months)==1 and len(payments)<=1 and not bad_payment else None,
+            bad_statement or bad_payment or len(stated)>1 or len(payments)>1 or len(payment_months)>1)
 
 def statement_month_evidence(ts,total_y,scope_month,period,period_conflict=False):
     """Preserve existing internal statement scope, never substitute another date role.
