@@ -1,0 +1,352 @@
+"""Simple PDF-to-Excel GUI, using the unchanged main conversion and Rust gates.
+
+One selected/dropped PDF per action. No year/month guesses, no draft path,
+no network/allow-list bypass. The existing advanced app remains available
+separately; both use convert.py and its 21-column Excel writer.
+"""
+from __future__ import annotations
+import argparse
+import json
+import os
+import queue
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import tkinter as tk
+from tkinter import filedialog, ttk
+from pathlib import Path
+import zipfile
+
+BASE = Path(__file__).resolve().parent
+REVIEW_SUFFIX = "_검토필요.xlsx"
+NORMAL_STATUSES = {
+    "검산통과", "검산통과(무일자 업무규칙)",
+    "검산통과(사용자 연월 입력)", "검산통과(사용자 연월·무일자 규칙)",
+}
+
+
+def local_absolute(value):
+    p = Path(value)
+    if not p.is_absolute():
+        raise ValueError("절대 경로의 로컬 파일을 선택하세요.")
+    if sys.platform == "win32":
+        # Reject UNC, device paths and mapped network drives before resolving
+        # or querying the actual file. This is not a network isolation policy.
+        import ctypes
+        if len(p.drive) != 2 or not p.drive[0].isalpha() or p.drive[1] != ":":
+            raise ValueError("로컬 드라이브의 파일만 선택하세요.")
+        drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        drive_type.argtypes = [ctypes.c_wchar_p]
+        drive_type.restype = ctypes.c_uint
+        if drive_type(str(p.anchor)) not in (2, 3, 6):
+            raise ValueError("로컬 드라이브의 파일만 선택하세요.")
+    return p
+
+
+def source_pdf(value):
+    p = local_absolute(value)
+    if p.suffix.lower() != ".pdf":
+        raise ValueError("PDF 파일 한 개를 선택하세요.")
+    # Keep the user's destination tied to the actual selected path, not an
+    # arbitrary symlink target. No source bytes are read here.
+    canonical = local_absolute(p.resolve(strict=True))
+    if canonical != p or not canonical.is_file():
+        raise ValueError("실제 로컬 PDF 파일을 선택하세요.")
+    return canonical
+
+
+def output_folder(source, folder=None):
+    p = source.parent if folder is None else local_absolute(folder)
+    canonical = local_absolute(p.resolve(strict=True))
+    if canonical != p or not canonical.is_dir():
+        raise ValueError("유효한 로컬 저장 폴더가 필요합니다.")
+    return canonical
+
+
+def expected_review(normal):
+    return normal.with_name(normal.stem + REVIEW_SUFFIX)
+
+
+def conversion_args(source, output):
+    # The normal main CLI already writes the full 21-column schema. Do not
+    # use the unpublished 06 --full mode or bypass any main parser/core gate.
+    return [sys.executable, str(BASE / "convert.py"), str(source), str(output),
+            "--issuer", "auto", "--review"]
+
+
+def run_cli(args, notify):
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    env = os.environ.copy()
+    env.update(ORT_DISABLE_TELEMETRY="1", PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="replace", creationflags=flags,
+                          env=env, shell=False) as job:
+        def logs():
+            for line in job.stderr:
+                if line.startswith("page="):
+                    notify(line.strip().split(" ", 1)[0].removeprefix("page="))
+        t = threading.Thread(target=logs, daemon=True)
+        t.start()
+        raw = job.stdout.read()
+        job.wait()
+        t.join()
+        try:
+            summary = json.loads(raw.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            raise ValueError("변환 결과를 읽지 못했습니다.") from None
+        return job.returncode, summary
+
+
+def validated_output(rc, summary, normal):
+    """Publish only the exact, locally generated XLSX matching core status."""
+    if not isinstance(summary, dict):
+        raise ValueError("변환 결과 형식 오류")
+    errors = summary.get("errors")
+    if rc not in (0, 2):
+        detail = errors[0] if isinstance(errors, list) and errors else "원본 또는 설치 상태를 확인하세요."
+        raise ValueError(str(detail)[:350])
+    rows = summary.get("rows")
+    if type(rows) is not int or rows < 0 or not isinstance(errors, list):
+        raise ValueError("변환 결과 형식 오류")
+    review = rc == 2
+    if review:
+        if (summary.get("review_saved") is not True
+                or summary.get("review_totals_partial") is not True
+                or summary.get("status") != "검토필요 저장" or not errors):
+            raise ValueError("검토 결과를 확인하지 못했습니다.")
+        expected = expected_review(normal)
+    else:
+        if (summary.get("review_saved") is not False or errors or rows == 0
+                or summary.get("status") not in NORMAL_STATUSES):
+            raise ValueError("정상 결과를 확인하지 못했습니다.")
+        expected = normal
+    # Refuse unrelated files, traversal, and mixed normal/review outputs;
+    # never publish by following a converter-supplied arbitrary path.
+    other = normal if review else expected_review(normal)
+    path = summary.get("output")
+    if (not isinstance(path, str) or Path(path) != expected or os.path.lexists(other)
+            or not expected.is_file()
+            or not stat.S_ISREG(expected.lstat().st_mode)):
+        raise ValueError("저장 파일과 검산 결과가 일치하지 않습니다.")
+    with zipfile.ZipFile(expected) as book:
+        if not {"[Content_Types].xml", "xl/workbook.xml"} <= set(book.namelist()) or book.testzip() is not None:
+            raise ValueError("Excel 파일이 올바르지 않습니다.")
+    return expected, review
+
+
+def publish_unique(produced, source, folder, review):
+    """Same-volume atomic no-clobber publication, including symlink collisions."""
+    for index in range(1, 10001):
+        stem = source.stem + "_변환" + ("" if index == 1 else f" ({index})")
+        normal = folder / (stem + ".xlsx")
+        incomplete = expected_review(normal)
+        # Reserve a number if either the normal or review sibling exists.
+        if os.path.lexists(normal) or os.path.lexists(incomplete):
+            continue
+        target = incomplete if review else normal
+        try:
+            if sys.platform == "win32":
+                # Windows rename cannot replace an existing destination.
+                os.rename(produced, target)
+            else:
+                # POSIX rename can overwrite; hardlink is a no-replace commit.
+                os.link(produced, target)
+            return target
+        except FileExistsError:
+            continue
+    raise OSError("새 Excel 파일 이름을 만들지 못했습니다.")
+
+
+def convert_selected(value, notify=lambda _: None, *, folder=None):
+    source = source_pdf(value)
+    destination = output_folder(source, folder)
+    # Only this worker owns the staging directory. The unchanged CLI performs
+    # its fail-closed network check before reading the source PDF.
+    with tempfile.TemporaryDirectory(prefix=".cardocr-", dir=destination) as td:
+        normal = Path(td) / "converted.xlsx"
+        rc, summary = run_cli(conversion_args(source, normal), notify)
+        produced, review = validated_output(rc, summary, normal)
+        result = publish_unique(produced, source, destination, review)
+    return result, review, summary["rows"], summary["status"]
+
+
+def conversion_worker(src, folder, events):
+    # The worker owns no Tk widget or variable. Its last action is a queue
+    # result; the UI joins it before releasing the busy state.
+    try:
+        value = convert_selected(src, lambda p: events.put(("page", p)), folder=folder)
+        events.put(("done", value))
+    except Exception as exc:
+        events.put(("fail", str(exc)[:350] or "변환에 실패했습니다."))
+
+
+class DropApp:
+    def __init__(self, root, *, folder=None):
+        self.root = root
+        self.folder = folder
+        self.q = queue.Queue()
+        self.running = False
+        self.worker = None
+        self.choosing = False
+        self.drop_pending = False
+        self.last = None
+        self.status = tk.StringVar(value=("동봉 가상 PDF를 넣으면 자동으로 변환합니다."
+                                         if sys.platform == "win32" else "PDF를 넣으면 자동으로 변환합니다."))
+        self.path = tk.StringVar(value="")
+        root.title("CardOCR · 시험판")
+        root.geometry("530x275")
+        root.minsize(425, 250)
+
+        box = ttk.Frame(root, padding=18)
+        box.pack(fill="both", expand=True)
+        self.zone = tk.Frame(box, bg="#f3f6fc", highlightbackground="#758eaf",
+                             highlightthickness=2, cursor="hand2")
+        self.zone.pack(fill="both", expand=True)
+        self.title = tk.Label(self.zone, text="PDF를 여기에 놓으세요",
+                              bg="#f3f6fc", fg="#16375c", font=("맑은 고딕", 16, "bold"),
+                              cursor="hand2")
+        self.title.place(relx=.5, rely=.4, anchor="center")
+        self.hint = tk.Label(self.zone, text="또는 클릭하여 PDF 한 개 선택",
+                             bg="#f3f6fc", fg="#45617d", cursor="hand2")
+        self.hint.place(relx=.5, rely=.69, anchor="center")
+        for widget in (self.zone, self.title, self.hint):
+            widget.bind("<Button-1>", self.choose)
+        self.progress = ttk.Progressbar(box, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(10, 3))
+        self.status_label = ttk.Label(box, textvariable=self.status, wraplength=480)
+        self.status_label.pack(anchor="w")
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=(4, 0))
+        self.path_label = ttk.Label(row, textvariable=self.path, wraplength=340)
+        self.path_label.pack(side="left", fill="x", expand=True)
+        self.open_button = ttk.Button(row, text="엑셀 열기", command=self.open_result,
+                                      state="disabled")
+        self.open_button.pack(side="right")
+        self.drop = None
+        try:
+            from win_file_drop import FileDrop
+            self.drop = FileDrop(root, (self.zone, self.title, self.hint), self.on_native_drop)
+        except (RuntimeError, OSError, AttributeError):
+            self.title.configure(text="클릭하여 PDF 선택")
+            self.hint.configure(text="파일 끌어놓기는 이 환경에서 지원되지 않습니다.")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Configure>", self.resize)
+        self.poll_id = root.after(100, self.poll)
+
+    def resize(self, event):
+        if event.widget is self.root:
+            self.path_label.configure(wraplength=max(150, event.width - 140))
+            self.status_label.configure(wraplength=max(200, event.width - 36))
+
+    def on_native_drop(self, files):
+        # The WNDPROC runs on the Tk thread. Reject at event-arrival time,
+        # not when a queued event is later processed after conversion ends.
+        if self.running or self.choosing or self.drop_pending:
+            return
+        self.drop_pending = True
+        self.q.put(("drop", tuple(files)))
+
+    def choose(self, event=None):
+        if self.running or self.choosing or self.drop_pending:
+            return
+        self.choosing = True
+        try:
+            path = filedialog.askopenfilename(parent=self.root, title="PDF 선택",
+                                              initialdir=str(BASE / "synthetic"),
+                                              filetypes=[("PDF 파일", "*.pdf")])
+        finally:
+            self.choosing = False
+        if path:
+            self.submit((path,))
+
+    def submit(self, files):
+        # Both chooser and drop use exactly this entry point.
+        if self.running or self.choosing or self.drop_pending:
+            return False
+        try:
+            if len(files) != 1:
+                raise ValueError("PDF 파일 한 개씩 넣어주세요.")
+            src = source_pdf(files[0])
+        except (TypeError, ValueError, OSError, RuntimeError) as exc:
+            self.status.set(str(exc)[:300])
+            return False
+        self.running = True
+        self.last = None
+        self.path.set("")
+        self.open_button.configure(state="disabled")
+        self.status.set("로컬 OCR 및 원본 검산 중…")
+        self.progress.start(25)
+
+        try:
+            self.worker = threading.Thread(target=conversion_worker,
+                                           args=(src, self.folder, self.q), daemon=False)
+            self.worker.start()
+        except RuntimeError:
+            self.worker = None
+            self.running = False
+            self.progress.stop()
+            self.status.set("변환 실행을 시작하지 못했습니다.")
+            return False
+        return True
+
+    def poll(self):
+        while True:
+            try:
+                kind, value = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "drop":
+                self.drop_pending = False
+                self.submit(value)
+            elif kind == "page" and self.running:
+                self.status.set(f"페이지 OCR 진행: {value}쪽")
+            elif kind in ("done", "fail"):
+                if self.worker is not None:
+                    self.worker.join()
+                    self.worker = None
+                self.running = False
+                self.progress.stop()
+                if kind == "fail":
+                    self.status.set("변환 중단: " + value)
+                    continue
+                path, review, rows, status = value
+                self.last = path
+                self.path.set(str(path))
+                self.open_button.configure(state="normal")
+                # Never display a review workbook as an ordinary success.
+                self.status.set(f"{status} · {rows}행")
+        self.poll_id = self.root.after(100, self.poll)
+
+    def open_result(self):
+        if self.running or not self.last or not self.last.is_file():
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(self.last))
+            else:
+                subprocess.Popen(["xdg-open", str(self.last)], close_fds=True)
+        except OSError:
+            self.status.set("엑셀을 열 수 없습니다. 위 저장 경로를 확인하세요.")
+
+    def close(self):
+        if self.running or self.choosing or self.drop_pending:
+            return
+        self.root.after_cancel(self.poll_id)
+        if self.drop:
+            self.drop.close()
+        self.root.destroy()
+
+
+def main():
+    p = argparse.ArgumentParser(description="CardOCR PDF → Excel")
+    p.add_argument("--output-dir", type=Path, help="별도 고정 출력 폴더 (Sandbox 등)")
+    args = p.parse_args()
+    root = tk.Tk()
+    DropApp(root, folder=args.output_dir)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

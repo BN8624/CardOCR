@@ -6,8 +6,16 @@
 - Windows x64: Python 3.12 x64, 공식 Rust stable toolchain 및 해당 C++ 빌드 도구 설치 후 `build_core_windows.cmd` → `setup_windows.cmd` → 인터넷 연결을 끈 상태에서 `Start.cmd`. 실제 원본을 열지 말고 초기 설치하세요. 이 소스에는 EXE와 ONNX 모델을 동봉하지 않습니다.
 - Linux: Python 3.12 및 libseccomp2, Rust stable. 의존성은 `src/requirements-linux-cp312.lock` / `src/requirements-win312.lock`에 해시 고정. `python src/model_setup.py`로 공개 모델 2개를 미리 다운로드·해시 검증한 뒤 `cargo build --manifest-path src/core/Cargo.toml --release --locked`. `src/OCR_SETUP.md` 참고.
 - Linux CLI 예시(합성만): `python src/offline_linux.py src/convert.py src/synthetic/synthetic_ok.pdf synthetic_result.xlsx --review --core src/core/target/release/cardocr-core`. `--review`를 생략하면 엄격 정상 저장만 허용합니다.
-- 동봉 가상 원본 `synthetic_ok.pdf` 정상2행, `synthetic_bad_total.pdf` 1원 불일치, `synthetic_fee_policy.pdf` 무일자 연회비를 포함한4행. 실패 시 자동 정상 저장 금지; `--review`는 `_검토필요.xlsx`로만 저장합니다. 결과는 원본과 별도 폴더에 저장하세요. 구형 --draft 인자는 안전한 --review 별칭이며 미확정 값을 숫자로 저장하는 경로를 제거했습니다.
+- 동봉 가상 원본 `synthetic_ok.pdf` 정상2행, `synthetic_bad_total.pdf` 1원 불일치, `synthetic_fee_policy.pdf` 무일자 연회비를 포함한4행. 실패 시 자동 정상 저장 금지; `--review`는 `_검토필요.xlsx`로만 저장합니다. CLI에서는 필요에 따라 별도 출력 폴더를 지정하세요. 구형 --draft 인자는 안전한 --review 별칭이며 미확정 값을 숫자로 저장하는 경로를 제거했습니다.
 - Windows Sandbox 관련 스크립트는 **검증된 빌드 릴리스 패키지용**입니다. 소스 체크아웃에서 바로 실행할 수 없고 실제 Windows 동작도 미검증입니다. 원본 공개 저장소 업로드 금지.
+
+## 빠른 자동 변환
+
+Windows에서 기존 준비 절차 및 오프라인 조건을 충족한 뒤 `Start.cmd`를 실행하세요. 화면에 동봉 가상 PDF 한 개를 끌어놓거나 영역을 클릭하여 선택하면 바로 OCR 및 검산을 시작합니다. 여러 파일, PDF가 아닌 파일, 변환 중 추가 입력은 시작하지 않습니다. 별도 카드사·청구월·연도 입력 없이 자동 판별하며, 기존 변환기와 동일한 21열 Excel 및 검토필요 규칙을 사용합니다.
+
+완료 시 원본 폴더에 `원본명_변환.xlsx` (검산 미통과는 `원본명_변환_검토필요.xlsx`)를 생성합니다. 기존 정상·검토 파일은 덮어쓰지 않고 이름 뒤에 번호를 붙입니다. 별도 저장 폴더가 필요한 경우 `python src/drop_app.py --output-dir "<기존 로컬 폴더>"`를 사용하세요. 기존 상세 검토 GUI는 `python src/app.py`에서 유지합니다. Windows Sandbox 준비 스크립트에서는 매핑된 별도 출력 폴더를 전달합니다.
+
+자동 드롭은 기존 `convert.py --issuer auto --review`만 호출합니다. 네트워크 격리·가상 PDF 허용 목록·원본 불변 바이트·검산·물리행·청구월 검증을 변경하지 않습니다. 실제 원본의 Windows 처리 허용을 의미하지 않습니다. Linux에서는 클릭 선택을 사용합니다.
 
 ## 구조
 - PDFium raster → RapidOCR 한국어 PP-OCRv5 ONNX CPU → 카드사별 파서 (`src/`) → Rust `src/core/` 독립 검산·Excel. 농협·신한·현대·삼성 특정 서식이 현재 개발 범위이고 기존 KB 코드는 보존되어 있습니다. 모든 발급 서식을 지원한다는 뜻이 아닙니다. 현대 기존 11열의 독립 물리행 증거는 유일한 헤더/종결합계가 확인되는 단일 페이지에 한정하며 단측 OCR이 남으면 검토필요입니다.

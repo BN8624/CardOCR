@@ -21,6 +21,7 @@ REQUIRED_METHODS={
  'model absent fail-closed':('test_ocr_worker','test_missing_models_no_output'),
  '#6 direct CLI':('test_audit6_core_entry','test_printed_billing_month_is_not_scope_month'),
  '#7 direct CLI':('test_audit7_core_entry','test_missing_original_proof_blocks_every_issuer'),
+ 'Drop GUI actual core':('test_drop_app','test_chooser_native_drop_shared_start_busy_and_invalid'),
 }
 # #6 modules to be supplied by the parser contract fixes. A missing test is a CI failure.
 REQUIRED_MODULES={'test_nh_month_evidence','test_samsung_month_provenance','test_shinhan_month_basis','test_nh_optional_month_contract','test_shinhan_optional_month','test_hyundai_month_optional'}
