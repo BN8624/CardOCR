@@ -364,6 +364,49 @@ def coverless_detail_signature(pg):
     return len(totals)==1 and all(amount(totals[0][k]) is not None for k in ('principal','fee'))
 
 
+def coverless_merchant_indices(pg):
+    """Indices whose entire OCR box belongs to an independently dated NH row.
+
+    This is only a routing cue for the strict coverless layout. Combined
+    date/merchant boxes, overlaps, duplicates, headers, and footer prose are
+    deliberately not suppressed. The parser and physical-row checks still run.
+    """
+    if not coverless_detail_signature(pg):return False,set()
+    tok=normalize(pg)
+    _,pts,lines,bounds,_,_=table_scope(tok)
+    header_bottom=max(t['bottom'] for t in pts if t['y']<.16 and folded(t['s']) in _HEADERS)
+    def reliable(t):
+        return math.isfinite(t['score']) and .80<=t['score']<=1
+    def within(t,lo,hi):
+        return lo<=t['left']<t['right']<=hi
+    def key(t):
+        return (t['s'],t['left'],t['right'],t['top'],t['bottom'])
+    raw={}
+    for i,t in enumerate(pg.get('tokens',[])):
+        n=normalize(dict(width=pg['width'],height=pg['height'],tokens=[t]))
+        if n:raw.setdefault(key(n[0]),[]).append(i)
+    ignored=set()
+    for line in lines:
+        y=median(t['y'] for t in line)
+        if y<=header_bottom:continue
+        kind=summary(line)
+        if kind=='total':break
+        if kind or y>.947:continue
+        date=[t for t in line if reliable(t) and within(t,bounds[0],bounds[1])
+              and printed_date_parts(t['s'])]
+        principal=[t for t in line if reliable(t) and within(t,bounds[5],bounds[6])
+                   and amount(t['s']) is not None]
+        if len(date)!=1 or len(principal)!=1:continue
+        cells=generic(line,bounds)
+        if (printed_date_parts(cells['day'])!=printed_date_parts(date[0]['s'])
+            or amount(cells['principal'])!=amount(principal[0]['s'])):continue
+        for t in line:
+            if reliable(t) and within(t,bounds[1],bounds[2]):
+                indices=raw.get(key(t),[])
+                if len(indices)==1:ignored.add(indices[0])
+    return True,ignored
+
+
 def parse(doc):
     out=dict(issuer='NH',layout='농협 이용대금명세서·당월 결제하실 금액 상세표',rows=[],checks=[],errors=[],
              warnings=[],covered_pages=[],excluded_pages=[])

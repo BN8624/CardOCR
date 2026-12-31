@@ -20,17 +20,33 @@ LAYOUTS = {"NH":[("청구예정액",2),("당월원금",2),("당월결제원금",
 def compact(text: Any)->str:
     return re.sub(r"[^0-9A-Za-z가-힣]", "",str(text)).upper()
 def identify(doc: dict)->tuple[str|None,dict]:
-    texts=[]; head=[]
+    texts=[]; head=[]; nonmerchant=[]; nonmerchant_head=[]; strict_nh=False
+    from nh_parser import coverless_merchant_indices
     for page in doc.get("pages",[]):
         tokens=page.get("tokens",[])
-        sorted_tokens=sorted(tokens,key=lambda t:(t.get("box",[0,0,0,0])[1]//max(page.get("height",1)/90,1),t.get("box",[0,0,0,0])[0]))
-        texts.extend(compact(t.get("text","")) for t in sorted_tokens)
-        head.extend(compact(t.get("text","")) for t in sorted_tokens
-                    if t.get("box",[0,0,0,0])[1]<page.get("height",1)*0.30)
+        ignored=set()
+        if (tokens and isinstance(page.get('width'),int) and page['width']>0
+            and isinstance(page.get('height'),int) and page['height']>0):
+            try:
+                strict,ignored=coverless_merchant_indices(page)
+                strict_nh |= strict
+            except (KeyError,TypeError,ValueError,IndexError,OverflowError):
+                # Optional routing evidence must not promote malformed OCR.
+                ignored=set()
+        sorted_tokens=sorted(enumerate(tokens),key=lambda q:(q[1].get("box",[0,0,0,0])[1]//max(page.get("height",1)/90,1),q[1].get("box",[0,0,0,0])[0]))
+        for i,t in sorted_tokens:
+            v=compact(t.get("text",""))
+            texts.append(v)
+            # Separator prevents artificial concatenation across an ignored token.
+            nonmerchant.append('|' if i in ignored else v)
+            if t.get("box",[0,0,0,0])[1]<page.get("height",1)*0.30:
+                head.append(v);nonmerchant_head.append('|' if i in ignored else v)
     joined="".join(texts); top="".join(head)
+    other_joined="".join(nonmerchant);other_top="".join(nonmerchant_head)
     scores={}
     for issuer,brands in BRANDS.items():
-        brand_score=max((8 if compact(b) in top else 5 if compact(b) in joined else 0 for b in brands),default=0)
+        brand_top,brand_joined=(top,joined) if issuer=='NH' else (other_top,other_joined)
+        brand_score=max((8 if compact(b) in brand_top else 5 if compact(b) in brand_joined else 0 for b in brands),default=0)
         # A brand token alone may be a transaction merchant. Require a layout feature or two independent structural cues.
         features=[(key,weight) for key,weight in LAYOUTS[issuer] if compact(key) in joined]
         structural=sum(weight for _,weight in features)
@@ -38,11 +54,9 @@ def identify(doc: dict)->tuple[str|None,dict]:
         scores[issuer]={"score":evidence,"layout_hits":len(features),"brand":bool(brand_score),
                         "eligible": (brand_score>0 and len(features)>0) or (structural>=6 and len(features)>=2)}
     candidates=sorted(((v["score"],k) for k,v in scores.items() if v["eligible"]),reverse=True)
+    if strict_nh:scores['NH']['strict_coverless_detail']=True
     if not candidates and not any(v['brand'] for k,v in scores.items() if k!='NH'):
-        from nh_parser import coverless_detail_signature
-        if any(coverless_detail_signature(p) for p in doc.get('pages',[]) if
-               p.get('tokens') and isinstance(p.get('width'),int) and p['width']>0
-               and isinstance(p.get('height'),int) and p['height']>0):
+        if strict_nh:
             # Layout-specific fallback is review-only in the NH parser.
             scores['NH'].update(score=max(scores['NH']['score'],6),eligible=True)
             return 'NH',scores
@@ -97,7 +111,9 @@ def parse_document(doc:dict, issuer:str="auto")->dict:
         if len(ts)>=15 and ts in text_seen and not same_coord:result.setdefault("errors",[]).append(f'원본 {text_seen[ts]}·{pg["page"]}쪽 전체 판독 문자열 반복 확인이 필요합니다.')
         elif len(ts)>=15:text_seen[ts]=pg["page"]
         page_issuer,page_scores=identify({"schema":1,"pages":[pg]})
-        if page_issuer and page_issuer!=issuer and page_scores[page_issuer]["score"]>=8:
+        if issuer!='NH' and page_scores['NH'].get('strict_coverless_detail'):
+            result.setdefault("errors",[]).append(f'{pg["page"]}쪽에 NH 상세표 구조 근거가 있어 명세서를 분리해야 합니다.')
+        elif page_issuer and page_issuer!=issuer and page_scores[page_issuer]["score"]>=8:
             result.setdefault("errors",[]).append(f'{pg["page"]}쪽에 다른 카드사 서식 근거가 있어 명세서를 분리해야 합니다.')
     if auto and auto!=issuer:
         # A manually changed issuer must never silently override conflicting evidence.

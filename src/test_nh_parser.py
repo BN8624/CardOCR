@@ -63,6 +63,55 @@ class NHTest(unittest.TestCase):
         self.assertEqual(len(r['rows']),2)
         self.assertTrue(r['errors'])
 
+    def test_coverless_merchant_brand_is_not_issuer_title(self):
+        from dispatch import identify,parse_document
+        from nh_parser import coverless_merchant_indices
+        for brand in ('현대카드','신한카드','삼성카드'):
+            with self.subTest(brand=brand):
+                d=self.coverless();p=d['pages'][0]
+                i=next(i for i,t in enumerate(p['tokens']) if t['box'][1]>110 and
+                       185<sum(t['box'][::2])/2<215)
+                p['tokens'][i]['text']=brand+'가상점포'
+                self.assertIn(i,coverless_merchant_indices(p)[1])
+                self.assertEqual(identify(d)[0],'NH')
+                r=parse_document(d,'auto')
+                self.assertEqual(len(r['rows']),2);self.assertTrue(r['errors'])
+                self.assertIn(brand,r['rows'][0]['merchant'])
+                p['tokens'].append(token(brand,.12,.01))
+                self.assertNotEqual(identify(d)[0],'NH')
+                self.assertNotIn(len(p['tokens'])-1,coverless_merchant_indices(p)[1])
+
+    def test_coverless_unproved_merchant_box_is_not_suppressed(self):
+        from dispatch import identify
+        from nh_parser import coverless_merchant_indices
+        for mode in ('overlap','low_conf','duplicate','weak_date','weak_principal'):
+            with self.subTest(mode=mode):
+                d=self.coverless();p=d['pages'][0]
+                i=next(i for i,t in enumerate(p['tokens']) if t['box'][1]>110 and
+                       185<sum(t['box'][::2])/2<215)
+                t=p['tokens'][i];t['text']='현대카드가상'
+                if mode=='overlap':t['box'][0]=90
+                elif mode=='low_conf':t['score']=.55
+                elif mode=='duplicate':p['tokens'].append(copy.deepcopy(t))
+                elif mode=='weak_date':next(q for q in p['tokens'] if q['text']=='2032-02-01')['score']=.55
+                elif mode=='weak_principal':next(q for q in p['tokens'] if q['text']=='90')['score']=.55
+                self.assertNotIn(i,coverless_merchant_indices(p)[1])
+                self.assertNotEqual(identify(d)[0],'NH')
+
+    def test_coverless_mixed_foreign_and_unknown_pages_report_uncertainty(self):
+        from dispatch import parse_document
+        from test_shinhan_kb import synthetic_sh
+        p=self.coverless()
+        q=synthetic_sh()['pages'][0];q['page']=2;q['tokens'].append(token('신한카드',.1,.01))
+        p['pages'].append(q)
+        r=parse_document(p,'auto')
+        self.assertTrue(any('NH 상세표' in x for x in r['errors']))
+        self.assertTrue(r['errors']);self.assertNotIn(1,r['covered_pages'])
+        d=self.coverless();d['pages'].append(dict(page=2,width=1000,height=1600,tokens=[token('UNKNOWN',.2,.1)]))
+        r=parse_document(d,'auto')
+        self.assertEqual(len(r['rows']),2);self.assertTrue(r['errors'])
+        self.assertNotIn(2,r['covered_pages'])
+
     def test_coverless_mixed_height_continuation(self):
         from dispatch import parse_document
         d=self.coverless();p1=d['pages'][0]
