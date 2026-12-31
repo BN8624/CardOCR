@@ -29,6 +29,39 @@ _DASH=('00000','00000','00000','11111','00000','00000','00000')
 _POINT=('00000','00000','00000','00000','00000','01100','01100')
 _LABEL=('11110','11011','11111','11011','11111','11011','11110')
 
+class PaleOuterRuleTests(unittest.TestCase):
+    def test_sparse_rule_stays_outside_digits_and_rejects_unowned_ink(self):
+        import numpy as np
+        from hyundai_compact_money import _pale_outer_rule
+        w,h,L,R=2480,600,939,1396
+        top,bottom=482,489
+        def dotted(scope=(0,w),y=486,rise=-12):
+            im=np.full((h,w),255,np.uint8)
+            for x in range(*scope):
+                if x%13>=5:continue
+                q=round(y+rise*(x-(L+R)/2)/w)
+                im[q:q+2,x]=220
+            return im
+        def proof(im,a=448,b=478):return _pale_outer_rule(im,top,bottom,L,R,a,b,30)
+        good=dotted()
+        self.assertTrue(proof(good))
+        dark=good.copy();dark[486,L+60:L+70]=190
+        self.assertFalse(proof(dark))
+        faint_digit=good.copy();faint_digit[482:488,L+50:L+54]=225
+        self.assertFalse(proof(faint_digit))
+        offstripe=good.copy();offstripe[482,L+330:L+340]=220
+        self.assertFalse(proof(offstripe))
+        aligned_dash=good.copy();aligned_dash[486,L+80:L+105]=220
+        self.assertFalse(proof(aligned_dash))
+        self.assertFalse(proof(dotted((L,R))))
+        self.assertFalse(proof(dotted((0,L))))
+        self.assertFalse(proof(good,475,486))
+        two=good.copy();two=np.minimum(two,dotted(y=482))
+        self.assertFalse(proof(two))
+        # A pale rule does not allow the active numeric band to be edited.
+        self.assertTrue(np.array_equal(good,dotted()))
+
+
 def _glyph(char):
     if char in '0123456789':return _DIGITS[int(char)]
     if char=='-':return _DASH
