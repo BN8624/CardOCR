@@ -399,6 +399,108 @@ def _recover_faint_missing(tab,ys,cols,cells,keys=('merchant','principal')):
     return cells
 
 
+def _principal_retry_candidate(cell):
+    """Allow a missing digit in malformed grouping, never a valid conflict."""
+    import math
+    first,second=cell[0],cell[2]
+    if not first or not second or not all(math.isfinite(q) and 0<=q<=1 for q in (cell[1],cell[3])) or cell[3]<.73:
+        return None
+    v=amount(second)
+    if v is None or _pair_matches(cell,amount):return None
+    a=amount(first)
+    if a is not None:return v if a==v else None
+    # A primary groups digits incorrectly when a single glyph is missed.
+    # Do not strip other characters/signs or repair a valid different number.
+    t=tight(first)
+    if not re.fullmatch(r'[0-9]{1,3}(?:,[0-9]{1,3})+',t) or v<=0:return None
+    digits=t.replace(',',''); full=str(v)
+    if len(full)!=len(digits)+1 or not any(full[:i]+full[i+1:]==digits for i in range(len(full))):return None
+    return v
+
+
+def _recover_principal_native(doc,p,tab,y,col,cell,neighbors,reader=None):
+    """Only independent full source cells; no arithmetic inference.
+
+    Exact 300dpi render binding, native re-render, all raw ink retained;
+    an explicit numeric disagreement, edge ink or sign ambiguity vetoes.
+    """
+    candidate=_principal_retry_candidate(cell)
+    if candidate is None or tab.img is None:return None
+    angle=getattr(tab,'deskew_angle',0)
+    bound=_bound_original_render(tab) if angle else None
+    if angle and bound is None:return None
+    original=bound[0] if bound else tab.img
+    source=doc.get('_source_pdf_bytes') or doc.get('_source_pdf')
+    if not source or doc.get('dpi')!=300:return None
+    if any(abs(y-n)<=.013 for n in neighbors if n!=y):return None
+    lo,hi=col;dy=.0065
+    cv,np=tab.cv,tab.np
+    try:
+        import pypdfium2 as pdf
+        if not hasattr(tab,'_sh_native_amount_image'):
+            with pdf.PdfDocument(source) as pd:
+                if len(pd)!=len(doc['pages']):return None
+                pg=pd[p['page']-1]
+                try:
+                    if pg.get_rotation()!=0:return None
+                    import math
+                    pw,ph=pg.get_size()
+                    if math.ceil(pw*600/72)*math.ceil(ph*600/72)>35_000_000:return None
+                    bit=pg.render(scale=300/72)
+                    try:base=np.asarray(bit.to_pil().convert('RGB')).copy()
+                    finally:bit.close()
+                    raw_path=getattr(tab,'_sh_source_image_path',None)
+                    if not raw_path:return None
+                    packed=np.fromfile(raw_path,dtype=np.uint8)
+                    cached=cv.imdecode(packed,cv.IMREAD_COLOR)
+                    gray=cv.imdecode(packed,cv.IMREAD_GRAYSCALE)
+                    if cached is None or not np.array_equal(base,cv.cvtColor(cached,cv.COLOR_BGR2RGB)) or not np.array_equal(gray,original):return None
+                    bit=pg.render(scale=600/72)
+                    try:tab._sh_native_amount_image=cv.cvtColor(np.asarray(bit.to_pil().convert('RGB')),cv.COLOR_RGB2GRAY)
+                    finally:bit.close()
+                finally:pg.close()
+        native=tab._sh_native_amount_image
+        from hyundai_compact_money import sign_proof
+        images=[]
+        for im in (original,native):
+            h,w=im.shape
+            if bound:
+                corners=np.array([[lo*tab.w,(y-dy)*tab.h,1],[hi*tab.w,(y-dy)*tab.h,1],
+                                  [lo*tab.w,(y+dy)*tab.h,1],[hi*tab.w,(y+dy)*tab.h,1]])@bound[1].T
+                c=int(np.floor(corners[:,0].min()*w/tab.w))-1;d=int(np.ceil(corners[:,0].max()*w/tab.w))+1
+                a=int(np.floor(corners[:,1].min()*h/tab.h))-1;b=int(np.ceil(corners[:,1].max()*h/tab.h))+1
+            else:a,b,c,d=int((y-dy)*h),int((y+dy)*h),int(lo*w),int(hi*w)
+            if not (0<=a<b<=h and 0<=c<d<=w):return None
+            raw=im[a:b,c:d]
+            ink=raw<245
+            if not ink.any() or any((ink[0].any(),ink[-1].any(),ink[:,0].any(),ink[:,-1].any())):return None
+            if not sign_proof(raw,'-' if candidate<0 else '+'):return None
+            yy,xx=np.where(ink)
+            # No removal of marks; trim outer blank pixels only.
+            crop=raw[yy.min():yy.max()+1,xx.min():xx.max()+1]
+            if crop.shape[0]<4:return None
+            for pad in (max(4,round(crop.shape[0]*.14)),max(6,round(crop.shape[0]*.20)),max(8,round(crop.shape[0]*.32))):
+                view=cv.copyMakeBorder(crop,pad,pad,pad,pad,cv.BORDER_CONSTANT,value=255)
+                images.append(cv.cvtColor(view,cv.COLOR_GRAY2BGR))
+        if reader is None:
+            import card_table
+            from ocr_worker import recognize_crops
+            if card_table._ocr is None:return None
+            reads=recognize_crops(card_table._ocr,images)
+        else:reads=reader(images)
+        import math
+        if len(reads)!=6:return None
+        # Strong agreement from each distinct raster, and no valid competing read.
+        if any(amount(t) is not None and amount(t)!=candidate and math.isfinite(q) and q>=.73 for t,q in reads):return None
+        proof=[]
+        for group in (reads[:3],reads[3:]):
+            strong=[(t,q) for t,q in group if amount(t)==candidate and math.isfinite(q) and .9<=q<=1]
+            if not strong:return None
+            t,q=max(strong,key=lambda x:x[1]);proof.extend([t,float(q)])
+        return proof
+    except (OSError,ValueError,TypeError,IndexError,cv.error):return None
+
+
 def _subtotal_source(tab,cols,y):
     label,score=source_val(tab.ts,y,*cols['merchant'],.0065)
     label=tight(label)
@@ -563,6 +665,10 @@ def parse(doc):
                                and _verified_raw_cell_blank(tab,y,cols['date'],c['date']))
             native_blank=bool(visible_blank and native_date_blank_verified(doc,p,tab,y,cols['date']))
             financial_errors=len(r['errors'])
+            retry=_recover_principal_native(doc,p,tab,y,cols['principal'],c['principal'],row_positions)
+            if retry is not None:
+                c['principal']=retry
+                error(r,label+' '+ '\uc6d0\ubcf8 \uc6d0\uae08 \uc7ac\ud310\ub3c5 \uac80\ud1a0 \필\uc694')
             principal=field(r,c['principal'],loc+' 원금',required=True)
             fee=field(r,c['fee'],loc+' 수수료');adj=field(r,c['adj'],loc+' 혜택 금액')
             remaining=field(r,c['remaining'],loc+' 잔액')

@@ -82,6 +82,27 @@ def rectified(im):
     groups=[('normal',r) for r in delim(b,c,ns[0])]+[('normal_total',(c,d))]+[('inst',r) for r in delim(d,e,ns[1])]+[('inst_total',(e,f)),('total',(f,g))]
     return full,box,a,b,groups,slope
 
+def printed_horizontal_rule(full, bounds, y, h):
+    """Witness a thin row rule across both neighboring columns, not a glyph.
+
+    Coordinates are in the unmodified rectified source. No pixels are erased.
+    A stroke touching the cell edge remains a veto unless this independent
+    cross-column geometry proves the component is confined to the row rule.
+    """
+    left,top,right,bottom=bounds
+    ch,cw=bottom-top,right-left
+    if h>2 or not (y<2 or y+h>ch-2):return False
+    margin=max(12,round(cw*.5))
+    if left<margin or right+margin>full.shape[1]:return False
+    for yy in range(top+y,top+y+h):
+        row=full[yy]
+        a=row[left-margin:left];b=row[left:right];c=row[right:right+margin]
+        if (len(a)==margin and len(c)==margin
+                and (a<245).mean()>=.75 and (b<245).mean()>=.80
+                and (c<245).mean()>=.75):
+            return True
+    return False
+
 def extract(page, engine):
     import cv2,numpy as np
     from ocr_worker import recognize_crops
@@ -183,7 +204,8 @@ def extract(page, engine):
             _,_,stats,_=cv2.connectedComponentsWithStats((cell<245).astype('uint8'),8)
             source_boundary=any((x==0 or x+w==cell.shape[1]) and
                                 a>=max(3,round(.8*scale*scale)) and
-                                max(w,h)>=max(3,round(2*scale))
+                                max(w,h)>=max(3,round(2*scale)) and
+                                not printed_horizontal_rule(full,(left,y0,right,y1),y,h)
                                 for x,y,w,h,a in stats[1:])
             pad=max(2,round(scale))
             xlo=max(0,int(xs.min())-pad);xhi=min(cell.shape[1],int(xs.max())+pad+1)
