@@ -1,0 +1,312 @@
+"""Synthetic GUI, real Rust XLSX, no OCR model/network guard bypass.
+
+UI tests replace only the CLI process call with synthetic parsed JSON going
+through the actual unchanged Rust executable. Windows runs the native HWND
+WM_DROPFILES path; Linux CI tests the same queued callback and chooser.
+"""
+import gc
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import unittest
+from unittest.mock import patch
+import zipfile
+import xml.etree.ElementTree as ET
+
+import drop_app as app
+from test_audit7_core_entry import CORE, fixture
+from test_audit6_core_entry import cells
+
+HEADERS = [
+    "카드사", "카드번호(마스킹)", "이용일", "가맹점명", "승인번호", "이용금액",
+    "취소 여부", "할부개월", "적요", "청구월", "할부회차", "당월 결제원금",
+    "당월 수수료", "당월 결제금액", "결제 후 잔액", "혜택 구분", "혜택금액",
+    "외화 통화", "외화 이용금액", "적립포인트", "거래 구분",
+]
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+def actual_core_adapter(args, notify, *, bad=False):
+    """A real core invocation; only the OCR input is a synthetic JSON fixture."""
+    assert CORE.is_file(), "Build the current Rust core first"
+    assert args == app.conversion_args(Path(args[2]), Path(args[3]))
+    assert Path(args[1]).name == "convert.py" and args[4:] == ["--issuer", "auto", "--review"]
+    out = Path(args[3])
+    data = fixture("NH")
+    # Main's optional month and physical evidence gates remain authoritative.
+    data["rows"][0].pop("printed_statement_month")
+    data["rows"][0].pop("statement_month")
+    data["rows"][0].pop("statement_month_basis")
+    if bad:
+        data["checks"][0]["expected"] += 1
+        data["rows"][0]["field_issues"] = {"fee": ["Synthetic unreadable fee"]}
+        data["rows"][0]["fee"] = None
+        data["rows"][0]["billed_amount"] = None
+    p = out.parent / "synthetic.json"
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    notify("1/1")
+    proc = subprocess.run([str(CORE), str(p), str(out), "--review"], capture_output=True,
+                          encoding="utf-8", timeout=30)
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def workbook_sheets(path):
+    with zipfile.ZipFile(path) as z:
+        return [s.attrib["name"] for s in ET.fromstring(z.read("xl/workbook.xml")).findall("m:sheets/m:sheet", NS)]
+
+
+def assert_schema(test, path, review=False):
+    values = cells(path)
+    test.assertEqual([values[f"{chr(65+i)}1"][0] for i in range(21)], HEADERS)
+    test.assertIsNone(values.get("J2", (None,))[0])
+    test.assertEqual(values["F2"][0], "1000")
+    test.assertIn("검토필요" if review else "거래내역", workbook_sheets(path))
+    if review:
+        test.assertIsNone(values.get("M2", (None,))[0])
+        test.assertIsNone(values.get("N2", (None,))[0])
+    else:
+        test.assertEqual(values["L2"][0], "1000")
+        test.assertEqual(values["M2"][0], "0")
+        test.assertEqual(values["N2"][0], "1000")
+    return values
+
+
+def native_drop(ui, paths, *, zone=True):
+    if sys.platform != "win32":
+        # CI uses a documented callback-level synthetic event, not a claim
+        # to have run Windows native drop.
+        assert ui.drop is None
+        ui.on_native_drop(tuple(map(str, paths)))
+        return
+    import ctypes as C
+    from ctypes import wintypes as W
+    from win_file_drop import Ancestor
+    assert ui.drop is not None, "Native Windows hook must be installed"
+    K = C.WinDLL("kernel32", use_last_error=True)
+    U = C.WinDLL("user32", use_last_error=True)
+    K.GlobalAlloc.argtypes = [W.UINT, C.c_size_t]
+    K.GlobalAlloc.restype = W.HANDLE
+    K.GlobalLock.argtypes = [W.HANDLE]
+    K.GlobalLock.restype = C.c_void_p
+    K.GlobalUnlock.argtypes = [W.HANDLE]
+    K.GlobalFree.argtypes = [W.HANDLE]
+    U.SendMessageW.argtypes = [W.HWND, W.UINT, C.c_size_t, C.c_ssize_t]
+    U.SendMessageW.restype = C.c_ssize_t
+    payload = struct.pack("<IiiII", 20, 0, 0, 0, 1) + ("\0".join(map(str, paths)) + "\0\0").encode("utf-16-le")
+    h = K.GlobalAlloc(0x0002 | 0x0040, len(payload))
+    assert h
+    address = K.GlobalLock(h)
+    if not address:
+        K.GlobalFree(h)
+        raise AssertionError("HDROP buffer lock failed")
+    C.memmove(address, payload, len(payload))
+    K.GlobalUnlock(h)
+    hwnd = int(ui.zone.winfo_id()) if zone else int(Ancestor(ui.root.winfo_id(), 2))
+    assert hwnd and any(hook[0] == hwnd for hook in ui.drop.hooks)
+    # WM_DROPFILES must be sent to an app-owned HWND. DragFinish owns h.
+    U.SendMessageW(hwnd, 0x233, h, 0)
+
+
+def pump(root, condition, timeout=15):
+    until = time.monotonic() + timeout
+    while not condition():
+        root.update()
+        if time.monotonic() >= until:
+            raise AssertionError("UI timed out")
+        time.sleep(.01)
+
+
+class DropTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name).resolve()
+        self.pdf = self.dir / "가상 시험.pdf"
+        shutil.copyfile(app.BASE / "synthetic" / "synthetic_ok.pdf", self.pdf)
+        self.original = self.pdf.read_bytes()
+
+    def tearDown(self):
+        self.assertEqual(self.pdf.read_bytes(), self.original)
+        self.assertFalse(list(self.dir.glob(".cardocr-*")))
+        self.tmp.cleanup()
+
+    def test_real_core_full_output_and_review_no_clobber(self):
+        normal = self.dir / (self.pdf.stem + "_변환.xlsx")
+        review = app.expected_review(normal)
+        normal.write_bytes(b"existing-normal")
+        review.write_bytes(b"existing-review")
+        with patch.object(app, "run_cli", side_effect=actual_core_adapter):
+            good = app.convert_selected(self.pdf)
+        self.assertEqual(good[0].name, self.pdf.stem + "_변환 (2).xlsx")
+        self.assertFalse(good[1])
+        assert_schema(self, good[0])
+        with patch.object(app, "run_cli", side_effect=lambda a,n: actual_core_adapter(a,n,bad=True)):
+            bad = app.convert_selected(self.pdf)
+        self.assertTrue(bad[1])
+        self.assertEqual(bad[0].name, self.pdf.stem + "_변환 (3)_검토필요.xlsx")
+        assert_schema(self, bad[0], True)
+        self.assertEqual(normal.read_bytes(), b"existing-normal")
+        self.assertEqual(review.read_bytes(), b"existing-review")
+        self.assertFalse((self.dir / (self.pdf.stem + "_변환 (3).xlsx")).exists())
+
+    def test_separate_output_folder_and_review_name_reservation(self):
+        dest = self.dir / "out"
+        dest.mkdir()
+        old = dest / (self.pdf.stem + "_변환_검토필요.xlsx")
+        old.write_bytes(b"reserved")
+        with patch.object(app, "run_cli", side_effect=actual_core_adapter):
+            result = app.convert_selected(self.pdf, folder=dest)
+        self.assertEqual(result[0].parent, dest)
+        self.assertEqual(result[0].name, self.pdf.stem + "_변환 (2).xlsx")
+        self.assertEqual(old.read_bytes(), b"reserved")
+        self.assertFalse(list(self.dir.glob("*.xlsx")))
+
+    def test_unexpected_result_path_or_status_never_published(self):
+        def dishonest(a, n):
+            rc, summary = actual_core_adapter(a, n)
+            summary["output"] = str(Path(a[3]).parent / ".." / "other.xlsx")
+            return rc, summary
+        with patch.object(app, "run_cli", side_effect=dishonest):
+            with self.assertRaises(ValueError):
+                app.convert_selected(self.pdf)
+        def mixed(a,n):
+            rc, summary = actual_core_adapter(a,n,bad=True)
+            return 0, summary
+        with patch.object(app, "run_cli", side_effect=mixed):
+            with self.assertRaises(ValueError):
+                app.convert_selected(self.pdf)
+        self.assertFalse(list(self.dir.glob("*.xlsx")))
+
+    def test_atomic_collision_race_never_replaces(self):
+        stage = self.dir / "stage.xlsx"
+        stage.write_bytes(b"generated")
+        which = "rename" if sys.platform == "win32" else "link"
+        real = getattr(os, which)
+        created = []
+        def competitor(src, dst):
+            if not created:
+                Path(dst).write_bytes(b"other-process")
+                created.append(Path(dst))
+            return real(src, dst)
+        with patch.object(app.os, which, side_effect=competitor):
+            output = app.publish_unique(stage, self.pdf, self.dir, False)
+        self.assertEqual(created[0].read_bytes(), b"other-process")
+        self.assertEqual(output.read_bytes(), b"generated")
+        self.assertTrue(output.name.endswith("(2).xlsx"))
+
+    def test_bad_paths_no_cli(self):
+        nonpdf = self.dir / "wrong.txt"
+        nonpdf.write_text("synthetic", encoding="utf-8")
+        pdf_dir = self.dir / "folder.pdf"
+        pdf_dir.mkdir()
+        child = self.dir / "child"
+        child.mkdir()
+        with patch.object(app, "run_cli") as runner:
+            for path in (nonpdf, pdf_dir, self.dir / "missing.pdf",
+                         child / ".." / self.pdf.name, Path("relative.pdf")):
+                with self.subTest(path=path.name), self.assertRaises((ValueError,OSError)):
+                    app.convert_selected(path)
+            runner.assert_not_called()
+        self.assertFalse(list(self.dir.glob("*.xlsx")))
+
+    def test_chooser_native_drop_shared_start_busy_and_invalid(self):
+        root = tk.Tk()
+        root.withdraw()
+        ui = None
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        second = self.dir / "두번째.pdf"
+        shutil.copyfile(self.pdf, second)
+        second_original = second.read_bytes()
+        def core_adapter(args, notify):
+            calls.append(args)
+            if len(calls) == 1:
+                entered.set()
+                if not release.wait(10):
+                    raise RuntimeError("test worker timed out")
+            return actual_core_adapter(args,notify,bad=len(calls)==2)
+        try:
+            ui = app.DropApp(root)
+            with patch.object(app,"run_cli",side_effect=core_adapter), patch.object(
+                app.filedialog,"askopenfilename",return_value=str(self.pdf)) as chooser:
+                # One click starts a conversion directly; no start/confirm button.
+                ui.choose()
+                pump(root, entered.is_set)
+                self.assertTrue(ui.running)
+                ui.choose()
+                chooser.assert_called_once()
+                native_drop(ui,[second])
+                native_drop(ui,[second, self.pdf],zone=False)
+                self.assertFalse(ui.submit((second,)))
+                self.assertEqual(len(calls),1)
+                release.set()
+                pump(root,lambda:not ui.running)
+                self.assertEqual(len(calls),1)
+                first_output=ui.last
+                assert_schema(self,first_output)
+                self.assertEqual(str(ui.open_button["state"]),"normal")
+                # Invalid/multi drop: no conversion and no stale queued actions.
+                native_drop(ui,[self.pdf,second],zone=False)
+                pump(root,lambda:not ui.drop_pending)
+                self.assertEqual(len(calls),1)
+                native_drop(ui,[self.dir/"wrong.txt"])
+                pump(root,lambda:not ui.drop_pending)
+                self.assertEqual(len(calls),1)
+                # Two pending native messages produce just one worker.
+                native_drop(ui,[self.pdf],zone=False)
+                native_drop(ui,[second])
+                pump(root,lambda:not ui.drop_pending and not ui.running)
+                self.assertEqual(len(calls),2)
+                self.assertEqual(calls[0][0:3],calls[1][0:3])
+                self.assertEqual(calls[0][4:],calls[1][4:])
+                self.assertTrue(ui.last.name.endswith("_검토필요.xlsx"))
+                self.assertIn("검토필요",ui.status.get())
+                assert_schema(self,ui.last,True)
+                self.assertTrue(first_output.is_file())
+                self.assertEqual(second.read_bytes(),second_original)
+        finally:
+            release.set()
+            if ui:
+                pump(root,lambda:not ui.running and not ui.drop_pending)
+                ui.close()
+            else:
+                root.destroy()
+            # Release the test-only, destroyed Tcl interpreter on its owner
+            # thread before another synthetic worker is started.
+            del ui, root
+            gc.collect()
+
+    def test_worker_failure_is_not_success(self):
+        root = tk.Tk()
+        root.withdraw()
+        ui = None
+        try:
+            ui = app.DropApp(root)
+            with patch.object(app,"run_cli",return_value=(1,{"errors":["Synthetic gate blocked"],"output":None})):
+                native_drop(ui,[self.pdf])
+                pump(root,lambda:not ui.drop_pending and not ui.running)
+                self.assertIn("Synthetic gate blocked",ui.status.get())
+                self.assertIsNone(ui.last)
+                self.assertEqual(str(ui.open_button["state"]),"disabled")
+                self.assertFalse(list(self.dir.glob("*.xlsx")))
+        finally:
+            if ui:
+                ui.close()
+            else:
+                root.destroy()
+            # Release the test-only, destroyed Tcl interpreter on its owner
+            # thread before another synthetic worker is started.
+            del ui, root
+            gc.collect()
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

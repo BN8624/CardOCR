@@ -40,7 +40,7 @@ if exist "%OUT%\synthetic_missing_billing_month.xlsx" goto :fail
 if not "%ERRORLEVEL%"=="2" goto :fail
 if exist "%OUT%\synthetic_missing_billing_month.xlsx" goto :fail
 echo Synthetic CLI normal output, mismatch blocking, review workbook and undated-fee policy passed. Starting GUI. No real PDFs allowed.
-"%APP%\.venv\Scripts\python.exe" "%APP%\src\app.py"
+"%APP%\.venv\Scripts\python.exe" "%APP%\src\drop_app.py" --output-dir "%OUT%"
 exit /b %errorlevel%
 :fail
 echo Setup or synthetic acceptance failed. No real document conversion is permitted.
