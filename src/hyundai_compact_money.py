@@ -382,7 +382,7 @@ def _peripheral_region(image,top,bottom,L,R,text_height):
     return peripheral_blank(remainder,text_height)
 
 
-def _amount_band(image,T,B,L,R,x0,x1,y):
+def _amount_band(image,T,B,L,R,x0,x1,y,diagnostic=None):
     """Unique raw digit-height text band anchored by the source row.
     Use a projection for band location only; all pixels in that band remain
     intact. A distinct horizontal line cannot become part of a digit."""
@@ -396,16 +396,55 @@ def _amount_band(image,T,B,L,R,x0,x1,y):
     active=cv2.morphologyEx(active,cv2.MORPH_CLOSE,np.ones((max(2,round(h*.0006)),1),np.uint8)).ravel()
     spans=np.flatnonzero(np.diff(np.r_[0,active,0])).reshape(-1,2)
     bands=[(int(a)+T,int(b)+T) for a,b in spans if max(4,h*.0025)<=b-a<=h*.018]
-    if len(bands)!=1:return None
+    if len(bands)!=1:
+        if len(bands)>1 and diagnostic is not None:diagnostic['status']='source_conflict'
+        return None
     a,b=bands[0];height=b-a
     if abs((a+b)/(2*h)-y)>_TOL:return None
     margin=max(3,round(height*.12));at=max(T,a-margin);ab=min(B,b+margin)
     if at>=ab:return None
-    if not _peripheral_region(image,T,at,L,R,height) or not _peripheral_region(image,ab,B,L,R,height):return None
+    for lo,hi in ((T,at),(ab,B)):
+        if _peripheral_region(image,lo,hi,L,R,height):continue
+        if diagnostic is not None and hi>lo:
+            # A detached digit-height source component outside the proven
+            # glyph band is contradictory geometry, not an ordinary unclear
+            # row-rule fringe. Do not preserve an incomplete amount scope
+            # by silently treating that other ink as whitespace.
+            z=image[lo:hi,L:R];parts=cv2.connectedComponentsWithStats((z<235).astype('uint8'),8)[2][1:]
+            if any(p[2]>=2 and p[3]>=max(4,round(height*.40)) for p in parts):diagnostic['status']='source_conflict'
+        return None
     return at,ab,height
 
 
-def crop_box(image,tokens,y,col,neighbors):
+def _grand_faint_uncertainty(raw,ax,bx,yt,yb,text_height):
+    """Classify only an inconclusive grand-control margin, not a number.
+    Compact near-white specks entirely above/below the digit/possible sign
+    centre do not constitute a contradictory printed digit. Keep the grand
+    amount UNVERIFIED; this witness can preserve an independently complete
+    purchase subtotal scope, never approve the grand value itself."""
+    import cv2,numpy as np
+    if yb<=yt or text_height<4:return False
+    centre_lo=yt+(yb-yt)*.34;centre_hi=yt+(yb-yt)*.66
+    max_dim=max(2,round(text_height*.15));max_area=max(4,round(text_height**2*.018))
+    uncertain=False
+    for z in (raw[:,:ax],raw[:,bx:]):
+        if not z.size or micro_blank(z):continue
+        uncertain=True
+        if (z<228).any():return False
+        stats=cv2.connectedComponentsWithStats((z<245).astype('uint8'),8)[2][1:]
+        if not len(stats):return False
+        for x,y,w,h,a in stats:
+            if w>max_dim or h>max_dim or a>max_area:return False
+            if not(y+h<=centre_lo or y>=centre_hi):return False
+        # A cloud of faint fragments can still be a digit-height stroke.
+        # A separate upper/lower fringe may occupy only a sub-glyph band.
+        for side in (0,1):
+            g=[q for q in stats if (q[1]+q[3]<=centre_lo)==(side==0)]
+            if g and max(q[1]+q[3] for q in g)-min(q[1] for q in g)>max(3,round(text_height*.30)):return False
+    return uncertain
+
+
+def crop_box(image,tokens,y,col,neighbors,*,diagnostic=None,grand_diagnostic=None):
     """Cell ROI with complete raw ink ownership by one primary OCR token.
     No stroke, separator, punctuation or sign is erased to force agreement.
     """
@@ -422,7 +461,7 @@ def crop_box(image,tokens,y,col,neighbors):
     a,b,c,d=(owner['x0']*w,owner['y0']*h,owner['x1']*w,owner['y1']*h)
     if not(L<=a<c<=R and b<d and T<d and b<B):return None
     x0,x1=max(L,math.floor(a)),min(R,math.ceil(c))
-    band=_amount_band(image,T,B,L,R,x0,x1,y)
+    band=_amount_band(image,T,B,L,R,x0,x1,y,diagnostic)
     if band is None:return None
     at,ab,hh=band
     # A detector can pad into empty row-dividing space, but a glyph cannot
@@ -437,7 +476,9 @@ def crop_box(image,tokens,y,col,neighbors):
         if t is owner:continue
         x0,x1=round(t['x0']*w),round(t['x1']*w);y0,y1=round(t['y0']*h),round(t['y1']*h)
         il,ir,it,ib=max(L,x0),min(R,x1),max(at,y0),min(ab,y1)
-        if il<ir and it<ib and (image[it:ib,il:ir]<235).any():return None
+        if il<ir and it<ib and (image[it:ib,il:ir]<235).any():
+            if diagnostic is not None:diagnostic['status']='source_conflict'
+            return None
     # Preserve the whole original header cell horizontally; inspect the
     # row-exterior vertical space separately instead of treating scan dots
     # at a midpoint as part of a digit. Never trim actual number-height ink.
@@ -446,9 +487,28 @@ def crop_box(image,tokens,y,col,neighbors):
     if not len(xx):return None
     xl,xr,yt,yb=int(xx.min()),int(xx.max()+1),int(yy.min()),int(yy.max()+1)
     if min(xl,R-L-xr)<2 or min(yt,ab-at-yb)<1:return None
-    if xl+L<a-margin or xr+L>c+margin or yt+at<b-margin or yb+at>d+margin:return None
+    if xl+L<a-margin or xr+L>c+margin or yt+at<b-margin or yb+at>d+margin:
+        # Strong original ink beyond the sole token envelope cannot become
+        # an ignored alternative digit/sign for a partially saved scope.
+        if diagnostic is not None:diagnostic['status']='source_conflict'
+        return None
     ax,bx=max(0,math.floor(a-L-margin)),min(raw.shape[1],math.ceil(c-L+margin))
-    if any(not micro_blank(v) for v in (raw[:,:ax],raw[:,bx:]) if v.size):return None
+    if any(not micro_blank(q) for q in (raw[:,:ax],raw[:,bx:]) if q.size):
+        if grand_diagnostic is not None and _grand_faint_uncertainty(raw,ax,bx,yt,yb,hh):
+            # No numeric value is approved from this crop. Record only the
+            # absence of contradictory digit/sign-height geometry so an
+            # independently verified purchase subtotal may be retained.
+            grand_diagnostic['status']='faint_margin_inconclusive'
+        elif diagnostic is not None:
+            # A substantial outer stroke or possible digit-height/faint
+            # sign is contradictory source geometry, unlike tiny scanner
+            # specks. The affected cell still remains unconfirmed either way.
+            for z in (raw[:,:ax],raw[:,bx:]):
+                if z.size and (z<205).any():diagnostic['status']='source_conflict'
+                if z.size:
+                    parts=cv2.connectedComponentsWithStats((z<245).astype('uint8'),8)[2][1:]
+                    if any(p[2]>max(3,round(hh*.28)) or p[3]>max(3,round(hh*.28)) for p in parts):diagnostic['status']='source_conflict'
+        return None
     # Keep all faint marks in the active cell. A leading minus or omitted
     # digit in whole header lane must remain visible or veto the crop.
     yy,xx=np.where(raw<245)
@@ -456,7 +516,9 @@ def crop_box(image,tokens,y,col,neighbors):
     pad=max(2,round(h*.0007))
     cropped=raw[max(0,int(yy.min())-pad):min(raw.shape[0],int(yy.max()+1)+pad),
                 max(0,int(xx.min())-pad):min(raw.shape[1],int(xx.max()+1)+pad)].copy()
-    if np.count_nonzero(cropped<245)!=len(xx) or not sign_proof(cropped,v[1]):return None
+    if np.count_nonzero(cropped<245)!=len(xx) or not sign_proof(cropped,v[1]):
+        if diagnostic is not None:diagnostic['status']='source_conflict'
+        return None
     return v,cv2.cvtColor(cropped,cv2.COLOR_GRAY2BGR)
 
 def sign_proof(raw,sign):
@@ -481,15 +543,19 @@ def sign_proof(raw,sign):
         minus.append(dash)
     return sign!='-' or all(minus)
 
-def read_proofs(image,ts,requests,neighbors,reader=None):
+def read_proofs(image,ts,requests,neighbors,reader=None,audit=None):
     """Direct independent cell OCR. A lower-confidence primary or an
     inconclusive crop read needs corroboration from two original-pixel
     views. A confident contradictory numeric reading is never voted away."""
     import cv2,math
-    jobs=[];keys=[];h=image.shape[0]
+    jobs=[];keys=[];h=image.shape[0];audit={} if audit is None else audit
     for key,y,lane in requests:
-        proof=crop_box(image,ts,y,lane,neighbors)
-        if proof is None:continue
+        gd={} if key[0]=='grand' else None;diag={}
+        proof=crop_box(image,ts,y,lane,neighbors,diagnostic=diag,grand_diagnostic=gd)
+        if proof is None:
+            if gd and gd.get('status'):audit[key]=gd['status']
+            if diag.get('status'):audit[key]=diag['status']
+            continue
         val,im=proof;bounds=row_window(y,neighbors,h)
         if bounds is None:continue
         T,B=bounds;owners=[v for v in ts if lane[0]<=v['x']<lane[1] and T<=v['y']*h<B]
@@ -503,20 +569,20 @@ def read_proofs(image,ts,requests,neighbors,reader=None):
     def high(s,q):return type(q) in (int,float) and math.isfinite(q) and .90<=q<=1 and signed(s) is not None
     for i,((key,val,quality),(s,q)) in enumerate(zip(keys,reads)):
         got=signed(s);good=high(s,q) and got==val
-        if high(s,q) and got!=val:continue
-        if good and quality>=.85:accepted[key]=val[0];continue
+        if high(s,q) and got!=val:audit[key]='conflict';continue
+        if good and quality>=.85:accepted[key]=val[0];audit[key]='verified';continue
         # Same complete original cell, only whitespace and scale differ.
         # No threshold or stroke shape is edited, no value inferred from a
         # subtotal. The raw first view must not contradict the source.
         im=jobs[i];pad=cv2.copyMakeBorder(im,5,5,9,9,cv2.BORDER_CONSTANT,value=(255,255,255))
         scaled=cv2.resize(im,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
-        extra.extend([pad,scaled]);pending.append((key,val,good))
+        extra.extend([pad,scaled]);pending.append((key,val,good));audit[key]='crop_reread_inconclusive'
     again=_read_crops(extra,reader)
     if len(again)==len(extra):
         for (key,val,good),r1,r2 in zip(pending,again[::2],again[1::2]):
-            if any(high(s,q) and signed(s)!=val for s,q in (r1,r2)):continue
+            if any(high(s,q) and signed(s)!=val for s,q in (r1,r2)):audit[key]='conflict';continue
             n=int(good)+sum(high(s,q) and signed(s)==val for s,q in (r1,r2))
-            if n>=2:accepted[key]=val[0]
+            if n>=2:accepted[key]=val[0];audit[key]='verified'
     return accepted
 
 
@@ -536,6 +602,20 @@ def _count(ts,y,cols):
             vals.append(int(match[0]))
     if not has:return None,True
     return (vals[0],True) if len(vals)==1 else (None,False)
+
+def _primary_printed_control(ts,y,col,neighbors,h):
+    """Unique high-quality primary printed control candidate. Used solely
+    to detect contradictions; never a independently confirmed total."""
+    bounds=row_window(y,neighbors,h)
+    if bounds is None:return None
+    T,B=bounds;lo,hi=col
+    owners=[t for t in ts if lo<=t['x']<hi and T<=t['y']*h<B]
+    if len(owners)!=1:return None
+    q=owners[0]
+    if not(.90<=q['s']<=1 and lo<=q['x0']<q['x1']<=hi):return None
+    v=signed(q['t'])
+    return v[0] if v is not None else None
+
 
 def recover(pg,g,baseline,end,page_rows,result,reader=None):
     # Only use actual matching raster + header geometry. A token-only parse
@@ -633,7 +713,7 @@ def recover(pg,g,baseline,end,page_rows,result,reader=None):
         grand=grands[0];grand_count,ok=_count(ts,grand,cols)
         if not ok or grand_count!=len(all_purchase):return
         grand_key=('grand',no);requests.append((grand_key,grand,source_cols['billed_principal']))
-    proved=read_proofs(image,ts,requests,neighbors,reader)
+    audit={};proved=read_proofs(image,ts,requests,neighbors,reader,audit)
     accepted=[];accepted_amounts=[]
     for ordinal,ids,key,count,nonp in groups:
         expected=proved.get(key)
@@ -647,8 +727,55 @@ def recover(pg,g,baseline,end,page_rows,result,reader=None):
         actual=sum(proved[i,'billed_principal'] for i in ids)
         if actual!=expected:continue
         accepted.append((ordinal,ids,key,count));accepted_amounts.append(actual)
+    grand_verified=False;partial_direct=False
     if grand_key is not None:
-        if len(accepted)!=len(groups) or grand_key not in proved or sum(accepted_amounts)!=proved[grand_key]:return
+        if len(accepted)==len(groups):
+            total=sum(accepted_amounts)
+            if grand_key in proved:
+                if total!=proved[grand_key]:return
+                grand_verified=True
+            else:
+                if audit.get(grand_key) not in ('faint_margin_inconclusive','crop_reread_inconclusive'):return
+                primary=_primary_printed_control(ts,grand,source_cols['billed_principal'],neighbors,image.shape[0])
+                if primary is None or primary!=total:return
+        else:
+            # Explicit separate purchase/adjustment/grand partition is fully
+            # physically identified above. When individual cells are source-
+            # proven but the printed subtotal is not independently complete,
+            # keep ONLY those direct cells in REVIEW, not a successful amount
+            # scope. A primary printed subtotal/grand may veto, never certify.
+            # Any explicit numeric/sign/source conflict on a principal or
+            # printed control rejects this partial preservation wholesale.
+            if sorted(all_purchase+excluded)!=list(range(len(page_rows))):return
+            if audit.get(grand_key) in ('conflict','source_conflict'):return
+            primary_total=0
+            for ordinal,ids,key,count,nonp in groups:
+                if audit.get(key) in ('conflict','source_conflict'):return
+                if any(audit.get((i,'billed_principal')) in ('conflict','source_conflict') for i in ids):return
+                values=[page_rows[i].get('billed_principal') for i in ids]
+                if any(type(v) is not int for v in values):return
+                subtotal=sum(values)
+                printed=_primary_printed_control(ts,marks[ordinal-1],source_cols['billed_principal'],neighbors,image.shape[0])
+                if printed is None or printed!=subtotal or key in proved and proved[key]!=subtotal:return
+                primary_total+=subtotal
+            primary_grand=_primary_printed_control(ts,grand,source_cols['billed_principal'],neighbors,image.shape[0])
+            if primary_grand is None or primary_grand!=primary_total or grand_key in proved and proved[grand_key]!=primary_total:return
+            # Valid independent direct cells remain useful even while their
+            # aggregate scope is unverified. No scope ID or passed monetary
+            # check is manufactured for an incomplete group.
+            completed={ordinal for ordinal,_,_,_ in accepted}
+            for ordinal,ids,key,count,nonp in groups:
+                if ordinal in completed:continue
+                for i in ids:
+                    row=page_rows[i]
+                    for k in _FIELDS:
+                        if (i,k) in proved and row.get(k)==proved[i,k] and row.get('field_issues',{}).get(k)==[_DIAGNOSTIC]:
+                            row['field_issues'].pop(k,None)
+                            if k not in row.setdefault('confirmed_fields',[]):row['confirmed_fields'].append(k)
+                result['checks'].append(dict(name=f'{no}쪽 {ordinal} 구매 원금 소계 독립 검산 미완료',
+                                             expected=None,actual=None,ok=False,printed_control_verified=False))
+            result.setdefault('errors',[]).append(f'{no}쪽 구매 소계 원금 검산 미완료 — 독립 판독 셀만 검토용 보존')
+            partial_direct=True
     for (ordinal,ids,key,count),actual in zip(accepted,accepted_amounts):
         expected=proved[key]
         def proven(i,k):
@@ -669,4 +796,4 @@ def recover(pg,g,baseline,end,page_rows,result,reader=None):
 
 
     if grand_key is not None:
-        return dict(purchase_count=grand_count,purchase_principal=proved[grand_key],adjustment_count=len(excluded))
+        return dict(purchase_count=grand_count,purchase_principal=None if partial_direct else sum(accepted_amounts),adjustment_count=len(excluded),grand_amount_verified=grand_verified,partial_direct=partial_direct)

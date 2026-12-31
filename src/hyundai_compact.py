@@ -135,7 +135,15 @@ def parse(doc):
                 if len(c)==1:
                     check(r,f'{no}쪽 인쇄 구매 총건수',c[0],purchase_proof['purchase_count'])
                 else:error(r,f'{no}쪽 인쇄 구매 총건수 미확인')
-                check(r,f'{no}쪽 인쇄 구매 총결제원금',principal,purchase_proof['purchase_principal'])
+                if purchase_proof.get('grand_amount_verified',True):
+                    check(r,f'{no}쪽 인쇄 구매 총결제원금',principal,purchase_proof['purchase_principal'])
+                else:
+                    # Preserve only the separately verified purchase subtotal.
+                    # An inconclusive printed grand value never becomes a
+                    # passed check or a value inferred from the subtotal.
+                    r['checks'].append(dict(name=f'{no}쪽 인쇄 구매 총결제원금 독립 재판독 미확정',
+                                             expected=principal,actual=None,ok=False,printed_control_verified=False))
+                    error(r,f'{no}쪽 인쇄 구매 총합계 금액 미확정 — 구매 소계 범위만 확인')
             else:
                 if len(c)==1:
                     check(r,f'{no}쪽 인쇄 거래건수',c[0],len(page_rows),'rows',no)

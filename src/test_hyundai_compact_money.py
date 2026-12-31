@@ -5,7 +5,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 from hyundai_compact import parse,header
-from hyundai_compact_money import signed,sign_proof,micro_blank,lanes,_peripheral_region
+from hyundai_compact_money import signed,sign_proof,micro_blank,lanes,_peripheral_region,source_cell_lanes,_grand_faint_uncertainty
 from card_table import page_tokens
 from dispatch import parse_document
 
@@ -234,6 +234,99 @@ class CompactMoney(unittest.TestCase):
         # as a layout rule; original hidden symbol test still runs above.
         im=np.full_like(im,255);cv2.line(im,(430,47),(575,48),100,2)
         self.assertFalse(_peripheral_region(im,42,54,420,590,25))
+    def test_inconclusive_grand_retains_only_independently_verified_purchase_scope(self):
+        for outcome in ('inconclusive','conflict_first','conflict_retry','primary_mismatch'):
+            with self.subTest(outcome=outcome),tempfile.TemporaryDirectory() as td:
+                d=fixture(td);pg=d['pages'][0]
+                if outcome=='primary_mismatch':
+                    grand=next(t for t in pg['tokens'] if t['text']=='1100' and t['box'][1]>H*.26)
+                    grand['text']='1101'
+                first=[(v,.99) for v in ['1000','600','1000','600','-300','-100','1100']]
+                first.append(('1099',.99) if outcome=='conflict_first' else ('?',.60))
+                extra=[('1099',.99),('1100',.99)] if outcome=='conflict_retry' else [('?',.60),('?',.60)]
+                with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=[first,extra]):
+                    r=parse_document(d,'HYUNDAI')
+                confirmed=sum('billed_principal' in x.get('confirmed_fields',[]) for x in r['rows'])
+                self.assertEqual(confirmed,3 if outcome=='inconclusive' else 0)
+                self.assertTrue(r['errors']);self.assertEqual(len(r['rows']),4)
+                self.assertIsNone(r['rows'][1]['original_amount']);self.assertIsNone(r['rows'][1]['billed_principal'])
+                if outcome=='inconclusive':
+                    checks=[c for c in r['checks'] if '총결제원금' in c['name']]
+                    self.assertEqual(len(checks),1);self.assertFalse(checks[0]['ok']);self.assertIsNone(checks[0]['actual'])
+                    self.assertFalse(checks[0]['printed_control_verified'])
+                    self.assertEqual(sum(c.get('metric')=='billed_principal' and c['ok'] for c in r['checks']),1)
+    def test_grand_faint_fringe_is_inconclusive_not_a_verified_number(self):
+        # Source glyph row spans y=5..35. A few tiny light peripheral spots
+        # are not a printed centred minus or a digit-height fragment.
+        im=np.full((40,120),255,np.uint8);im[29:32,2:5]=236;im[30:32,110:112]=240
+        self.assertTrue(_grand_faint_uncertainty(im,20,100,5,35,30))
+        bad=im.copy();bad[12:26,4:7]=240
+        self.assertFalse(_grand_faint_uncertainty(bad,20,100,5,35,30))
+        bad=im.copy();bad[18:20,2:9]=238
+        self.assertFalse(_grand_faint_uncertainty(bad,20,100,5,35,30))
+        bad=im.copy();bad[28:31,2:5]=210
+        self.assertFalse(_grand_faint_uncertainty(bad,20,100,5,35,30))
+    def test_grand_compact_faint_outer_mark_preserves_purchase_but_not_grand(self):
+        for valid in (True,False):
+            with self.subTest(valid=valid),tempfile.TemporaryDirectory() as td:
+                d=fixture(td);pg=d['pages'][0];g=header(pg);ts=page_tokens(pg);all_y=[.13,.15,.17,.205,.235,.255,.275]
+                cols=source_cell_lanes(lanes(g),lanes(g,ts,all_y));k='billed_principal';L,R=[round(v*W) for v in cols[k]]
+                owner=next(v for v in ts if abs(v['y']-.275)<.002 and v['t']=='1100')
+                x=round(owner['x0']*W)-7;self.assertGreater(x,L+1)
+                im=cv2.imdecode(np.fromfile(pg['image_path'],dtype='uint8'),cv2.IMREAD_GRAYSCALE);y=round(.275*H)
+                if valid:im[y+5:y+7,x:x+2]=236
+                else:im[y-5:y+6,x:x+3]=240 # possible missing digit: never a harmless spot
+                cv2.imencode('.png',im)[1].tofile(pg['image_path'])
+                with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=read_mock(['1000','600','1000','600','-300','-100','1100'])):
+                    r=parse_document(d,'HYUNDAI')
+                self.assertEqual(sum('billed_principal' in q.get('confirmed_fields',[]) for q in r['rows']),3 if valid else 0)
+                if valid:self.assertTrue(any('총결제원금' in c['name'] and not c['ok'] for c in r['checks']))
+    def partial_scope_case(self,mode='clear'):
+        # Separate discount label and blank row, complete physical inventory,
+        # but one principal and both printed monetary rereads are inconclusive.
+        with tempfile.TemporaryDirectory() as td:
+            d=fixture(td);pg=d['pages'][0]
+            if mode in ('subtotal_mismatch','grand_mismatch'):
+                controls=[t for t in pg['tokens'] if t['text']=='1100']
+                controls[0 if mode=='subtotal_mismatch' else 1]['text']='1101'
+            first=[(t,.99) for t in ['1000','600','1000','600','-300','-100','1100','1100']]
+            first[3]=('601',.99) if mode=='principal_conflict' else ('?',.60)
+            first[6]=('?',.60);first[7]=('?',.60)
+            # Every inconclusive independent recrop stays inconclusive.
+            extra=[('?',.60)]*(4 if mode=='principal_conflict' else 6)
+            with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=[first,extra]):
+                return parse_document(d,'HYUNDAI')
+    def test_partial_direct_review_fields_need_complete_physical_scope_and_no_conflict(self):
+        r=self.partial_scope_case()
+        self.assertTrue(r['errors']);self.assertEqual(len(r['rows']),4)
+        self.assertEqual(sum('original_amount' in q.get('confirmed_fields',[]) for q in r['rows']),3)
+        self.assertEqual(sum('billed_principal' in q.get('confirmed_fields',[]) for q in r['rows']),2)
+        self.assertTrue(all('statement_scope' not in q for q in r['rows']))
+        self.assertFalse(any(c.get('metric')=='billed_principal' and c['ok'] for c in r['checks']))
+        self.assertTrue(all(c['actual'] is None for c in r['checks'] if '금액' in c['name'] or '원금' in c['name']))
+        self.assertIsNone(r['rows'][1]['original_amount']);self.assertIsNone(r['rows'][1]['billed_principal'])
+        for mode in ('subtotal_mismatch','grand_mismatch','principal_conflict'):
+            r=self.partial_scope_case(mode)
+            self.assertTrue(all('original_amount' in q['field_issues'] and 'billed_principal' in q['field_issues'] for q in r['rows']),mode)
+    def test_partial_direct_does_not_hide_explicit_principal_or_grand_source_stroke(self):
+        for field in ('principal','grand'):
+            with self.subTest(field=field),tempfile.TemporaryDirectory() as td:
+                d=fixture(td);pg=d['pages'][0];g=header(pg);ts=page_tokens(pg);all_y=[.13,.15,.17,.205,.235,.255,.275]
+                cols=source_cell_lanes(lanes(g),lanes(g,ts,all_y));L,R=[round(v*W) for v in cols['billed_principal']]
+                y=.13 if field=='principal' else .275;val='600' if field=='principal' else '1100'
+                owner=next(v for v in ts if abs(v['y']-y)<.002 and v['t']==val)
+                x=round(owner['x0']*W)-9;self.assertGreater(x,L+1)
+                img=cv2.imdecode(np.fromfile(pg['image_path'],dtype='uint8'),cv2.IMREAD_GRAYSCALE)
+                yy=round(y*H);img[yy-1:yy+2,x:x+7]=0 # actual detached, omitted stroke at sign height
+                cv2.imencode('.png',img)[1].tofile(pg['image_path'])
+                first=['1000','600','1000','600','-300','-100','1100','1100']
+                if field=='principal':del first[1]
+                else:del first[-1]
+                reads=[(t,.99) for t in first]
+                if field=='grand':reads[3]=('?',.60) # incomplete group cannot conceal conflicting grand ink
+                with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=[reads,[('?',.60),('?',.60)]]):
+                    r=parse_document(d,'HYUNDAI')
+                self.assertTrue(all('original_amount' in q['field_issues'] and 'billed_principal' in q['field_issues'] for q in r['rows']))
     def test_numeric_and_blank_guards(self):
         for x in ('12 34','O','-','1.23','1,00','12 000','− 10'):
             self.assertIsNone(signed(x),x)
@@ -261,6 +354,22 @@ class NativeCore(unittest.TestCase):
                 self.assertEqual([num(f'L{i}') for i in range(2,6)],['600',None,'600','-100'])
                 self.assertTrue(all(num(f'{col}{i}') is None for col in ('M','N') for i in range(2,6)))
             self.assertEqual(s['original_amount_total'],1700);self.assertEqual(s['billed_principal_total'],1100)
+    def test_partial_source_review_xlsx_preserves_only_independent_cells(self):
+        r=CompactMoney().partial_scope_case()
+        import zipfile,xml.etree.ElementTree as ET
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);source=d/'partial.json';out=d/'out.xlsx';source.write_text(json.dumps(r,ensure_ascii=False),encoding='utf8')
+            q=subprocess.run([os.environ['CARD_OCR_TEST_CORE'],str(source),str(out),'--review'],capture_output=True,encoding='utf8')
+            self.assertEqual(q.returncode,2);self.assertFalse(out.exists())
+            result=json.loads(q.stdout);self.assertTrue(result['review_saved'])
+            ns={'s':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+            with zipfile.ZipFile(Path(result['output'])) as z:
+                doc=ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
+                def num(k):
+                    c=doc.find(f".//s:c[@r='{k}']",ns);return c.findtext('s:v',None,ns) if c is not None else None
+                self.assertEqual([num(f'F{i}') for i in range(2,6)],['1000',None,'1000','-300'])
+                self.assertEqual([num(f'L{i}') for i in range(2,6)],['600',None,None,'-100'])
+            self.assertTrue(any(v.get('field')=='scope' for v in result.get('review_source_items',[])))
     def test_drop_worker_publishes_only_review_preserves_existing_files(self):
         import shutil
         import drop_app
