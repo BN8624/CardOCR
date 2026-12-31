@@ -6,14 +6,82 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Only the .NET interface type (not a name or a hard-coded index) identifies
+# loopback. IPv4 and IPv6 indexes are separate namespaces.
+_NETWORK_QUERY = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$net = @(Get-NetIPInterface -ErrorAction Stop)
+$all = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
+if ($net.Count -eq 0 -or $all.Count -eq 0) { throw 'Empty network inventory' }
+$loops = @(
+    foreach ($ifc in $all) {
+        if ($ifc.NetworkInterfaceType -ne [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+        $props = $ifc.GetIPProperties()
+        if ($ifc.Supports([System.Net.NetworkInformation.NetworkInterfaceComponent]::IPv4)) {
+            [pscustomobject]@{ family='IPv4'; index=$props.GetIPv4Properties().Index }
+        }
+        if ($ifc.Supports([System.Net.NetworkInformation.NetworkInterfaceComponent]::IPv6)) {
+            [pscustomobject]@{ family='IPv6'; index=$props.GetIPv6Properties().Index }
+        }
+    }
+)
+if ($loops.Count -eq 0) { throw 'No verified loopback index' }
+$rows = @(
+    foreach ($n in $net) {
+        [pscustomobject]@{ family=[string]$n.AddressFamily; index=$n.InterfaceIndex; state=[string]$n.ConnectionState }
+    }
+)
+[Console]::WriteLine(([pscustomobject]@{ interfaces=$rows; loopback=$loops } | ConvertTo-Json -Compress -Depth 4))
+"""
+
+def _disconnected_report(report):
+    """Fail closed on malformed/empty inventory, or any connected non-loopback."""
+    if type(report) is not dict or set(report) != {"interfaces", "loopback"}:
+        return False
+    rows, loops = report["interfaces"], report["loopback"]
+    if type(rows) is not list or type(loops) is not list or not rows or not loops:
+        return False
+
+    def key(obj, expected):
+        if type(obj) is not dict or set(obj) != expected:
+            return None
+        family, index = obj["family"], obj["index"]
+        if type(family) is not str or family not in ("IPv4", "IPv6"):
+            return None
+        if type(index) is not int or not 0 < index <= 0xffffffff:
+            return None
+        return family, index
+
+    trusted = set()
+    for item in loops:
+        k = key(item, {"family", "index"})
+        if k is None or k in trusted:
+            return False
+        trusted.add(k)
+    seen = set()
+    for item in rows:
+        k = key(item, {"family", "index", "state"})
+        if k is None or k in seen:
+            return False
+        seen.add(k)
+        state = item["state"]
+        if type(state) is not str or state not in ("Connected", "Disconnected"):
+            return False
+        if state == "Connected" and k not in trusted:
+            return False
+    # A .NET loopback index missing from the IP inventory is a conflicting
+    # snapshot, not proof of disconnection.
+    return trusted <= seen
+
 def assert_disconnected():
     if sys.platform!="win32":
         raise RuntimeError("Windows 오프라인 확인 전용입니다.")
     ps=Path(os.environ.get("SystemRoot",r"C:\Windows"))/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
-    cmd="$ErrorActionPreference='Stop'; $n=@(Get-NetIPInterface | Where-Object {$_.ConnectionState -eq 'Connected' -and $_.InterfaceIndex -ne 1}).Count; [Console]::WriteLine($n)"
     try:
-        result=subprocess.run([str(ps),"-NoProfile","-NonInteractive","-Command",cmd],capture_output=True,encoding="utf-8",errors="replace",timeout=20,creationflags=subprocess.CREATE_NO_WINDOW)
-        ok=result.returncode==0 and result.stdout.strip()=="0"
+        import json
+        result=subprocess.run([str(ps),"-NoProfile","-NonInteractive","-Command",_NETWORK_QUERY],capture_output=True,encoding="utf-8",errors="strict",timeout=20,creationflags=subprocess.CREATE_NO_WINDOW)
+        ok=result.returncode==0 and not result.stderr.strip() and _disconnected_report(json.loads(result.stdout))
     except Exception:ok=False
     if not ok:
         raise RuntimeError("Windows의 모든 네트워크 연결을 끄고 다시 시도하세요. 명세서 처리는 시작하지 않았습니다. 연결을 끌 수 없으면 네트워크 비활성 Windows Sandbox 또는 회사 승인 격리 환경에서만 시험하세요.")
