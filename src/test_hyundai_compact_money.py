@@ -1,0 +1,211 @@
+"""Synthetic Hyundai A monetary-source boundary; no real statement values."""
+import copy, json, os, subprocess, tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from hyundai_compact import parse,header
+from hyundai_compact_money import signed,sign_proof,micro_blank,lanes
+from card_table import page_tokens
+from dispatch import parse_document
+
+W=1600;H=1600
+def fixture(folder, *,adjust=True,wrong_count=False,unknown_adjust=False,missing_lane=False,extra_row=False,duplicate=False,wrong_grand=False):
+    image=Image.new('L',(W,H),255);draw=ImageDraw.Draw(image)
+    # Portable fixture font, fallback still adequate for physical ink tests.
+    try:font=ImageFont.truetype("malgun.ttf",22)
+    except OSError:
+        try:font=ImageFont.truetype("DejaVuSans.ttf",22)
+        except OSError:font=ImageFont.load_default()
+    tokens=[]
+    def head(text,x,w):
+        return dict(text=text,score=.99,box=[W*(x-w/2),H*.077,W*(x+w/2),H*.083])
+    tokens.extend(head(t,x,w) for t,x,w in [
+        ('이용일 이용카드',.10,.08),('이용가맹점',.25,.07),('이용금액',.49,.05),
+        ('할부/회차 적립/할인율(%)',.58,.13),('예상적립/할인',.69,.07),
+        ('결제원금',.78,.05),('결제후잔액 수수료(이자)',.88,.13)])
+    tokens.append(dict(text='현대카드',score=.99,box=[W*.08,H*.017,W*.12,H*.023]))
+    def text(t,x,y,ink=True):
+        t=str(t);b=draw.textbbox((0,0),t,font=font)
+        cx,cy=round(W*x),round(H*y)
+        ox=round(cx-(b[0]+b[2])/2);oy=round(cy-(b[1]+b[3])/2)
+        if ink:draw.text((ox,oy),t,font=font,fill=0)
+        bounds=[ox+b[0]-1,oy+b[1]-1,ox+b[2]+1,oy+b[3]+1]
+        tokens.append(dict(text=t,score=.99,box=bounds))
+    rows=[(.13,'2031.01.01 가상카드','가상갑','1000','600'),(.17,'2031.01.02 가상카드','가상갑','1000','600'),
+          (.205,'2031.01.03 가상카드','가상취소','-300','-100')]
+    if duplicate:rows[1]=(.17,rows[0][1],rows[0][2],rows[0][3],rows[0][4])
+    if adjust:rows.insert(1,(.15,'2031.01.01 가상카드','미분류' if unknown_adjust else '가상매장 M포인트 사용',None,None))
+    for i,(y,dt,m,orig,principal) in enumerate(rows):
+        text(dt,.10,y);text(m,.265,y)
+        if orig is not None:text(orig,.49,y,ink=not (missing_lane and i==0))
+        if principal is not None:text(principal,.78,y)
+    if extra_row:
+        # Ink-bearing date row missing in OCR, cannot disappear from inventory.
+        for s,x in [('2031.01.05',.10),('1500',.49),('1200',.78)]:
+            draw.text((int(x*W),int(.19*H)),s,font=font,fill=0)
+    total=1100
+    text('일시불 소계',.12,.235);text('4건' if wrong_count else '3건',.25,.235);text(total,.78,.235)
+    if adjust:
+        text('청구할인 소계',.12,.255);text('1건',.25,.255)
+    text('총합계',.12,.275);text('4건' if wrong_grand else '3건',.25,.275);text(total,.78,.275)
+    fn=Path(folder)/'synthetic_a.png';image.save(fn)
+    return {'schema':1,'pages':[dict(page=1,width=W,height=H,tokens=tokens,image_path=str(fn))]}
+def read_mock(expected):
+    def read(engine,crops):
+        if len(crops)!=len(expected):
+            return [('',0)]*len(crops)
+        return [(s,.99) for s in expected]
+    return read
+class CompactMoney(unittest.TestCase):
+    def run_case(self,expected=None,**kwargs):
+        with tempfile.TemporaryDirectory() as td:
+            d=fixture(td,**kwargs)
+            with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=read_mock(expected or (['1000','600','1000','600','-300','-100','1100']+(['1100'] if kwargs.get('adjust',True) else [])))) as rd:
+                r=parse_document(d,'HYUNDAI')
+            return r,rd.call_count
+    def test_purchase_amounts_independent_and_adjustment_never_zero(self):
+        r,n=self.run_case()
+        self.assertGreater(n,0,r['errors']);self.assertEqual(len(r['rows']),4)
+        self.assertEqual(len(r['physical_pages'][0]['row_ids']),4)
+        amounts=[(x['original_amount'],x['billed_principal']) for x in r['rows']]
+        self.assertEqual(amounts,[(1000,600),(None,None),(1000,600),(-300,-100)])
+        for i,x in enumerate(r['rows']):
+            if i==1:
+                self.assertIn('original_amount',x['field_issues']);self.assertNotIn('statement_scope',x);continue
+            for k in ('original_amount','billed_principal'):
+                self.assertNotIn(k,x['field_issues'],(i,k,x['field_issues']));self.assertIn(k,x['confirmed_fields'])
+            for k in ('fee','billed_amount','merchant','date','remaining','benefit_amount','cancel'):
+                self.assertIn(k,x['field_issues'])
+        self.assertTrue(r['errors']) # remains review only
+        checks=[x for x in r['checks'] if x.get('statement_scope')]
+        self.assertEqual({x['metric'] for x in checks},{'rows','billed_principal'})
+        self.assertTrue(all(x['ok'] for x in checks))
+        self.assertEqual(next(x['actual'] for x in checks if x['metric']=='rows'),3)
+        self.assertEqual(next(x['actual'] for x in checks if x['metric']=='billed_principal'),1100)
+    def test_ordinary_repeated_values_never_deduped(self):
+        r,n=self.run_case(duplicate=True)
+        self.assertEqual(len(r['rows']),4)
+        self.assertEqual(r['rows'][0]['original_amount'],r['rows'][2]['original_amount'])
+        self.assertNotEqual(r['rows'][0]['physical_row_id'],r['rows'][2]['physical_row_id'])
+        self.assertIn('original_amount',r['rows'][0].get('confirmed_fields',[]))
+    def test_amounts_with_wrong_count_and_unrecognized_blank_row_not_promoted(self):
+        for opts in ({'wrong_count':True},{'unknown_adjust':True},{'extra_row':True},{'wrong_grand':True}):
+            r,n=self.run_case(**opts)
+            self.assertEqual(len(r['rows']),4)
+            self.assertTrue(all('original_amount' in x['field_issues'] and 'billed_principal' in x['field_issues'] for x in r['rows']),opts)
+    def test_opposite_signed_or_offsetting_ocr_disagreements_are_not_total_solved(self):
+        for values in (['1000','601','1000','599','-300','-100','1100','1100'],
+                       ['1000','600','1000','600','-300','-100','1099','1100'],['1000','600','1000','600','-300','-100','1100','1099']):
+            r,_=self.run_case(expected=values)
+            self.assertTrue(all('original_amount' in x['field_issues'] and 'billed_principal' in x['field_issues'] for x in r['rows']))
+    def test_unreadable_original_does_not_erase_other_independently_proven_cells(self):
+        r,_=self.run_case(expected=['1000','600','1000','600','300','-100','1100','1100'])
+        x=r['rows'][3]
+        self.assertIn('original_amount',x['field_issues']) # minus conflict
+        self.assertNotIn('billed_principal',x['field_issues'])
+        self.assertIn('original_amount',r['rows'][0]['confirmed_fields'])
+        r,_=self.run_case(missing_lane=True,expected=['600','1000','600','-300','-100','1100','1100'])
+        self.assertIn('original_amount',r['rows'][0]['field_issues'])
+        self.assertIn('billed_principal',r['rows'][0]['confirmed_fields'])
+        self.assertIn('original_amount',r['rows'][2]['confirmed_fields'])
+    def test_plain_purchases_still_require_physical_and_summary_read(self):
+        r,n=self.run_case(adjust=False)
+        self.assertEqual(len(r['rows']),3);self.assertGreater(n,0)
+        self.assertTrue(all('original_amount' not in x['field_issues'] for x in r['rows']))
+    def test_optional_recovery_exception_rolls_back_tentative_fields_and_inventory(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=fixture(td)
+            def fail(pg,g,baseline,end,rows,result,reader):
+                rows[0]['field_issues'].pop('original_amount')
+                rows[0]['physical_row_id']='synthetic-stale'
+                result['physical_pages']=[dict(page=1,row_ids=['synthetic-stale'])]
+                raise RuntimeError('synthetic incomplete optional pass')
+            with patch('hyundai_compact_money.recover',side_effect=fail):
+                r=parse_document(d,'HYUNDAI')
+            self.assertIn('original_amount',r['rows'][0]['field_issues'])
+            self.assertNotIn('physical_row_id',r['rows'][0]);self.assertNotIn('physical_pages',r)
+    def test_header_cell_ink_outside_adaptive_bbox_blocks_only_affected_original(self):
+        for side in ('leading-minus','trailing-digit','faint-trailing-digit'):
+            with self.subTest(side=side),tempfile.TemporaryDirectory() as td:
+                d=fixture(td,adjust=False);pg=d['pages'][0];g=header(pg)
+                header_cols=lanes(g);narrow=lanes(g,page_tokens(pg),[.13,.17,.205,.235,.275])
+                a,b=header_cols['original_amount'];l,r=narrow['original_amount']
+                path=pg['image_path'];im=cv2.imdecode(np.fromfile(path,dtype='uint8'),cv2.IMREAD_GRAYSCALE)
+                y=round(.13*H)
+                if side=='leading-minus':
+                    self.assertGreater((l-a)*W,10);x=round(l*W)
+                    im[y-1:y+2,x-9:x-2]=0
+                else:
+                    self.assertGreater((b-r)*W,6);x=round(r*W)+2
+                    im[y-5:y+6,x:x+3]=0 if side=='trailing-digit' else 240
+                cv2.imencode('.png',im)[1].tofile(path)
+                # Both OCRs still claim the positive short token. The raw
+                # outer ink must make the first F unproven before a crop read.
+                with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=read_mock(['600','1000','600','-300','-100','1100'])):
+                    out=parse_document(d,'HYUNDAI')
+                self.assertIn('original_amount',out['rows'][0]['field_issues'])
+                self.assertNotIn('billed_principal',out['rows'][0]['field_issues'])
+                self.assertNotIn('original_amount',out['rows'][1]['field_issues'])
+                self.assertNotIn('original_amount',out['rows'][2]['field_issues'])
+    def test_adjustment_hidden_ink_in_whole_amount_column_not_blank(self):
+        for field in ('original_amount','billed_principal'):
+            with self.subTest(field=field),tempfile.TemporaryDirectory() as td:
+                d=fixture(td);pg=d['pages'][0];g=header(pg)
+                wide=lanes(g);narrow=lanes(g,page_tokens(pg),[.13,.15,.17,.205,.235,.255,.275])
+                a,l=wide[field][0],narrow[field][0];self.assertGreater((l-a)*W,10)
+                path=pg['image_path'];im=cv2.imdecode(np.fromfile(path,dtype='uint8'),cv2.IMREAD_GRAYSCALE)
+                y=round(.15*H);x=round(l*W);im[y-4:y+5,x-9:x-3]=0
+                cv2.imencode('.png',im)[1].tofile(path)
+                with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=read_mock(['1000','600','1000','600','-300','-100','1100','1100'])):
+                    out=parse_document(d,'HYUNDAI')
+                self.assertEqual(len(out['rows']),4)
+                self.assertTrue(all('original_amount' in x['field_issues'] and 'billed_principal' in x['field_issues'] for x in out['rows']))
+    def test_numeric_and_blank_guards(self):
+        for x in ('12 34','O','-','1.23','1,00','12 000','− 10'):
+            self.assertIsNone(signed(x),x)
+        self.assertEqual(signed('-1,200'),(-1200,'-'))
+        raw=np.full((30,100),255,np.uint8);raw[3,6]=220
+        self.assertTrue(micro_blank(raw))
+        raw[10,20:28]=225
+        self.assertFalse(micro_blank(raw))
+@unittest.skipUnless(os.environ.get('CARD_OCR_TEST_CORE'),'set actual core exe')
+class NativeCore(unittest.TestCase):
+    def test_review_keeps_source_proven_F_L_other_money_blank(self):
+        r,_=CompactMoney().run_case()
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);source=d/'parsed.json';out=d/'out.xlsx';source.write_text(json.dumps(r,ensure_ascii=False),encoding='utf8')
+            q=subprocess.run([os.environ['CARD_OCR_TEST_CORE'],str(source),str(out),'--review'],capture_output=True,encoding='utf8')
+            self.assertEqual(q.returncode,2,q.stderr);self.assertFalse(out.exists())
+            s=json.loads(q.stdout);self.assertTrue(s['review_saved']);review=Path(s['output'])
+            import zipfile,xml.etree.ElementTree as ET
+            ns={'s':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+            with zipfile.ZipFile(review) as z:
+                doc=ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
+                def num(k):
+                    c=doc.find(f".//s:c[@r='{k}']",ns);return c.findtext('s:v',None,ns) if c is not None else None
+                self.assertEqual([num(f'F{i}') for i in range(2,6)],['1000',None,'1000','-300'])
+                self.assertEqual([num(f'L{i}') for i in range(2,6)],['600',None,'600','-100'])
+                self.assertTrue(all(num(f'{col}{i}') is None for col in ('M','N') for i in range(2,6)))
+            self.assertEqual(s['original_amount_total'],1700);self.assertEqual(s['billed_principal_total'],1100)
+    def test_drop_worker_publishes_only_review_preserves_existing_files(self):
+        import shutil
+        import drop_app
+        r,_=CompactMoney().run_case()
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td).resolve();src=d/'가상 현대 명세서.pdf';shutil.copyfile(drop_app.BASE/'synthetic'/'synthetic_ok.pdf',src)
+            before=src.read_bytes();normal=d/(src.stem+'_변환.xlsx');review=drop_app.expected_review(normal)
+            normal.write_bytes(b'KEEP_NORMAL');review.write_bytes(b'KEEP_REVIEW')
+            def adapter(args,notify):
+                self.assertEqual(args[4:],['--issuer','auto','--review'])
+                out=Path(args[3]);p=out.parent/'synthetic.json';p.write_text(json.dumps(r,ensure_ascii=False),encoding='utf8')
+                q=subprocess.run([os.environ['CARD_OCR_TEST_CORE'],str(p),str(out),'--review'],capture_output=True,encoding='utf8')
+                return q.returncode,json.loads(q.stdout)
+            with patch.object(drop_app,'run_cli',side_effect=adapter):
+                path,needs_review,rows,status=drop_app.convert_selected(src)
+            self.assertTrue(needs_review);self.assertEqual(rows,4);self.assertEqual(status,'검토필요 저장')
+            self.assertTrue(path.name.endswith('(2)_검토필요.xlsx'));self.assertEqual(src.read_bytes(),before)
+            self.assertEqual(normal.read_bytes(),b'KEEP_NORMAL');self.assertEqual(review.read_bytes(),b'KEEP_REVIEW')
+            self.assertFalse(list(d.glob('.cardocr-*')))
+if __name__=='__main__':unittest.main(verbosity=2)

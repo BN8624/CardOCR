@@ -193,13 +193,86 @@ def statement_month_evidence(ts,total_y,scope_month,period,period_conflict=False
     return dict(statement_month_basis=basis,printed_statement_month=printed,
                 payment_month=payment,usage_period_end_month=usage),conflict
 
+def _bound_original_render(tab):
+    """Bind a reloaded unaltered render to the actual Table transformation."""
+    import math
+    angle=getattr(tab,'deskew_angle',0)
+    if not angle or not math.isfinite(angle) or abs(angle)>1.25:return None
+    if not hasattr(tab,'_sh_original_render'):
+        tab._sh_original_render=None
+        source=getattr(tab,'_sh_source_image_path',None)
+        cv,np=getattr(tab,'cv',None),getattr(tab,'np',None)
+        if not source or cv is None or np is None:return None
+        try:
+            raw=cv.imdecode(np.fromfile(source,dtype=np.uint8),cv.IMREAD_GRAYSCALE)
+            if raw is None or raw.shape!=tab.img.shape:return None
+            mat=cv.getRotationMatrix2D((tab.w/2,tab.h/2),angle,1.)
+            # Bind the unaltered image to the exact raster used by this Table;
+            # no externally supplied transform, guessed angle or stale image.
+            check=cv.warpAffine(raw,mat,(tab.w,tab.h),flags=cv.INTER_LINEAR,borderValue=255)
+            if not np.array_equal(check,tab.img):return None
+            tab._sh_original_render=(raw,cv.invertAffineTransform(mat))
+        except (OSError,ValueError,TypeError,cv.error):return None
+    return tab._sh_original_render
+
+
+def _unaltered_roi(tab,y,col,dy):
+    """Read original raw pixels; when deskewed, inverse-map conservatively."""
+    import math
+    a,b=col;angle=getattr(tab,'deskew_angle',0)
+    if not angle:
+        return tab.img[max(0,int((y-dy)*tab.h)):min(tab.h,int((y+dy)*tab.h)),max(0,int(a*tab.w)):min(tab.w,int(b*tab.w))]
+    bound=_bound_original_render(tab)
+    if bound is None:return None
+    raw,inv=bound
+    corners=tab.np.array([[a*tab.w,(y-dy)*tab.h,1],[b*tab.w,(y-dy)*tab.h,1],
+                         [a*tab.w,(y+dy)*tab.h,1],[b*tab.w,(y+dy)*tab.h,1]])@inv.T
+    # The bounding rectangle includes all source points, with one extra pixel
+    # for interpolation; any unexpected ink is a veto, never trimmed away.
+    x0=int(math.floor(corners[:,0].min()))-1;x1=int(math.ceil(corners[:,0].max()))+1
+    y0=int(math.floor(corners[:,1].min()))-1;y1=int(math.ceil(corners[:,1].max()))+1
+    if not (0<=x0<x1<=tab.w and 0<=y0<y1<=tab.h):return None
+    return raw[y0:y1,x0:x1]
+
 def raw_blank(tab, y, col, dy=.0065):
     if source_val(tab.ts,y,*col,dy)[0]:return False
     if tab.img is None:return True # synthetic tokens only
-    a,b=col
-    patch=tab.img[max(0,int((y-dy)*tab.h)):min(tab.h,int((y+dy)*tab.h)),max(0,int(a*tab.w)):min(tab.w,int(b*tab.w))]
-    # Do not interpret a thresholded faint glyph as blank.
-    return patch.size>0 and int(patch.min())>=240 and int(patch.max())-int(patch.min())<=15
+    patch=_unaltered_roi(tab,y,col,dy)
+    return bool(patch is not None and patch.size and int(patch.min())>=240 and int(patch.max())-int(patch.min())<=15)
+
+
+def _verified_raw_cell_blank(tab,y,col,cell,dy=.0065):
+    return bool(tab.img is not None and not cell[0] and not cell[2] and raw_blank(tab,y,col,dy))
+
+
+def _strict_printed_fee_blank(tab,y,col,cell,dy=.0065):
+    """Extra blank proof only for the newly supported printed-original fee."""
+    if not _verified_raw_cell_blank(tab,y,col,cell,dy):return False
+    # Even a token that crosses the cell boundary is counterevidence. The
+    # normal column assignment may reject it, but that cannot prove absence.
+    lo,hi=col
+    for z in tab.ts:
+        if not z.get('t'):continue
+        x,cy=z['x'],z['y']
+        hw=max(0.,(z.get('x1',x)-z.get('x0',x))/2)
+        hh=max(0.,(z.get('y1',cy)-z.get('y0',cy))/2)
+        if x+hw>lo and x-hw<hi and cy+hh>y-dy and cy-hh<y+dy:return False
+    # A production Table only has pixels when it loaded the OCR render. Bind
+    # an undeskewed render to that path too; the rotated branch already uses
+    # the verified original/affine binding in _unaltered_roi.
+    source=getattr(tab,'_sh_source_image_path',None)
+    if source and not getattr(tab,'deskew_angle',0):
+        if not hasattr(tab,'_sh_raw_matches_source'):
+            tab._sh_raw_matches_source=False
+            cv,np=getattr(tab,'cv',None),getattr(tab,'np',None)
+            if cv is None or np is None:return False
+            try:
+                raw=cv.imdecode(np.fromfile(source,dtype=np.uint8),cv.IMREAD_GRAYSCALE)
+                tab._sh_raw_matches_source=bool(raw is not None and np.array_equal(raw,tab.img))
+            except (OSError,ValueError,TypeError,cv.error):return False
+        if not tab._sh_raw_matches_source:return False
+    roi=_unaltered_roi(tab,y,col,dy)
+    return bool(roi is not None and roi.size and int(roi.min())>=250 and int(roi.max())-int(roi.min())<=5)
 
 def native_date_blank_verified(doc,p,tab,y,col,dy=.0065):
     """Use exact native PDF raster only; no deskew transform or uncertain source."""
@@ -228,55 +301,173 @@ def native_date_blank_verified(doc,p,tab,y,col,dy=.0065):
             finally:page.close()
     except Exception:return False
 
+_MAJOR_TOTALS={'일시불합계','할부합계','연회비합계'}
+_NESTED_TOTALS={'일시불(생활형정기결제)소계','일시불(일반)소계'}
+_FEE_LABELS=lambda name: name=='기본연회비' or name.startswith('서비스연회비')
+
+
+def _pair_matches(cell,norm):
+    """Two nonempty, finite, independent OCR readings of the same value."""
+    import math
+    if not cell[0] or not cell[2]:return False
+    if not all(math.isfinite(q) and .73<=q<=1 for q in (cell[1],cell[3])):return False
+    a,b=norm(cell[0]),norm(cell[2])
+    return a is not None and a!='' and a==b
+
+
+def _faint_ink(tab):
+    # The global Otsu mask can miss light-grey printed subtotal headings or
+    # an actual zero in the principal lane. Add a second conservative mask,
+    # never change the raw grayscale used to certify genuine blank cells.
+    if getattr(tab,'img',None) is None or getattr(tab,'cv',None) is None:return None
+    if not hasattr(tab,'_sh_faint_ink'):
+        tab._sh_faint_ink=tab.np.maximum(tab.ink,(tab.img<205).astype('uint8')*255)
+    return tab._sh_faint_ink
+
+
+def _centers(tab,col,y0,y1,dy=.0058):
+    usual=tab.centers(*col,y0,y1,dy)
+    mask=_faint_ink(tab)
+    if mask is None:return usual
+    old=tab.ink;tab.ink=mask
+    try:more=tab.centers(*col,y0,y1,dy)
+    finally:tab.ink=old
+    # Keep all original bands. Add independent faint positions; if a band
+    # splits/merges ambiguously, keep the alternatives for the witness veto.
+    extra=[v for v in more if not any(abs(v-u)<=.0045 for u in usual)]
+    for u in usual:
+        matches=[v for v in more if abs(v-u)<=.0045]
+        if len(matches)>1:
+            extra.extend(v for v in matches if v not in extra and abs(v-u)>.0005)
+    return sorted(usual+extra)
+
+
+
+def _orientation_profile(tab):
+    from shinhan_row_witness import physical_bands
+    ts=tab.ts
+    heads=[z for z in ts if z['y']<.28 and '이용일자' in tight(z['t']) and z['x']<.22]
+    total=[z for z in ts if tight(z['t']) in ('총합계','총합게','총합겨','총합') and .10<z['x']<.35]
+    if len(heads)!=1 or len(total)!=1:return None
+    y0=heads[0]['y']+.012;y1=total[0]['y']-.008;dx=heads[0]['x0']-.060
+    if y1<=y0 or abs(dx)>.045:return None
+    lanes={'date':(.047,.112),'principal':(.469,.54),'merchant':(.166,.344)}
+    events={k:_centers(tab,(a+dx,b+dx),y0,y1) for k,(a,b) in lanes.items()}
+    phys,amb=physical_bands(events)
+    aligned=sum(sum(abs(d-v)<=.0045 for v in events['principal'])==1
+                and any(abs(d-v)<=.0045 for v in events['merchant']) for d in events['date'])
+    return len(phys),len(amb),len(events['date']),aligned
+
+
+def _prefer_unwarped_table(tab,p):
+    # The page-wide deskew estimate can accidentally make a dense table less
+    # aligned. Only revert to the exact original raster and original tokens
+    # if independent raw lane geometry strictly reduces ambiguity WITHOUT
+    # losing a physical or dated band/its alignment. Never optimize for a
+    # printed total, a recognized amount, or a desired transaction count.
+    bound=_bound_original_render(tab)
+    if bound is None:return tab
+    from copy import copy
+    raw=copy(tab);raw.img=bound[0];raw.ts=page_tokens(p);raw.deskew_angle=0.
+    _,raw.ink=raw.cv.threshold(raw.img,0,255,raw.cv.THRESH_BINARY_INV|raw.cv.THRESH_OTSU)
+    raw.__dict__.pop('_sh_faint_ink',None)
+    raw_profile=_orientation_profile(raw);profile=_orientation_profile(tab)
+    if not raw_profile or not profile:return tab
+    phys,amb,date_n,aligned=raw_profile;old_phys,old_amb,old_date,old_aligned=profile
+    if phys and date_n and phys>=old_phys and amb<old_amb and date_n==old_date and aligned==date_n and aligned>=old_aligned:
+        return raw
+    return tab
+
+def _faint_cells(tab,ys,cols,dy=.0065):
+    mask=_faint_ink(tab)
+    if mask is None:return tab.cells(ys,cols,dy)
+    old=tab.ink;tab.ink=mask
+    try:return tab.cells(ys,cols,dy)
+    finally:tab.ink=old
+
+
+def _recover_faint_missing(tab,ys,cols,cells,keys=('merchant','principal')):
+    """Retry only absent crop reads in light-ink rows; never override a conflict."""
+    if _faint_ink(tab) is None:return cells
+    for y,row in zip(ys,cells):
+        retry={k:cols[k] for k in keys if k in cols and k in row and row[k][0] and not row[k][2]}
+        if not retry:continue
+        reread=_faint_cells(tab,[y],retry)[0]
+        for k,c in reread.items():
+            norm=tight if k=='merchant' else amount
+            if c[0]==row[k][0] and _pair_matches(c,norm):row[k]=c
+    return cells
+
+
+def _subtotal_source(tab,cols,y):
+    label,score=source_val(tab.ts,y,*cols['merchant'],.0065)
+    label=tight(label)
+    if label not in _MAJOR_TOTALS|_NESTED_TOTALS or not .73<=score<=1:return None
+    # A real dated/aliased/instalment/original-purchase row is never excluded
+    # merely because its merchant resembles a subtotal title.
+    if not all(raw_blank(tab,y,cols[k]) for k in ('date','card','orig','inst')):return None
+    return label
+
+
+def _proven_subtotals(tab,cols,positions):
+    candidates={y:_subtotal_source(tab,cols,y) for y in positions}
+    candidates={y:n for y,n in candidates.items() if n}
+    if not candidates or tab.img is None:return candidates
+    # Dual full-page/cell reading of the exact printed subtotal label. The
+    # numeric subtotal is checked separately, even if its crop remains unread.
+    names={};ys=sorted(candidates)
+    reads=_faint_cells(tab,ys,{'merchant':cols['merchant']})
+    for y,c in zip(ys,reads):
+        if _pair_matches(c['merchant'],tight) and tight(c['merchant'][0])==candidates[y]:names[y]=candidates[y]
+    return names
+
+
 def transaction_centers(tab,cols,y0,y1):
-    dates=tab.centers(*cols['date'],y0,y1,.0058)
-    ps=tab.centers(*cols['principal'],y0,y1,.0058)
-    ms=tab.centers(*cols['merchant'],y0,y1,.0058)
-    extra=[];subtotals={}
-    for y in ps:
-        if any(abs(y-d)<=.007 for d in dates) or not any(abs(y-m)<=.0045 for m in ms):continue
-        label=tight(source_val(tab.ts,y,*cols['merchant'],.0065)[0])
-        if label in ('일시불합계','할부합계','연회비합계') and all(not source_val(tab.ts,y,*cols[k],.0065)[0] for k in ('date','card','orig')):
-            subtotals[y]=label
-        else:extra.append((y,label))
-    # Unconstrained union over money/name columns also matches printed
-    # subtotals and auxiliary detail. Only the explicit annual-fee section is
-    # supported; other unexplained rows remain caught by printed count checks.
-    groups={}
+    dates=_centers(tab,cols['date'],y0,y1)
+    ps=_centers(tab,cols['principal'],y0,y1)
+    ms=_centers(tab,cols['merchant'],y0,y1)
+    positions=[y for y in ps if not any(abs(y-d)<=.007 for d in dates)
+               and any(abs(y-m)<=.0045 for m in ms)]
+    subtotals=_proven_subtotals(tab,cols,positions)
+    extra=[(y,tight(source_val(tab.ts,y,*cols['merchant'],.0065)[0])) for y in positions if y not in subtotals]
+    # Store independently identified subtotal positions for the row witness;
+    # do not suppress an orphan whose position does not match a proved title.
+    tab._sh_subtotals=subtotals
     for y,label in sorted(subtotals.items()):
         if label!='연회비합계':continue
-        before=[z for z in subtotals if z<y and subtotals[z] in ('일시불합계','할부합계')]
+        before=[z for z,n in subtotals.items() if z<y and n in ('일시불합계','할부합계')]
         if not before:continue
         lo=max(before)
+        if any(lo<z<y for z in subtotals):continue
         candidates=[(z,n) for z,n in extra if lo<z<y]
         if not candidates or not all(raw_blank(tab,z,cols['date']) for z,_ in candidates):continue
-        if not all(n=='기본연회비' or n.startswith('서비스연회비') for _,n in candidates):continue
-        groups[lo]=subtotals[lo];groups[y]=label
+        if not all(_FEE_LABELS(n) for _,n in candidates):continue
         dates.extend(z for z,_ in candidates)
-    return sorted(dates),groups
+    return sorted(dates),subtotals
+
 
 def explicit_annual_fee(y,merchant,subtotals,tab,cols):
     preceding=[v for v in subtotals if v<y]
     following=[v for v in subtotals if v>y]
-    return (bool(preceding and following) and subtotals[min(following)]=='연회비합계'
-        and (tight(merchant)=='기본연회비' or tight(merchant).startswith('서비스연회비'))
-        and raw_blank(tab,y,cols['date'])
-        and all(not source_val(tab.ts,y,*cols[k],.0065)[0] for k in ('card','orig','inst')))
+    return (bool(preceding and following) and subtotals[max(preceding)] in ('일시불합계','할부합계')
+        and subtotals[min(following)]=='연회비합계' and _FEE_LABELS(tight(merchant))
+        and all(raw_blank(tab,y,cols[k]) for k in ('date','card','inst')))
+
 
 def independent_page_witness(tab,cols,y0,y1,ys):
     from shinhan_row_witness import physical_bands,match_positions,inventory_ids
-    # Page geometry only; do not use row totals/amounts as positional proof.
     if tab.img is None:return None
-    events={k:tab.centers(*cols[k],y0,y1,.0058) for k in ('date','principal','merchant')}
+    events={k:_centers(tab,cols[k],y0,y1) for k in ('date','principal','merchant')}
     phys,amb=physical_bands(events)
+    # Only one proven subtotal can match a geometric band. Its exact source
+    # title, dual reading, and raw blank lanes were established before value
+    # aggregation; unresolved bands remain independent physical evidence.
+    subtotals=getattr(tab,'_sh_subtotals',{})
     def is_printed_subtotal(y):
-        label=tight(source_val(tab.ts,y,*cols['merchant'],.0065)[0])
-        return (label in ('일시불합계','할부합계','연회비합계')
-                and not source_val(tab.ts,y,*cols['date'],.0065)[0]
-                and not source_val(tab.ts,y,*cols['card'],.0065)[0]
-                and not source_val(tab.ts,y,*cols['orig'],.0065)[0])
-    phys=[y for y in phys if not is_printed_subtotal(y)]
-    amb=[y for y in amb if not is_printed_subtotal(y)]
+        return sum(abs(y-v)<=.0045 for v in subtotals)==1 and _subtotal_source(tab,cols,y) is not None
+    # A duplicate/overlapping or one-lane band remains a veto even beside
+    # a genuine subtotal. Do not turn uncertain geometry into a clean page.
+    phys=[y for y in phys if any(abs(y-a)<=.0045 for a in amb) or not is_printed_subtotal(y)]
     report=match_positions(phys,ys)
     report['orphan_or_overlap']=len(amb)
     report['ok']=report['ok'] and not amb
@@ -289,7 +480,9 @@ def independent_page_witness(tab,cols,y0,y1,ys):
 def parse(doc):
     r=start('SHINHAN','신한 이번달 내실 금액·총합계형')
     for p in doc.get('pages',[]):
-        pn=p['page'];label=f'{pn}쪽';tab=Table(p);ts=tab.ts
+        pn=p['page'];label=f'{pn}쪽';tab=Table(p)
+        tab._sh_source_image_path=p.get('image_path')
+        tab=_prefer_unwarped_table(tab,p);ts=tab.ts
         page_check_start=len(r['checks'])
         heads=[z for z in ts if z['y']<.28 and ('이용일자' in tight(z['t']) ) and z['x']<.22]
         total=[z for z in ts if tight(z['t']).replace(' ','') in ('총합계','총합게','총합겨','총합') and .10<z['x']<.35]
@@ -332,7 +525,8 @@ def parse(doc):
                 linked=candidate_links
             if not witness['ok']:error(r,label+' 독립 물리행 위치와 추출행 1:1 불일치')
         else:error(r,label+' 독립 원본 물리행 증거를 확인하지 못했습니다.')
-        cells=tab.cells(ys+[tot['y']],cols,.0065)
+        row_positions=ys+[tot['y']]
+        cells=_recover_faint_missing(tab,row_positions,cols,tab.cells(row_positions,cols,.0065))
         page_rows=[]
         for ix,(y,c) in enumerate(zip(ys,cells),1):
             loc=f'{label} {ix}행';row_error_start=len(r['errors']);merchant_errors=len(r['errors']);merchant=name_field(r,c['merchant'],loc+' 가맹점')
@@ -342,8 +536,7 @@ def parse(doc):
             dt=field(r,c['date'],loc+' 이용일',short_date,not annual_fee)
             printed_date=bool(dt and len(r['errors'])==date_errors)
             visible_blank=bool(annual_fee and merchant_confident and not dt and len(r['errors'])==date_errors
-                               and tab.img is not None and getattr(tab,'deskew_angle',None)==0
-                               and not c['date'][0] and not c['date'][2] and raw_blank(tab,y,cols['date']))
+                               and _verified_raw_cell_blank(tab,y,cols['date'],c['date']))
             native_blank=bool(visible_blank and native_date_blank_verified(doc,p,tab,y,cols['date']))
             financial_errors=len(r['errors'])
             principal=field(r,c['principal'],loc+' 원금',required=True)
@@ -367,10 +560,18 @@ def parse(doc):
             if outside_window:
                 error(r,loc+' 이용기간 밖 날짜');printed_date=False
             card=field(r,c['card'],loc+' 카드별칭',tight)
-            # The annual-fee row's independently read numeric and ancillary
-            # fields cannot be unresolved, even when the date ROI is blank.
-            fee_row_verified=bool(visible_blank and principal is not None and len(r['errors'])==financial_errors
-                                  and all(not c[k][0] and not c[k][2] for k in ('card','orig','inst')))
+            # A fee row may print a purchase/original amount independently
+            # of the billed principal (including a printed zero). Preserve
+            # that source amount; do not require it to be structurally absent.
+            # Both numeric reads must agree; date/card/installment blankness
+            # still requires the unmodified raster and both reads absent.
+            printed_original=orig is not None and not fx and _pair_matches(c['orig'],amount)
+            original_proven=printed_original or _verified_raw_cell_blank(tab,y,cols['orig'],c['orig'])
+            strict_blank_failures=[k for k in ('date','card','inst')
+                                   if not _strict_printed_fee_blank(tab,y,cols[k],c[k])] if annual_fee and printed_original else []
+            fee_row_verified=bool(visible_blank and principal is not None and _pair_matches(c['principal'],amount)
+                                  and len(r['errors'])==financial_errors and original_proven and not strict_blank_failures
+                                  and all(_verified_raw_cell_blank(tab,y,cols[k],c[k]) for k in ('card','inst')))
             if card and not re.fullmatch(r'(?:본인|가족|법인)[0-9*]{1,5}',card):
                 error(r,loc+' 카드별칭 형식 미확인');card=None
             row=dict(page=pn,physical_row_id=linked[ix-1],statement_month=month,**month_evidence,date=dt,merchant=merchant or '',original_amount=orig,
@@ -384,6 +585,10 @@ def parse(doc):
                      installment_months=int(inst.split('/')[0]) if inst else None,installment_round=int(inst.split('/')[1]) if inst else None,
                      foreign_amount=orig_text if fx else None,source=f'p{pn}:{ix}')
             issues=collect_row_issues(r,row_error_start,loc,{'가맹점':'merchant','이용일':'date','원금':'billed_principal','수수료':'fee','혜택 금액':'benefit_amount','잔액':'remaining','외화 이용금액':'foreign_amount','이용금액':'original_amount','할부 기간/회차':'installment','혜택 구분':'benefit_type','카드별칭':'card'})
+            for k in strict_blank_failures:
+                label_k,key={'date':('이용일','date'),'card':('카드별칭','card'),'inst':('할부 기간/회차','installment')}[k]
+                reason='인쇄 원액 연회비 원본 공란 강화 근거 미확증'
+                error(r,loc+' '+label_k+' '+reason);issue_add(issues,key,reason)
             if principal is None:issue_add(issues,'billed_principal','필수 원금 미판독')
             if not merchant:issue_add(issues,'merchant','필수 가맹점 미판독')
             if not dt and not annual_fee:issue_add(issues,'date','필수 이용일 미판독')
@@ -409,8 +614,8 @@ def parse(doc):
             # readings must be absent; don't copy another transaction/card.
             structural_blanks=[]
             if fee_row_verified:
-                for key,col in (('card','card'),('original_amount','orig'),('installment','inst')):
-                    if row.get(key) is None and not c[col][0] and not c[col][2]:
+                for key,col in list(optional.items()):
+                    if row.get(key) is None and key not in issues and _verified_raw_cell_blank(tab,y,cols[col],c[col]):
                         optional.pop(key,None);structural_blanks.append(key)
             blanks=optional_evidence(r,row,issues,tab,y,cols,c,loc,optional,.0065)+structural_blanks
             if 'installment' in issues:
@@ -426,16 +631,24 @@ def parse(doc):
             if annual_fee and any(k in issues for k in ('billed_principal','fee','merchant','original_amount','card','installment')):
                 row['date_blank_verified']=False;row['date_blank_evidence']=None
             page_rows.append(row)
-        previous=y0;section_evidence=True
-        for sy,sc in zip(sorted(subtotals),tab.cells(sorted(subtotals),cols,.0065)):
-            before_errors=len(r['errors'])
+        section_start=subgroup_start=y0;section_evidence=True
+        ordered_subtotals=sorted(subtotals)
+        for sy,sc in zip(ordered_subtotals,_faint_cells(tab,ordered_subtotals,cols)):
+            before_errors=len(r['errors']);kind=subtotals[sy]
             printed=name_field(r,sc['merchant'],label+' 표준 소계 이름')
-            if tight(printed)!=subtotals[sy]:error(r,label+' 표준 소계 재확인 실패')
+            if tight(printed)!=kind:error(r,label+' 표준 소계 재확인 실패')
             expected=field(r,sc['principal'],label+' 구간 소계 원금',required=True)
-            actual=verified_sum([row for y,row in zip(ys,page_rows) if previous<y<sy],'billed_principal',strict=tab.img is not None)
-            check(r,label+' '+subtotals[sy]+' 원금',expected,actual)
+            if tab.img is not None and not _pair_matches(sc['principal'],amount):
+                error(r,label+' 구간 소계 원금 복수 판독 미확증');expected=None
+            # Nested single-payment subtotals use their preceding subgroup.
+            # A major single-payment total spans all of those subgroups; it
+            # must not restart after the last nested subtotal.
+            lo=subgroup_start if kind in _NESTED_TOTALS else section_start
+            actual=verified_sum([row for y,row in zip(ys,page_rows) if lo<y<sy],'billed_principal',strict=tab.img is not None)
+            check(r,label+' '+kind+' 원금',expected,actual)
             if len(r['errors'])!=before_errors or expected is None or expected!=actual:section_evidence=False
-            previous=sy
+            subgroup_start=sy
+            if kind in _MAJOR_TOTALS:section_start=sy
         tc=cells[-1]
         n=field(r,tc['orig'],label+' 건수',_count,True)
         sums={}
