@@ -101,23 +101,151 @@ def mark_kind(ts,cols,y):
                    and 0<=x0-t['x1']<=.08 for t in ts):return 'adjustment'
     return 'purchase'
 
+def row_window(y,neighbors,h):
+    """A crop belongs to one row: use adjacent row midpoints, not a fixed
+    height derived from one statement or a detector's padded bounding box."""
+    centers=sorted(set(float(z) for z in neighbors if math.isfinite(float(z))))
+    prev=max((z for z in centers if z<y-.002),default=None)
+    nxt=min((z for z in centers if z>y+.002),default=None)
+    before=y-prev if prev is not None else (nxt-y if nxt is not None else .014)
+    after=nxt-y if nxt is not None else before
+    if min(before,after)<.006:return None
+    # Continue the adjacent spacing on page edges; huge blank spans are not
+    # additional source content. Exclude the midpoint pixels from both rows.
+    top=max(0,math.ceil((y-min(before/2,.014))*h))
+    bottom=min(h,math.floor((y+min(after/2,.014))*h))
+    return (top,bottom) if bottom-top>=6 else None
+
+
+def _label_kind(label):
+    if not _SUMMARY.fullmatch(label):return None
+    if label.startswith(('청구할인','할인')):return 'adjustment'
+    if label.startswith('총'):return 'grand'
+    return 'purchase'
+
+
+def _read_crops(images,reader):
+    from ocr_worker import make_engine,recognize_crops
+    if not images:return []
+    if 'engine' not in reader:reader['engine']=make_engine(2)
+    reads=[]
+    for i in range(0,len(images),48):reads.extend(recognize_crops(reader['engine'],images[i:i+48]))
+    return reads if len(reads)==len(images) else []
+
+
+def _label_views(raw):
+    """Two source views of one physical label line. Locate the text band
+    using components, retain all original glyph pixels in that band. Only
+    genuinely separate row rules / isolated peripheral specks are excluded."""
+    import cv2,numpy as np
+    if raw.size==0:return None
+    h,w=raw.shape
+    stats=cv2.connectedComponentsWithStats((raw<165).astype('uint8'),8)[2][1:]
+    glyphs=[c for c in stats if c[3]>=3 and c[4]>=6 and not(c[2]>.60*w and c[3]<=3)]
+    if not glyphs:return None
+    left=min(int(c[0]) for c in glyphs);right=max(int(c[0]+c[2]) for c in glyphs)
+    top=min(int(c[1]) for c in glyphs);bottom=max(int(c[1]+c[3]) for c in glyphs)
+    if bottom-top<4 or bottom-top>h*.90:return None
+    # No character-level modification. Both views retain the complete raw
+    # text band across its original x span, even if a faint prefix was not
+    # detected as a component. The second changes whitespace only.
+    band=raw[max(0,top-4):min(h,bottom+4),:]
+    if not band.size:return None
+    padded=cv2.copyMakeBorder(band,4,4,4,4,cv2.BORDER_CONSTANT,value=255)
+    # Trim only horizontal whitespace from the second view when it contains
+    # no substantial source mark. First view keeps the entire label cell.
+    yy,xx=np.where(band<205)
+    if len(xx):
+        a=max(0,int(xx.min())-3);c=min(w,int(xx.max()+1)+3)
+        padded=cv2.copyMakeBorder(band[:,a:c],4,4,4,4,cv2.BORDER_CONSTANT,value=255)
+    return [cv2.cvtColor(band,cv2.COLOR_GRAY2BGR),cv2.cvtColor(padded,cv2.COLOR_GRAY2BGR)]
+
+
+def summary_labels(image,ts,cols,baseline,end,ys,reader):
+    """Assemble printed summary rows structurally. A suffix token alone is
+    not proof. Split or damaged labels require two exact source-crop reads;
+    do not rewrite OCR mistakes into a preferred label."""
+    h,w=image.shape;limit=cols['original_amount'][0]
+    seeds=[t['y'] for t in ts if baseline+.008<t['y']<end+.01 and t['x']<limit
+           and re.search(r'(?:소계|합계|총계)$',tight(t['t'])) and .70<=t['s']<=1]
+    marks=cluster(seeds,.004);found={};jobs=[];pending=[]
+    for y in marks:
+        if any(abs(y-a)<_TOL for a in ys):continue
+        row=sorted((t for t in ts if abs(t['y']-y)<_TOL and t['x']<limit),key=lambda z:z['x'])
+        cnt=[i for i,t in enumerate(row) if re.search(r'\d{1,4}건',tight(t['t'])) or tight(t['t'])=='건']
+        if len(cnt)!=1:continue
+        ci=cnt[0];ct=row[ci]
+        if tight(ct['t'])=='건':
+            if ci<1 or not re.fullmatch(r'\d{1,4}',tight(row[ci-1]['t'])):continue
+            ci-=1;ct=row[ci]
+        label=row[:ci]
+        if not label or any(_DATE.match(tight(t['t'])) for t in label):continue
+        text=''.join(tight(t['t']) for t in label)
+        typ=_label_kind(text)
+        if len(label)==1 and typ is not None and .85<=label[0]['s']<=1 and label[0]['x0']<cols['date'][1]:
+            found[y]=typ;continue
+        # Candidate label fragments occupy source cells to the left of the
+        # printed count. Full raw x span includes characters absent in OCR.
+        # A separate adjacent date token anywhere in the row is a veto.
+        if not all(.65<=t['s']<=1 for t in label):continue
+        if not re.search(r'(?:소계|합계|총계)$',text):continue
+        if any(t['x1']>ct['x0'] for t in label):continue
+        L=max(0,round(cols['date'][0]*w));R=round((max(t['x1'] for t in label)+ct['x0'])/2*w)
+        bounds=row_window(y,ys+marks,h)
+        if bounds is None or not 0<=L<R<=w:continue
+        T,B=bounds
+        # Exclude only row separator space outside all label boxes and
+        # within the midpoint window; whole visible source label remains.
+        top=max(T,math.floor(min(t['y0'] for t in label)*h)-2)
+        bottom=min(B,math.ceil(max(t['y1'] for t in label)*h)+2)
+        if not top<bottom:continue
+        views=_label_views(image[top:bottom,L:R])
+        if views is None:continue
+        jobs.extend(views);pending.append((y,typ))
+    reads=_read_crops(jobs,reader)
+    if len(reads)==2*len(pending):
+        for (y,typ),(a,qa),(b,qb) in zip(pending,reads[::2],reads[1::2]):
+            a,b=tight(a),tight(b);confirmed=_label_kind(a)
+            if confirmed is not None and a==b and min(qa,qb)>=.85 and max(qa,qb)>=.90 and (typ is None or typ==confirmed):
+                found[y]=confirmed
+    return dict(sorted(found.items()))
+
+
+def peripheral_blank(raw,text_height):
+    """Outside a proven text-height band: only isolated, near-white
+    sub-glyph-size scanner specks. Not valid inside the amount's text band.
+    No dark stroke or connected digit-height fragment may be discarded."""
+    import cv2,numpy as np
+    if not raw.size:return True
+    if (raw<205).any():return False
+    stats=cv2.connectedComponentsWithStats((raw<245).astype('uint8'),8)[2][1:]
+    height=max(2,round(text_height*.13));width=max(3,round(text_height*.27));area=max(4,round(text_height*.50))
+    if any(c[2]>width or c[3]>height or c[4]>area for c in stats):return False
+    # A vertical chain of disconnected specks cannot be made into several
+    # harmless components merely by a faint gap between strokes.
+    for c in stats:
+        close=[d for d in stats if c[0]-2<=d[0]+d[2] and d[0]-2<=c[0]+c[2]
+               and abs(c[1]-d[1])<=height+2]
+        if close and max(d[1]+d[3] for d in close)-min(d[1] for d in close)>max(height,round(text_height*.22)):return False
+    return True
+
+
 def physical_blank(image,col,y,neighbors,date_col=None):
     import numpy as np
-    h,w=image.shape;nearest=min([abs(y-z) for z in neighbors if abs(y-z)>.001]+[.025])
-    half=min(.0068,nearest*.42)
-    lo,hi=col
-    top,bottom=round((y-half)*h),round((y+half)*h)
-    x=image[top:bottom,round(lo*w):round(hi*w)]
+    h,w=image.shape;bounds=row_window(y,neighbors,h)
+    if bounds is None:return False
+    lo,hi=col;top,bottom=bounds;x=image[top:bottom,round(lo*w):round(hi*w)]
     if date_col is None:return micro_blank(x)
-    # An amount glyph belongs to the date's physical text band. In its
-    # central band a tiny aligned chain could be a faint sign, so reject
-    # it. Outside that band only isolated near-white micro-specks may be
-    # present anywhere; no dark or meaningful component is ignored.
+    # A date and amount on the same physical line have a shared text-height
+    # band. The centre uses the unchanged strict blank test. Only separated
+    # outer light specks that are much smaller than any source glyph qualify.
     dl,dr=date_col;ink=image[top:bottom,round(dl*w):round(dr*w)]<165
     yy=np.flatnonzero(ink.sum(1)>=2) if ink.size else []
-    if not len(yy) or not micro_blank(x,aligned=False):return False
-    margin=max(2,round(h*.0012))
-    return micro_blank(x[max(0,int(yy[0])-margin):min(x.shape[0],int(yy[-1])+1+margin)])
+    if not len(yy):return False
+    height=int(yy[-1]-yy[0]+1);margin=max(1,round(height*.045))
+    a,b=max(0,int(yy[0])-margin),min(x.shape[0],int(yy[-1])+1+margin)
+    return (micro_blank(x[a:b]) and peripheral_blank(x[:a],height) and peripheral_blank(x[b:],height))
+
 
 def micro_blank(raw,aligned=True):
     # Permit only physically tiny light specks, never a meaningful faint
@@ -132,16 +260,66 @@ def micro_blank(raw,aligned=True):
         if len(band)>=2 and max(int(b[0]+b[2]) for b in band)-min(int(b[0]) for b in band)>=4:return False
     return True
 
-def adjustment_candidate(row,positions,y,image,cols,source_cols,neighbors):
-    # Explicit separate M-point-use description, no printed amount ink in
-    # either original/principal cell and no numerical candidate. Not a
-    # generic "missing amount means adjustment" rule.
+def _adjustment_suffix(row,y,image,cols,neighbors,reader):
+    """The OCR may omit the Latin M preceding a printed Korean suffix.
+    Reread the source suffix at whitespace boundaries; never add M solely
+    because an unpriced transaction or the arithmetic count is inconvenient."""
+    import cv2,numpy as np
     label=tight(row.get('merchant') or '')
-    if not label.endswith('M포인트사용'):
-        return False
-    return (all(row.get(k) is None and matching(positions[k],y) is None
-                and physical_blank(image,source_cols[k],y,neighbors,cols['date']) for k in _FIELDS)
-            and matching(positions['merchant'],y) is not None)
+    if label.endswith('M포인트사용'):return True
+    if not label.endswith('포인트사용'):return False
+    h,w=image.shape;bounds=row_window(y,neighbors,h)
+    if bounds is None:return False
+    T,B=bounds;lo,hi=cols['merchant'];L,R=round(lo*w),round(hi*w)
+    views=_label_views(image[T:B,L:R])
+    if views is None:return False
+    band=cv2.cvtColor(views[0],cv2.COLOR_BGR2GRAY)
+    yy,xx=np.where(band<165)
+    if not len(xx):return False
+    height=int(yy.max()-yy.min()+1);right=int(xx.max()+1)
+    # Candidate cuts must be between real glyphs, never inside a stroke.
+    # Six printed characters occupy a range of glyph-height multiples;
+    # variable merchant prefix length and arbitrary x positions are allowed.
+    empty=(band<205).sum(0)==0
+    spans=np.flatnonzero(np.diff(np.r_[False,empty,False])).reshape(-1,2)
+    cuts=[int((a+b)//2) for a,b in spans if b-a>=2 and 3.2*height<=right-(a+b)/2<=7.2*height]
+    cuts=sorted(set(cuts),key=lambda x:abs(right-x-4.7*height))[:8]
+    jobs=list(views);pairs=[]
+    for x in cuts:
+        suffix=band[:,x:min(band.shape[1],right+3)]
+        if suffix.size==0:continue
+        pair=[]
+        for pad in (2,7):
+            pair.append(cv2.cvtColor(cv2.copyMakeBorder(suffix,pad,pad,pad,pad,cv2.BORDER_CONSTANT,value=255),cv2.COLOR_GRAY2BGR))
+        pairs.append((len(jobs),len(jobs)+1));jobs.extend(pair)
+    reads=_read_crops(jobs,reader)
+    if len(reads)!=len(jobs):return False
+    if not any(tight(v).endswith('M포인트사용') and .60<=q<=1 for v,q in reads[:2]):return False
+    isolated=[j for pair in pairs for j in pair if tight(reads[j][0])=='M포인트사용' and .85<=reads[j][1]<=1]
+    # One exact isolated suffix and a separate high-confidence source view
+    # containing the same suffix; primary OCR already retained 포인트사용.
+    # The arbitrary left-cut candidates which clip prefix text cannot veto
+    # a true suffix, and a bare full-row guess cannot authorize exclusion.
+    if any(any(k!=j and tight(v).endswith('M포인트사용') and .90<=q<=1
+               for k,(v,q) in enumerate(reads)) for j in isolated):return True
+    # A whole-source high-confidence M-point label and a separate source
+    # read of the exact Korean point-use phrase suffice to identify the
+    # discount adjustment (not to correct the merchant's printed text).
+    # The dedicated discount subtotal and confirmed blank money cells are
+    # still mandatory; no missing original amount becomes a discount.
+    return any(any(k!=j and tight(v).endswith('포인트사용') and .90<=q<=1
+                   for k,(v,q) in enumerate(reads))
+               for j,(v,q) in enumerate(reads[:2]) if tight(v).endswith('M포인트사용') and .90<=q<=1)
+
+
+def adjustment_candidate(row,positions,y,image,cols,source_cols,neighbors,reader):
+    # Only explicitly printed non-money M-point adjustment; the amount
+    # cells must be genuinely blank across the entire header guard lane.
+    if not all(row.get(k) is None and matching(positions[k],y) is None
+               and physical_blank(image,source_cols[k],y,neighbors,cols['date']) for k in _FIELDS):return False
+    if matching(positions['merchant'],y) is None:return False
+    return _adjustment_suffix(row,y,image,cols,neighbors,reader)
+
 
 def matching(positions,y,tol=_TOL):
     found=[x for x in positions if abs(x-y)<=tol]
@@ -152,40 +330,127 @@ def exact_inventory(positions,ys):
     got=[matching(positions,y) for y in ys]
     return None not in got and len(set(got))==len(ys) and got==sorted(got)
 
+def _peripheral_region(image,top,bottom,L,R,text_height):
+    """Outside a proven glyph band, recognize a separate physical table
+    separator as a connected long thin source component. A tilted rule is
+    not required to occupy every x at a single pixel y. No pixel in the
+    actual glyph crop is erased or replaced."""
+    import cv2,numpy as np
+    if top>=bottom:return True
+    raw=image[top:bottom,L:R]
+    if peripheral_blank(raw,text_height):return True
+    h,w=image.shape;pad=max(6,round(text_height*.65));t=max(0,top-pad);b=min(h,bottom+pad)
+    source=image[t:b,:]
+    # Evaluate original dark and near-white support. Geometry-only closing
+    # bridges one-pixel scan gaps of a long rule; a digit or a minus in one
+    # column cannot extend through independently located neighboring columns.
+    rule=np.zeros(source.shape,dtype=bool)
+    for th in (205,235,245):
+        mask=(source<th).astype('uint8')
+        joined=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((1,3),np.uint8))
+        n,labels,stats,_=cv2.connectedComponentsWithStats(joined,8)
+        for k in range(1,n):
+            x,y,ww,hh,area=(int(v) for v in stats[k])
+            if not(ww>=w*.62 and hh<=max(3,round(text_height*.38)) and area>=w*.24):continue
+            if x>=L-w*.03 or x+ww<=R+w*.03:continue
+            rule|=(labels==k)
+        # A skewed scanned rule can be fragmented by JPEG noise. Prove its
+        # continuous long slanted path in the source beyond both sides of
+        # this cell. A Hough line supplies geometry only; actual text pixels
+        # remain untouched in the original crop.
+        lines=cv2.HoughLinesP(mask,1,np.pi/1800,max(40,round(w*.06)),
+                              minLineLength=round(w*.55),maxLineGap=round(w*.025))
+        if lines is not None:
+            for x1,y1,x2,y2 in np.asarray(lines).reshape(-1,4):
+                x1,y1,x2,y2=map(int,(x1,y1,x2,y2))
+                if x2<x1:x1,y1,x2,y2=x2,y2,x1,y1
+                if x2-x1<w*.55 or x1>=L-w*.02 or x2<=R+w*.02:continue
+                if abs(y2-y1)>.025*(x2-x1):continue
+                xs=np.arange(x1,x2+1);ys=np.rint(y1+(y2-y1)*(xs-x1)/(x2-x1)).astype(int)
+                radius=max(2,round(text_height*.13));support=np.zeros(len(xs),dtype=bool)
+                for off in range(-radius,radius+1):
+                    q=ys+off;inside=(q>=0)&(q<source.shape[0]);support[inside]|=mask[q[inside],xs[inside]].astype(bool)
+                if support.mean()<.68:continue
+                for off in range(-radius,radius+1):
+                    q=ys+off;inside=(q>=0)&(q<source.shape[0]);rule[q[inside],xs[inside]]=True
+    hit=rule[top-t:bottom-t,L:R]
+    if not hit.any():return False
+    # Only pixels on an independently located rule component are omitted
+    # from this OUTER-SPACE check; actual source text crop never sees an
+    # altered raster. Any other connected stroke must still be proven speck.
+    remainder=raw.copy();remainder[hit]=255
+    return peripheral_blank(remainder,text_height)
+
+
+def _amount_band(image,T,B,L,R,x0,x1,y):
+    """Unique raw digit-height text band anchored by the source row.
+    Use a projection for band location only; all pixels in that band remain
+    intact. A distinct horizontal line cannot become part of a digit."""
+    import cv2,numpy as np
+    h,w=image.shape;raw=image[T:B,x0:x1];z=(raw<205).astype('uint8')
+    if not z.size or z.shape[1]<3:return None
+    # Retain even the small ascender/descender at the very top of a glyph.
+    # Physically distant row rules form a separate thin projection span;
+    # unlike morphology on each digit, this never eats its horizontal stroke.
+    active=(z.sum(1)>=1).astype('uint8')[:,None]
+    active=cv2.morphologyEx(active,cv2.MORPH_CLOSE,np.ones((max(2,round(h*.0006)),1),np.uint8)).ravel()
+    spans=np.flatnonzero(np.diff(np.r_[0,active,0])).reshape(-1,2)
+    bands=[(int(a)+T,int(b)+T) for a,b in spans if max(4,h*.0025)<=b-a<=h*.018]
+    if len(bands)!=1:return None
+    a,b=bands[0];height=b-a
+    if abs((a+b)/(2*h)-y)>_TOL:return None
+    margin=max(3,round(height*.12));at=max(T,a-margin);ab=min(B,b+margin)
+    if at>=ab:return None
+    if not _peripheral_region(image,T,at,L,R,height) or not _peripheral_region(image,ab,B,L,R,height):return None
+    return at,ab,height
+
+
 def crop_box(image,tokens,y,col,neighbors):
     """Cell ROI with complete raw ink ownership by one primary OCR token.
     No stroke, separator, punctuation or sign is erased to force agreement.
     """
     import cv2,numpy as np
     h,w=image.shape
-    nearest=min([abs(y-z) for z in neighbors if abs(y-z)>.001]+[.025])
-    half=min(.0068,nearest*.42)
-    if half<.003:return None
-    lo,hi=col;L,R=round(lo*w),round(hi*w);T,B=round((y-half)*h),round((y+half)*h)
+    bounds=row_window(y,neighbors,h)
+    if bounds is None:return None
+    T,B=bounds;lo,hi=col;L,R=round(lo*w),round(hi*w)
     if not(0<=L<R<=w and 0<=T<B<=h):return None
-    owners=[v for v in tokens if lo<=v['x']<hi and abs(v['y']-y)<half]
+    owners=[v for v in tokens if lo<=v['x']<hi and T<=v['y']*h<B]
     if len(owners)!=1:return None
     owner=owners[0];rawtext=owner['t'];v=signed(rawtext)
-    if v is None or not(.85<=owner['s']<=1):return None
+    if v is None or not(.80<=owner['s']<=1):return None
     a,b,c,d=(owner['x0']*w,owner['y0']*h,owner['x1']*w,owner['y1']*h)
-    if not(L<=a<c<=R and T<=b<d<=B):return None
+    if not(L<=a<c<=R and b<d and T<d and b<B):return None
+    x0,x1=max(L,math.floor(a)),min(R,math.ceil(c))
+    band=_amount_band(image,T,B,L,R,x0,x1,y)
+    if band is None:return None
+    at,ab,hh=band
+    # A detector can pad into empty row-dividing space, but a glyph cannot
+    # cross the physical midpoint. Any excluded source pixels must prove
+    # specks or a separately identified table rule.
+    if b<T and not _peripheral_region(image,max(0,math.floor(b)),T,x0,x1,hh):return None
+    if d>B and not _peripheral_region(image,B,min(h,math.ceil(d)),x0,x1,hh):return None
+    margin=max(2,round(min(w,h)*.0015))
+    # Overlap with another source token inside the active text band is
+    # still ambiguous. Its padded whitespace outside the band is not ink.
     for t in tokens:
         if t is owner:continue
         x0,x1=round(t['x0']*w),round(t['x1']*w);y0,y1=round(t['y0']*h),round(t['y1']*h)
-        il,ir,it,ib=max(L,x0),min(R,x1),max(T,y0),min(B,y1)
+        il,ir,it,ib=max(L,x0),min(R,x1),max(at,y0),min(ab,y1)
         if il<ir and it<ib and (image[it:ib,il:ir]<235).any():return None
-    raw=image[T:B,L:R].copy()
+    # Preserve the whole original header cell horizontally; inspect the
+    # row-exterior vertical space separately instead of treating scan dots
+    # at a midpoint as part of a digit. Never trim actual number-height ink.
+    raw=image[at:ab,L:R].copy()
     yy,xx=np.where(raw<205)
     if not len(xx):return None
     xl,xr,yt,yb=int(xx.min()),int(xx.max()+1),int(yy.min()),int(yy.max()+1)
-    if min(xl,yt,R-L-xr,B-T-yb)<2:return None
-    margin=max(2,round(min(w,h)*.0015))
-    if xl+L<a-margin or xr+L>c+margin or yt+T<b-margin or yb+T>d+margin:return None
+    if min(xl,R-L-xr)<2 or min(yt,ab-at-yb)<1:return None
+    if xl+L<a-margin or xr+L>c+margin or yt+at<b-margin or yb+at>d+margin:return None
     ax,bx=max(0,math.floor(a-L-margin)),min(raw.shape[1],math.ceil(c-L+margin))
-    ay,by=max(0,math.floor(b-T-margin)),min(raw.shape[0],math.ceil(d-T+margin))
-    if any(not micro_blank(v,aligned=False) for v in (raw[:ay],raw[by:]) if v.size):return None
-    if any(not micro_blank(v) for v in (raw[ay:by,:ax],raw[ay:by,bx:]) if v.size):return None
-    # Keep all faint outer marks in the cropped cell with white margin.
+    if any(not micro_blank(v) for v in (raw[:,:ax],raw[:,bx:]) if v.size):return None
+    # Keep all faint marks in the active cell. A leading minus or omitted
+    # digit in whole header lane must remain visible or veto the crop.
     yy,xx=np.where(raw<245)
     if not len(xx):return None
     pad=max(2,round(h*.0007))
@@ -217,21 +482,43 @@ def sign_proof(raw,sign):
     return sign!='-' or all(minus)
 
 def read_proofs(image,ts,requests,neighbors,reader=None):
-    """Request independent page-crop OCR through the existing offline worker."""
-    from ocr_worker import make_engine,recognize_crops
-    jobs=[];keys=[]
+    """Direct independent cell OCR. A lower-confidence primary or an
+    inconclusive crop read needs corroboration from two original-pixel
+    views. A confident contradictory numeric reading is never voted away."""
+    import cv2,math
+    jobs=[];keys=[];h=image.shape[0]
     for key,y,lane in requests:
         proof=crop_box(image,ts,y,lane,neighbors)
         if proof is None:continue
-        val,im=proof;jobs.append(im);keys.append((key,val))
+        val,im=proof;bounds=row_window(y,neighbors,h)
+        if bounds is None:continue
+        T,B=bounds;owners=[v for v in ts if lane[0]<=v['x']<lane[1] and T<=v['y']*h<B]
+        if len(owners)!=1:continue
+        jobs.append(im);keys.append((key,val,owners[0]['s']))
     if not jobs:return {}
     reader={} if reader is None else reader
-    if 'engine' not in reader:reader['engine']=make_engine(2)
-    engine=reader['engine'];reads=[]
-    for i in range(0,len(jobs),48):reads.extend(recognize_crops(engine,jobs[i:i+48]))
+    reads=_read_crops(jobs,reader)
     if len(reads)!=len(keys):return {}
-    return {k:v[0] for (k,v),(s,q) in zip(keys,reads)
-            if type(q) in (int,float) and math.isfinite(q) and .90<=q<=1 and signed(s)==v}
+    accepted={};pending=[];extra=[]
+    def high(s,q):return type(q) in (int,float) and math.isfinite(q) and .90<=q<=1 and signed(s) is not None
+    for i,((key,val,quality),(s,q)) in enumerate(zip(keys,reads)):
+        got=signed(s);good=high(s,q) and got==val
+        if high(s,q) and got!=val:continue
+        if good and quality>=.85:accepted[key]=val[0];continue
+        # Same complete original cell, only whitespace and scale differ.
+        # No threshold or stroke shape is edited, no value inferred from a
+        # subtotal. The raw first view must not contradict the source.
+        im=jobs[i];pad=cv2.copyMakeBorder(im,5,5,9,9,cv2.BORDER_CONSTANT,value=(255,255,255))
+        scaled=cv2.resize(im,None,fx=2,fy=2,interpolation=cv2.INTER_CUBIC)
+        extra.extend([pad,scaled]);pending.append((key,val,good))
+    again=_read_crops(extra,reader)
+    if len(again)==len(extra):
+        for (key,val,good),r1,r2 in zip(pending,again[::2],again[1::2]):
+            if any(high(s,q) and signed(s)!=val for s,q in (r1,r2)):continue
+            n=int(good)+sum(high(s,q) and signed(s)==val for s,q in (r1,r2))
+            if n>=2:accepted[key]=val[0]
+    return accepted
+
 
 def _count(ts,y,cols):
     """A missing printed count need not invent one; a present bad count vetoes."""
@@ -265,15 +552,15 @@ def recover(pg,g,baseline,end,page_rows,result,reader=None):
     if image is None or image.shape!=(pg['height'],pg['width']):return
     ys=[row.get('source_y') for row in page_rows]
     if any(type(y) not in (float,int) for y in ys) or len(set(ys))!=len(ys) or ys!=sorted(ys):return
-    marks=summary_rows(ts,cols,baseline,end)
+    reader={} if reader is None else reader
+    kinds=summary_labels(image,ts,cols,baseline,end,ys,reader)
+    marks=list(kinds)
     if not marks:return
     cols=lanes(g,ts,ys+marks)
     if cols is None:return
     source_cols=source_cell_lanes(header_cols,cols)
     # More than one physical field claiming the same pixels is ambiguous.
     if source_cols['original_amount'][1]>source_cols['billed_principal'][0]:return
-    marks=summary_rows(ts,cols,baseline,end)
-    if not marks:return
     # Limit to the independently delimited header-to-terminal region. Review
     # remains mandatory for unresolved pages/continuations.
     trailing=[m for m in marks if m>max(ys)+.002]
@@ -303,8 +590,8 @@ def recover(pg,g,baseline,end,page_rows,result,reader=None):
     for ordinal,mark in enumerate(marks,1):
         ids=[i for i,y in enumerate(ys) if lower<=y<mark-.003]
         lower=mark+.003
-        if not ids or mark_kind(ts,cols,mark) not in ('purchase','grand'):continue
-        nonp=[i for i in ids if adjustment_candidate(page_rows[i],positions,ys[i],image,cols,source_cols,neighbors)]
+        if not ids or kinds.get(mark) not in ('purchase','grand'):continue
+        nonp=[i for i in ids if adjustment_candidate(page_rows[i],positions,ys[i],image,cols,source_cols,neighbors,reader)]
         if nonp:
             # Adjustment rows may be printed *inside* the purchase table.
             # Exclusion requires a separate explicit discount subtotal with
@@ -312,7 +599,7 @@ def recover(pg,g,baseline,end,page_rows,result,reader=None):
             next_marks=marks[ordinal:]
             adjustment_marks=[]
             for upcoming in next_marks:
-                kind=mark_kind(ts,cols,upcoming)
+                kind=kinds.get(upcoming)
                 if kind=='grand' or any(mark<y<upcoming for y in ys):break
                 if kind=='adjustment':adjustment_marks.append(upcoming)
             if len(adjustment_marks)!=1:continue
@@ -341,7 +628,7 @@ def recover(pg,g,baseline,end,page_rows,result,reader=None):
         # A page-local purchase grand total must independently account for
         # all purchases, while the explicit discount count accounts for the
         # preserved non-monetary rows. Never silently omit a malformed row.
-        grands=[m for m in marks if mark_kind(ts,cols,m)=='grand' and m>max(ys)]
+        grands=[m for m in marks if kinds.get(m)=='grand' and m>max(ys)]
         if len(grands)!=1 or sorted(all_purchase+excluded)!=list(range(len(page_rows))):return
         grand=grands[0];grand_count,ok=_count(ts,grand,cols)
         if not ok or grand_count!=len(all_purchase):return

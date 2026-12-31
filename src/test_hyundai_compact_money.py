@@ -5,7 +5,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 from hyundai_compact import parse,header
-from hyundai_compact_money import signed,sign_proof,micro_blank,lanes
+from hyundai_compact_money import signed,sign_proof,micro_blank,lanes,_peripheral_region
 from card_table import page_tokens
 from dispatch import parse_document
 
@@ -190,6 +190,50 @@ class CompactMoney(unittest.TestCase):
                     out=parse_document(d,'HYUNDAI')
                 self.assertEqual(len(out['rows']),4)
                 self.assertTrue(all('original_amount' in x['field_issues'] and 'billed_principal' in x['field_issues'] for x in out['rows']))
+    def test_split_source_summary_fragments_need_independent_label_agreement(self):
+        for valid in (True,False):
+            with self.subTest(valid=valid),tempfile.TemporaryDirectory() as td:
+                d=fixture(td);pg=d['pages'][0];tokens=[]
+                # Raw source label stays whole and unchanged; detector has
+                # split and mistranscribed fragments, or omitted a prefix.
+                parts={'일시불 소계':['일','시','블소계'],
+                       '청구할인 소계':['할','인소계'],'총합계':['총','합계']}
+                for t in pg['tokens']:
+                    if t['text'] not in parts:tokens.append(t);continue
+                    words=parts[t['text']];l,y0,r,y1=t['box']
+                    for i,x in enumerate(words):
+                        z=dict(t,text=x,score=.78 if x=='블소계' else .99,
+                               box=[l+(r-l)*i/len(words),y0,l+(r-l)*(i+1)/len(words),y1]);tokens.append(z)
+                pg['tokens']=tokens
+                label_reads=['일시불소계','일시불소계' if valid else '할인소계',
+                             '청구할인소계','청구할인소계','총합계','총합계']
+                with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=[[(t,.99) for t in label_reads],[(t,.99) for t in ['1000','600','1000','600','-300','-100','1100','1100']]]) as rd:
+                    r=parse_document(d,'HYUNDAI')
+                self.assertEqual(len(r['rows']),4)
+                if valid:
+                    self.assertEqual(rd.call_count,2);self.assertEqual(sum('billed_principal' in x.get('confirmed_fields',[]) for x in r['rows']),3)
+                else:self.assertTrue(all('billed_principal' in x['field_issues'] for x in r['rows']))
+    def test_low_primary_confidence_requires_two_high_agreeing_source_views(self):
+        for valid in (True,False):
+            with self.subTest(valid=valid),tempfile.TemporaryDirectory() as td:
+                d=fixture(td,adjust=False);pg=d['pages'][0]
+                t=next(t for t in pg['tokens'] if t['text']=='1000');t['score']=.82
+                first=[(t,.99) for t in ['1000','600','1000','600','-300','-100','1100']]
+                extra=[('1000',.99),('1000' if valid else '1001',.99)]
+                with patch('ocr_worker.make_engine',return_value=object()),patch('ocr_worker.recognize_crops',side_effect=[first,extra]):
+                    r=parse_document(d,'HYUNDAI')
+                self.assertEqual('original_amount' in r['rows'][0].get('confirmed_fields',[]),valid)
+                self.assertIn('billed_principal',r['rows'][0].get('confirmed_fields',[]))
+                self.assertIn('original_amount',r['rows'][1].get('confirmed_fields',[]))
+    def test_outer_rule_requires_wide_physical_source_and_never_erases_local_stroke(self):
+        im=np.full((120,1000),255,np.uint8)
+        # Scan rule across independently located neighboring cells, tilted.
+        cv2.line(im,(30,44),(970,51),100,2)
+        self.assertTrue(_peripheral_region(im,42,54,420,590,25))
+        # Same dark stroke limited to one possible amount cannot be treated
+        # as a layout rule; original hidden symbol test still runs above.
+        im=np.full_like(im,255);cv2.line(im,(430,47),(575,48),100,2)
+        self.assertFalse(_peripheral_region(im,42,54,420,590,25))
     def test_numeric_and_blank_guards(self):
         for x in ('12 34','O','-','1.23','1,00','12 000','− 10'):
             self.assertIsNone(signed(x),x)
