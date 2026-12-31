@@ -217,8 +217,15 @@ def deskew(gray,left,span,y0,y1):
         p=cv2.morphologyEx(x,cv2.MORPH_OPEN,np.ones((1,25),np.uint8)).sum(1)
         return np.sort(p)[-8:].sum()
     coarse=max(np.arange(-.035,.0351,.0025),key=quality)
+    # Preserve the established search for ordinary pages. A boundary peak
+    # can indicate a slightly more skewed scan. Search a bounded extension;
+    # the independent header, rules and row witnesses below still must pass.
+    extended=abs(coarse)>=.0349
+    if extended:
+        coarse=max(np.arange(-.055,.0551,.0025),key=quality)
+        if abs(coarse)>=.0549:raise ValueError('skew outside supported range')
     slope=float(max(np.arange(coarse-.0025,coarse+.0026,.00025),key=quality))
-    if abs(slope)>.035:raise ValueError('표 기울기 범위 미확정')
+    if abs(slope)>(.0545 if extended else .035):raise ValueError('표 기울기 범위 미확정')
     return cv2.warpAffine(gray,mat(slope),(w,h),flags=cv2.INTER_LINEAR,borderValue=255),slope
 
 def physical_bands(gray,l,r,lo,hi,threshold,exclude):
