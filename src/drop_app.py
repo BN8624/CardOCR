@@ -208,7 +208,8 @@ class DropApp:
         self.busy_drop_notice = False
         self.last = None
         self.status = tk.StringVar(value=("동봉 가상 PDF를 넣으면 자동으로 변환합니다."
-                                         if sys.platform == "win32" else "PDF를 넣으면 자동으로 변환합니다."))
+                                         if sys.platform == "win32" and strict_trial
+                                         else "로컬 PDF를 넣으면 자동으로 변환합니다."))
         self.path = tk.StringVar(value="")
         root.title("CardOCR · 시험판")
         root.geometry("530x275")

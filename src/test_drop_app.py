@@ -356,6 +356,22 @@ class DropTests(unittest.TestCase):
             del ui, root
             gc.collect()
 
+    def test_initial_message_matches_local_or_strict_mode(self):
+        for strict in (False,True):
+            root=tk.Tk()
+            root.withdraw()
+            ui=app.DropApp(root,strict_trial=strict)
+            try:
+                if strict and sys.platform=="win32":
+                    self.assertIn("동봉 가상 PDF",ui.status.get())
+                else:
+                    self.assertIn("로컬 PDF",ui.status.get())
+                    self.assertNotIn("동봉 가상 PDF",ui.status.get())
+            finally:
+                ui.close()
+                del ui,root
+                gc.collect()
+
     def test_worker_failure_is_not_success(self):
         root = tk.Tk()
         root.withdraw()
