@@ -23,6 +23,9 @@ def add_physical_evidence(doc,result):
   for row in rows:
    y=row.get('source_y')
    matches=[identity for pos,identity in zip(centers,inv) if isinstance(y,(int,float)) and abs(y-pos)<=.0065]
-   if len(matches)==1:row['physical_row_id']=matches[0]
+   if len(matches)==1:
+    row['physical_row_id']=matches[0]
+    proof=row.get('installment_date_evidence')
+    if proof and proof.get('row_id')=='pending':proof['row_id']=matches[0]
    else:result['errors'].append(f'{page}쪽 최종 행의 독립 원본 위치 대응 미확정')
  return result
