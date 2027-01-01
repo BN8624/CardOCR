@@ -24,12 +24,14 @@ def review_flags(sheet, last_row):
     # ignorable, even when they do not happen to name a monetary column.
     cell_ref = re.compile(re.escape(REVIEW) + r"!([A-U])([1-9][0-9]*)")
     row_ref = re.compile(re.escape(REVIEW) + r" ([1-9][0-9]*)행")
+    summary_header = ("원문 검산 항목", "인쇄값 판독 후보", "확정합(부분합)",
+                      "차액(인쇄−확정합)", "미확정 개수", "검산 범위 행수", "상태")
     summary_seen = False
     for cells in sheet.iter_rows(min_row=6, max_col=7, values_only=True):
         if all(v is None or v == "" for v in cells):
             continue  # tolerate inserted blank lines without losing later flags
         kind, location = cells[0], cells[1]
-        if (kind, location) == ("원문 검산 항목", "인쇄값 판독 후보"):
+        if cells == summary_header:
             if summary_seen:
                 raise ValueError("duplicate review summary header")
             summary_seen = True
@@ -41,9 +43,11 @@ def review_flags(sheet, last_row):
             # a misspelled kind or a bare Excel reference such as L2.
             if (not isinstance(kind, str) or not kind.strip()
                 or kind.strip() in ("거래", "별도조정", "문서 검토")
-                or kind != kind.strip()
+                or kind != kind.strip() or kind.startswith("=")
                 or any(v is not None and not valid_money(v) for v in cells[1:6])
-                or not isinstance(cells[6], str) or not cells[6].strip()):
+                or any(v is not None and v < 0 for v in cells[4:6])
+                or not isinstance(cells[6], str) or not cells[6].strip()
+                or cells[6].startswith("=")):
                 raise ValueError("malformed review summary row")
             continue
         if kind == "문서 검토":

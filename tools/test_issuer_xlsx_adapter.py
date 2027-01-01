@@ -17,8 +17,9 @@ class AdapterTests(unittest.TestCase):
                 if location is not None: review.cell(i,2,location)
                 review.cell(i,4,"당월 결제원금")
             if summary:
-                review.cell(8+len(review_locations),1,"원문 검산 항목")
-                review.cell(8+len(review_locations),2,"인쇄값 판독 후보")
+                for c, header in enumerate(("원문 검산 항목", "인쇄값 판독 후보",
+                    "확정합(부분합)", "차액(인쇄−확정합)", "미확정 개수", "검산 범위 행수", "상태"), 1):
+                    review.cell(8+len(review_locations),c,header)
                 if after_summary is not None:
                     review.cell(9+len(review_locations),1,after_summary[0])
                     review.cell(9+len(review_locations),2,after_summary[1])
