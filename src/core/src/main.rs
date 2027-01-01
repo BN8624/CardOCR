@@ -51,6 +51,7 @@ struct Row {
     date_source: Option<String>,
     // Review-only printed MM/DD; never a complete or approved transaction date.
     printed_month_day: Option<String>,
+    installment_date_evidence: Option<InstallmentDateEvidence>,
     period_source: Option<String>,
     segment_start_page: Option<u32>,
     date_blank_eligible: Option<bool>,
@@ -59,9 +60,11 @@ struct Row {
     statement_scope: Option<String>,
     statement_card_verified: Option<bool>,
     period_end: Option<String>,
+    period_start: Option<String>,
     period_end_source: Option<String>,
     date_role: Option<String>,
     original_date: Option<String>,
+    source_date: Option<String>,
     policy_evidence_date: Option<String>,
     ancillary_nonbilling_verified: Option<bool>,
     linked_source: Option<String>,
@@ -70,6 +73,24 @@ struct Row {
     confirmed_fields: Vec<String>,
     arithmetic_candidate_fields: Vec<String>,
 }
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct InstallmentDateEvidence {
+    primary: String,
+    reread: String,
+    installment_primary: String,
+    installment_reread: String,
+    primary_score: f64,
+    reread_score: f64,
+    installment_primary_score: f64,
+    installment_reread_score: f64,
+    start: String,
+    end: String,
+    page: u32,
+    row_id: String,
+    source: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Check {
@@ -146,6 +167,7 @@ struct Summary {
     recomputed_checks: usize,
     user_supplied_period_rows: usize,
     policy_date_rows: usize,
+    installment_year_unknown_rows: usize,
     review_saved: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     review_source_items: Vec<review::ReviewSourceItem>,
@@ -227,6 +249,71 @@ fn partial_date(s: &str) -> bool {
         .zip(d.ok())
         .is_some_and(|(m, d)| ExcelDateTime::from_ymd(2000, m, d).is_ok())
 }
+// A segment attestation is not a license to apply one year across a
+// statement-month boundary. Inspect original partial dates, and independently
+// recover the month from an already-expanded user date when necessary.
+fn hyundai_mixed_user_segments(p: &Parsed) -> BTreeSet<u32> {
+    let mut mixed = BTreeSet::new();
+    if p.issuer != "HYUNDAI" { return mixed; }
+    let mut sides = std::collections::BTreeMap::<u32, (u8, bool, bool)>::new();
+    for c in &p.verified_segments {
+        if c.attestation && is_month(&c.statement_month) {
+            if let Ok(month) = c.statement_month[5..].parse::<u8>() {
+                sides.insert(c.start_page, (month, false, false));
+            }
+        }
+    }
+    let partial_month = |v: &str| -> Option<u8> {
+        if !partial_date(v) { return None; }
+        let canonical = v.trim().replace(['.', '/'], "-");
+        canonical.split_once('-')?.0.parse().ok()
+    };
+    for r in &p.rows {
+        let Some((month, after, through)) = r.segment_start_page.and_then(|s| sides.get_mut(&s)) else {
+            continue;
+        };
+        for m in [
+            r.source_date.as_deref().and_then(partial_month),
+            r.date.as_deref().and_then(|v| {
+                if r.date_source.as_deref() == Some("user") {
+                    date_parts(v).map(|(_, m, _)| m).or_else(|| partial_month(v))
+                } else { partial_month(v) }
+            }),
+        ].into_iter().flatten() {
+            if m > *month { *after = true; } else { *through = true; }
+        }
+    }
+    for (start, (_, after, through)) in sides {
+        if after && through { mixed.insert(start); }
+    }
+    mixed
+}
+
+// Independently check, but never synthesize, the user-supplied date.
+// Pick the most recent valid MM/DD on or before the statement month end.
+fn hyundai_user_date_is_most_recent(r: &Row, c: &VerifiedSegment) -> bool {
+    if !is_month(&c.statement_month) { return false; }
+    let Some(actual) = r.date.as_deref().and_then(date_parts) else { return false; };
+    let Some(source) = r.source_date.as_deref() else { return false; };
+    if !partial_date(source) { return false; }
+    let normalized = source.trim().replace(['.', '/'], "-");
+    let Some((m, d)) = normalized.split_once('-') else { return false; };
+    if m.parse::<u8>().ok() != Some(actual.1) || d.parse::<u8>().ok() != Some(actual.2) { return false; }
+    let Ok(year) = c.statement_month[..4].parse::<u16>() else { return false; };
+    let Ok(month) = c.statement_month[5..].parse::<u8>() else { return false; };
+    // In the billing month's own month, date_parts checks the actual day
+    // count including leap years. Earlier valid months are also before end.
+    for candidate_year in (1900..=year).rev() {
+        let candidate = (candidate_year, actual.1, actual.2);
+        if candidate_year == year && actual.1 > month { continue; }
+        let canonical = format!("{candidate_year:04}-{:02}-{:02}", actual.1, actual.2);
+        if date_parts(&canonical).is_some() {
+            return actual == candidate && actual.0 == c.transaction_year;
+        }
+    }
+    false
+}
+
 fn is_month(s: &str) -> bool {
     let p: Vec<_> = s.split('-').collect();
     p.len() == 2
@@ -642,6 +729,67 @@ fn physical_evidence(p: &Parsed) -> (BTreeSet<u32>, Vec<String>) {
 fn physical_evidence_errors(p: &Parsed) -> Vec<String> {
     physical_evidence(p).1
 }
+fn independently_installment_month_day(p: &Parsed, r: &Row) -> Option<String> {
+    if !matches!(p.issuer.as_str(),"NH"|"SAMSUNG") || r.kind.as_deref()!=Some("할부")
+        || (r.date.is_some() && r.date_source.as_deref()!=Some("printed_installment_period")) || (r.date.is_none() && r.date_source.is_some()) || r.date_blank_eligible==Some(true)
+        || r.date_blank_verified==Some(true) || r.date_role.is_some() || r.policy_evidence_date.is_some()
+        || r.ancillary_nonbilling_verified==Some(true) || r.linked_source.is_some()
+        || r.cancel.as_ref().is_some_and(|v| v!=&Value::Bool(false) && v!=&Value::Null)
+        || r.field_issues.values().any(|v| !v.is_empty()) {return None}
+    let e=r.installment_date_evidence.as_ref()?;
+    if ![e.primary_score,e.reread_score,e.installment_primary_score,e.installment_reread_score].iter().all(|q|(0.85..=1.0).contains(q)){return None}
+    if r.page!=Some(e.page) || r.physical_row_id.as_deref()!=Some(e.row_id.as_str())
+        || r.source.as_deref()!=Some(e.source.as_str()) || e.row_id.is_empty() || e.source.is_empty()
+        || !physical_evidence(p).0.contains(&e.page) {return None}
+    let md=|v:&str| -> Option<String> {
+        let a=v.trim().replace(['.','/'],"-");let (m,d)=a.split_once('-')?;
+        if ![m,d].iter().all(|x| (1..=2).contains(&x.len())&&x.bytes().all(|b|b.is_ascii_digit())) {return None}
+        let (m,d)=(m.parse::<u8>().ok()?,d.parse::<u8>().ok()?);
+        let c=format!("{m:02}-{d:02}");if !partial_date(&c){return None} Some(c)
+    };
+    let pair=|v:&str| -> Option<(i64,i64)> {
+        let v=v.trim().replace('／',"/");let (a,b)=v.split_once('/')?;
+        if ![a,b].iter().all(|x| (1..=2).contains(&x.len())&&x.bytes().all(|b|b.is_ascii_digit())) {return None}
+        let (a,b)=(a.parse::<i64>().ok()?,b.parse::<i64>().ok()?);
+        (1<=b && b<=a && a<=99).then_some((a,b))
+    };
+    let day=md(&e.primary)?;
+    if md(&e.reread)?!=day || r.original_date.as_deref().is_some_and(|v|md(v).as_deref()!=Some(day.as_str())){return None}
+    let (term,round)=pair(&e.installment_primary)?;
+    if pair(&e.installment_reread)?!=(term,round) || r.installment_months.as_ref()?.as_i64()!=Some(term)
+        || r.installment_round.as_ref()?.as_i64()!=Some(round){return None}
+    if !exact_iso_date(&e.start) || !exact_iso_date(&e.end) || e.start>=e.end {return None}
+    // Compute day span without treating the unknown transaction year as a candidate.
+    let ordinal=|v:&str| -> Option<i64> {
+        let (y,m,d)=date_parts(v)?;let y=i64::from(y);let leap=|n:i64| n%4==0&&(n%100!=0||n%400==0);
+        let mut n=365*(y-1)+(y-1)/4-(y-1)/100+(y-1)/400;
+        for i in 1..m {n+=match i{2=>if leap(y){29}else{28},4|6|9|11=>30,_=>31};}
+        Some(n+i64::from(d))
+    };
+    if !(25..=35).contains(&(ordinal(&e.end)?-ordinal(&e.start)?)){return None}
+    if r.usage_period_end_month.as_deref().is_some_and(|x|x!=&e.end[..7]){return None}
+    let scope=r.statement_scope.as_deref()?;
+    if scope.is_empty() || p.rows.iter().filter(|v|v.statement_scope.as_deref()==Some(scope))
+        .any(|v|v.period_start.as_deref().is_some_and(|x|x!=e.start) || v.period_end.as_deref().is_some_and(|x|x!=e.end)
+            || v.usage_period_end_month.as_deref().is_some_and(|x|x!=&e.end[..7])) {return None}
+    if r.period_start.as_deref()!=Some(e.start.as_str()) || r.period_end.as_deref()!=Some(e.end.as_str())
+        || r.period_end_source.as_deref()!=Some("printed_installment_window"){return None}
+    if text(&r.merchant).trim().is_empty() || r.original_amount.is_none() || r.billed_principal.is_none() || r.billed_amount.is_none()
+        || r.original_amount.is_some_and(|x|x<0) || r.billed_principal.is_some_and(|x|x<0){return None}
+    // At least one real, matching printed primary control must recompute. All
+    // other controls and fields remain subject to the normal validator.
+    if !p.checks.iter().any(|c| c.ok && c.printed_control_verified && c.expected.is_some() && c.expected==c.actual
+        && matches!(c.metric.as_deref(),Some("billed_principal"|"billed_amount"))
+        && review::matches_check(c,r) && recompute(p,c)==c.expected){return None}
+    if round==1 {
+        if p.issuer!="NH" || r.date_source.as_deref()!=Some("printed_installment_period") {return None}
+        let (sy,_,_)=date_parts(&e.start)?;let (ey,_,_)=date_parts(&e.end)?;
+        let mut candidates=Vec::new();
+        for y in sy..=ey {let full=format!("{y:04}-{day}");if exact_iso_date(&full) && full>=e.start && full<=e.end {candidates.push(full);}}
+        if candidates.len()!=1 || r.date.as_deref()!=Some(candidates[0].as_str()){return None}
+    } else if r.date.is_some(){return None}
+    Some(day)
+}
 fn validate(p: &Parsed) -> Summary {
     let mut errors = p.errors.clone();
     errors.extend(physical_evidence_errors(p));
@@ -747,6 +895,7 @@ fn validate(p: &Parsed) -> Summary {
         errors.push("최종 거래행으로 원본 금액을 다시 대조할 수 없습니다.".into())
     }
     let mut partial_date_count = 0;
+    let mut installment_year_unknown_rows=0;
     let mut missing_month_count = 0;
     let mut row_sources = BTreeSet::new();
     let mut user_supplied_period_rows = 0usize;
@@ -828,7 +977,12 @@ fn validate(p: &Parsed) -> Summary {
         if text(&r.merchant).trim().is_empty() {
             errors.push(format!("{n}행 가맹점 또는 조정 설명 누락"));
         }
+        let permitted_installment=independently_installment_month_day(p,r).is_some();
+        if r.installment_date_evidence.is_some() && !permitted_installment {
+            errors.push(format!("{n}행 원문 월일/할부연도 증거 불일치"));
+        }
         match r.date.as_deref() {
+            None if permitted_installment => installment_year_unknown_rows+=1,
             Some(d) if date_parts(d).is_some() => {}
             Some(d) if partial_date(d) => partial_date_count += 1,
             _ => errors.push(format!("{n}행 이용일을 확인하지 못했습니다.")),
@@ -934,7 +1088,13 @@ fn validate(p: &Parsed) -> Summary {
     warnings.dedup();
     Summary {
         status: if errors.is_empty() {
-            if user_supplied_period_rows > 0 && policy_date_rows > 0 {
+            if installment_year_unknown_rows > 0 {
+                let mut tags=Vec::new();
+                if user_supplied_period_rows>0 {tags.push("사용자 연월 입력");}
+                if policy_date_rows>0 {tags.push("무일자 업무규칙");}
+                tags.push("할부연도 미확인");
+                format!("검산통과({})",tags.join("·"))
+            } else if user_supplied_period_rows > 0 && policy_date_rows > 0 {
                 "검산통과(사용자 연월·무일자 규칙)".into()
             } else if user_supplied_period_rows > 0 {
                 "검산통과(사용자 연월 입력)".into()
@@ -963,6 +1123,7 @@ fn validate(p: &Parsed) -> Summary {
         recomputed_checks,
         user_supplied_period_rows,
         policy_date_rows,
+        installment_year_unknown_rows,
         review_saved: false,
         review_source_items: Vec::new(),
         review_unknown_cells: 0,
@@ -1137,6 +1298,10 @@ fn write_xlsx(p: &Parsed, path: &Path) -> AnyResult<()> {
                 note.push_str(" / ");
             }
             note.push_str(policy_note);
+        }
+        if let Some(day)=independently_installment_month_day(p,r).filter(|_|r.date.is_none()) {
+            if !note.is_empty(){note.push_str(" / ");}
+            note.push_str(&format!("원문 이용일 {day}, 연도 미확인"));
         }
         append_month_provenance(&mut note, r);
         write(8, &note)?;
@@ -1594,6 +1759,8 @@ mod tests {
             transaction_year: 2025,
             attestation: true,
         });
+        assert!(!validate(&p).errors.is_empty(), "missing source MM/DD must block");
+        p.rows[0].source_date = Some("12-31".into());
         let r = validate(&p);
         assert!(r.errors.is_empty());
         assert_eq!(r.user_supplied_period_rows, 1);

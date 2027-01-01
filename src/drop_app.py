@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, ttk, simpledialog, messagebox
 from pathlib import Path
 from output_validation import REVIEW_SUFFIX,NORMAL_STATUSES,expected_review,validated_output
 
@@ -68,13 +68,22 @@ def output_folder(source, folder=None):
 
 
 
-def conversion_args(source, output, *, strict_trial=False):
+def conversion_args(source, output, *, strict_trial=False, period_attestation=None):
     # The normal main CLI already writes the full 21-column schema. Do not
     # use the unpublished 06 --full mode or bypass any main parser/core gate.
     args = [sys.executable, str(BASE / "convert.py"), str(source), str(output),
             "--issuer", "auto", "--review"]
     if sys.platform == "win32" and not strict_trial:
         args.append("--local-pdf")
+    if period_attestation is not None:
+        if sys.platform!="win32" or strict_trial:
+            raise ValueError("현대 기간 입력은 Windows 로컬 PDF에서만 지원합니다.")
+        digest, segments = period_attestation
+        from period_context import validate_segments
+        if not isinstance(digest,str) or len(digest)!=64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("PDF 원본 확인값이 올바르지 않습니다.")
+        args.extend(["--verified-segments-json",json.dumps(validate_segments(segments)),
+                     "--verified-segments-source-sha256",digest])
     return args
 
 
@@ -160,7 +169,7 @@ def publish_unique(produced, source, folder, review):
     raise OSError("새 Excel 파일 이름을 만들지 못했습니다.")
 
 
-def convert_selected(value, notify=lambda _: None, *, folder=None, strict_trial=False):
+def convert_selected(value, notify=lambda _: None, *, folder=None, strict_trial=False, period_attestation=None):
     source = source_pdf(value)
     destination = output_folder(source, folder)
     source_hash = None
@@ -169,11 +178,15 @@ def convert_selected(value, notify=lambda _: None, *, folder=None, strict_trial=
             raise ValueError("PDF size exceeds local conversion limit")
         with source.open("rb") as f:
             source_hash = hashlib.file_digest(f,"sha256").hexdigest()
+    if period_attestation is not None and (source_hash is None or period_attestation[0]!=source_hash):
+        raise ValueError("기간 확인 후 PDF가 변경되었습니다.")
     # Only this worker owns the staging directory. The unchanged CLI performs
     # its local snapshot and worker network/download protections before OCR.
     with tempfile.TemporaryDirectory(prefix=".cardocr-", dir=destination) as td:
         normal = Path(td) / "converted.xlsx"
-        rc, summary = run_cli(conversion_args(source, normal,strict_trial=strict_trial), notify)
+        args=conversion_args(source, normal,strict_trial=strict_trial) if period_attestation is None else conversion_args(
+            source, normal,strict_trial=strict_trial,period_attestation=period_attestation)
+        rc, summary = run_cli(args, notify)
         produced, review = validated_output(rc, summary, normal)
         if source_hash is not None:
             source_pdf(source)
@@ -185,11 +198,11 @@ def convert_selected(value, notify=lambda _: None, *, folder=None, strict_trial=
     return result, review, summary["rows"], summary["status"]
 
 
-def conversion_worker(src, folder, events, strict_trial=False):
+def conversion_worker(src, folder, events, strict_trial=False, period_attestation=None):
     # The worker owns no Tk widget or variable. Its last action is a queue
     # result; the UI joins it before releasing the busy state.
     try:
-        value = convert_selected(src, lambda p: events.put(("page", p)), folder=folder,strict_trial=strict_trial)
+        value = convert_selected(src, lambda p: events.put(("page", p)), folder=folder,strict_trial=strict_trial,period_attestation=period_attestation)
         events.put(("done", value))
     except Exception as exc:
         events.put(("fail", str(exc)[:350] or "변환에 실패했습니다."))
@@ -211,6 +224,7 @@ class DropApp:
                                          if sys.platform == "win32" and strict_trial
                                          else "로컬 PDF를 넣으면 자동으로 변환합니다."))
         self.path = tk.StringVar(value="")
+        self.attest_next = tk.BooleanVar(value=False)
         root.title("CardOCR · 시험판")
         root.geometry("530x275")
         root.minsize(425, 250)
@@ -240,6 +254,8 @@ class DropApp:
         self.open_button = ttk.Button(row, text="엑셀 열기", command=self.open_result,
                                       state="disabled")
         self.open_button.pack(side="right")
+        self.attest_button = ttk.Checkbutton(box,text="현대 청구월/이용연도 직접 확인 입력",variable=self.attest_next)
+        if sys.platform=="win32" and not strict_trial:self.attest_button.pack(anchor="w",pady=(4,0))
         self.drop = None
         try:
             from win_file_drop import FileDrop
@@ -291,6 +307,23 @@ class DropApp:
         if path:
             self.submit((path,))
 
+    def confirm_period(self, source):
+        # One-shot prompt, bound to the selected local file before any user
+        # input; cancellation never leaves context for a later PDF.
+        from period_context import parse_segments_text
+        if not 0<source.stat().st_size<=300*1024*1024:raise ValueError("PDF size exceeds local conversion limit")
+        with source.open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+        raw=simpledialog.askstring("현대카드 기간 확인 입력",
+            source.name+"\n구간 시작 쪽, 청구월, 직접 확인한 이용연도 (예: 1,2032-01,2031). "
+            "구간은 ';'로 구분하세요. 혼합 연도 및 과거 할부 연도는 추정하지 마세요.",
+            parent=self.root)
+        if raw is None or not raw.strip():return None
+        confirmed=messagebox.askyesno("원문 기간 확인",
+            "각 구간의 청구월과 연도 없는 거래의 동일 이용연도를 직접 확인하셨습니까? "
+            "과거 할부는 원문 연도만 사용합니다. 혼합 연도 구간은 입력하지 마세요.",parent=self.root)
+        if not confirmed:return None
+        return digest,parse_segments_text(raw,True)
+
     def submit(self, files):
         # Both chooser and drop use exactly this entry point.
         if self.running or self.choosing or self.drop_pending:
@@ -302,7 +335,19 @@ class DropApp:
         except (TypeError, ValueError, OSError, RuntimeError) as exc:
             self.status.set(str(exc)[:300])
             return False
+        attestation=None
+        if self.attest_next.get():
+            self.attest_next.set(False)
+            if sys.platform!="win32" or self.strict_trial:return False
+            self.choosing=True
+            try:
+                attestation=self.confirm_period(src)
+            except (ValueError,OSError) as exc:
+                self.status.set(str(exc)[:300]);return False
+            finally:self.choosing=False
+            if attestation is None:return False
         self.running = True
+        self.attest_button.configure(state="disabled")
         self.busy_drop_notice = False
         self.last = None
         self.path.set("")
@@ -312,11 +357,12 @@ class DropApp:
 
         try:
             self.worker = threading.Thread(target=conversion_worker,
-                                           args=(src, self.folder, self.q,self.strict_trial), daemon=False)
+                                           args=(src, self.folder, self.q,self.strict_trial,attestation), daemon=False)
             self.worker.start()
         except RuntimeError:
             self.worker = None
             self.running = False
+            self.attest_button.configure(state="normal")
             self.progress.stop()
             self.status.set("변환 실행을 시작하지 못했습니다.")
             return False
@@ -340,6 +386,7 @@ class DropApp:
                     self.worker.join()
                     self.worker = None
                 self.running = False
+                self.attest_button.configure(state="normal")
                 self.progress.stop()
                 if kind == "fail":
                     self.conversion_status("변환 중단: " + value)

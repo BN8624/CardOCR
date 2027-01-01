@@ -236,6 +236,7 @@ fn collect_row(
     i: usize,
     adj: bool,
     proved_pages: &BTreeSet<u32>,
+    mixed_user_segments: &BTreeSet<u32>,
 ) {
     for (k, vs) in &r.field_issues {
         for v in vs {
@@ -268,7 +269,7 @@ fn collect_row(
     if text(&r.merchant).trim().is_empty() {
         add(map, adj, i, "merchant", "가맹점 또는 명시 조정 설명 미판독");
     }
-    if !r.date.as_deref().is_some_and(exact_iso_date) {
+    if !r.date.as_deref().is_some_and(exact_iso_date) && (adj || independently_installment_month_day(p,r).is_none()) {
         add(map, adj, i, "date", "원문 이용일 미확정");
     }
     if invalid_optional_month_evidence(r) {
@@ -346,6 +347,15 @@ fn collect_row(
         }
         let user_date = r.date_source.as_deref() == Some("user");
         let user_month = r.period_source.as_deref() == Some("user");
+        if (user_date || r.source_date.as_deref().is_some_and(partial_date))
+            && r.segment_start_page.is_some_and(|page| mixed_user_segments.contains(&page)) {
+            add(map, adj, i, "date", "혼합 연도 구간의 일괄 이용연도 사용 금지");
+        }
+        if p.issuer == "HYUNDAI" && !user_date
+            && r.source_date.as_deref().is_some_and(partial_date)
+            && r.date.as_deref().and_then(date_parts).is_some() {
+            add(map, adj, i, "date", "연도 없는 원문 이용일의 확장 근거 미확인");
+        }
         if user_date || user_month {
             let c = p
                 .verified_segments
@@ -354,9 +364,14 @@ fn collect_row(
             if user_date
                 && !c.is_some_and(|v| {
                     r.date.as_deref().and_then(date_parts).map(|d| d.0) == Some(v.transaction_year)
+                        && (p.issuer != "HYUNDAI" || r.statement_month.as_deref().is_none_or(|m| m == v.statement_month))
                 })
             {
                 add(map, adj, i, "date", "사용자 제공 이용연도와 구간 불일치");
+            }
+            if p.issuer == "HYUNDAI" && user_date
+                && !c.is_some_and(|v| hyundai_user_date_is_most_recent(r, v)) {
+                add(map, adj, i, "date", "사용자 이용연도가 청구월 말일 이전 가장 최근 원문 월일과 불일치");
             }
             if user_month
                 && !c.is_some_and(|v| {
@@ -525,11 +540,12 @@ fn candidate_scope_ok(
 pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
     let mut issues = BTreeMap::new();
     let (proved_pages, _) = physical_evidence(p);
+    let mixed_user_segments = hyundai_mixed_user_segments(p);
     for (i, r) in p.rows.iter().enumerate() {
-        collect_row(p, &mut issues, r, i, false, &proved_pages);
+        collect_row(p, &mut issues, r, i, false, &proved_pages, &mixed_user_segments);
     }
     for (i, r) in p.adjustments.iter().enumerate() {
-        collect_row(p, &mut issues, r, i, true, &proved_pages);
+        collect_row(p, &mut issues, r, i, true, &proved_pages, &mixed_user_segments);
     }
     // Values outside a successful printed scope are not part of a confirmed
     // document total. Keep a separate row-level review reason, not a fake 0.
@@ -784,11 +800,12 @@ pub(super) fn confirmed_total(p: &Parsed, k: &str, info: &ReviewInfo) -> Option<
 pub(super) fn strict_required_issues(p: &Parsed) -> Vec<String> {
     let mut m = BTreeMap::new();
     let (proved_pages, _) = physical_evidence(p);
+    let mixed_user_segments = hyundai_mixed_user_segments(p);
     for (i, r) in p.rows.iter().enumerate() {
-        collect_row(p, &mut m, r, i, false, &proved_pages);
+        collect_row(p, &mut m, r, i, false, &proved_pages, &mixed_user_segments);
     }
     for (i, r) in p.adjustments.iter().enumerate() {
-        collect_row(p, &mut m, r, i, true, &proved_pages);
+        collect_row(p, &mut m, r, i, true, &proved_pages, &mixed_user_segments);
     }
     // Any field evidence (including an explicit source-required missing cell)
     // must block normal export even when its global parser error was omitted.
@@ -1108,6 +1125,10 @@ pub(super) fn write_review(
             &issue_fmt,
         )?;
         let mut note = with_provenance(r, b("date"), b("statement_month"));
+        if let Some(day)=independently_installment_month_day(p,r).filter(|_|r.date.is_none()) {
+            if !note.is_empty(){note.push_str(" / ");}
+            note.push_str(&format!("원문 이용일 {day}, 연도 미확인"));
+        }
         let count = info
             .issues
             .keys()

@@ -24,8 +24,17 @@ def _printed_range(ts):
 
 def parse(doc):
     r=start('KB','KB 카드 이용내역·이용금액/이번달 결제금액형')
+    r['physical_pages']=[];r['physical_required_pages']=[]
+    from kb_physical import inventory,trailing_ink,total_boundary
+    import hashlib
+    seen_pixels=set()
     for p in doc.get('pages',[]):
         pn=p['page'];label=f'{pn}쪽';tab=Table(p);ts=tab.ts
+        if tab.img is not None:
+            if tab.img.shape!=(p['height'],p['width']):error(r,label+' 원문 이미지와 OCR 좌표 크기 불일치')
+            digest=hashlib.sha256(tab.img.tobytes()).digest()
+            if digest in seen_pixels:error(r,label+' 원문 이미지 중복')
+            seen_pixels.add(digest)
         datehead=[z for z in ts if .04<z['y']<.32 and .08<z['x']<.22 and tight(z['t']) in ('이용일','이용일자')]
         totals=[z for z in ts if .04<z['x']<.38 and re.search(r'합계\d+건',tight(z['t']))]
         # Some OCR engines split 합계, number, 건.
@@ -33,7 +42,8 @@ def parse(doc):
             if .04<z['x']<.25 and tight(z['t'])=='합계' and not any(abs(z['y']-v['y'])<.006 for v in totals):
                 s=tight(tjoin(a for a in nearby(ts,z['y'],.005) if a['x']<.33))
                 if re.search(r'합계\d+건',s):totals.append(z)
-        if not datehead or not totals:error(r,label+' 이용내역 표머리/합계 건수 미확인');continue
+        if totals:datehead=[z for z in datehead if z['y']<min(t['y'] for t in totals)]
+        if len(datehead)!=1 or not totals:error(r,label+' 이용내역 표머리/합계 건수 미확인');continue
         head=datehead[0]; pair=sorted((z for z in totals if z['y']>head['y']+.03),key=lambda z:z['y'])
         if not pair:error(r,label+' 이용내역 끝 미확인');continue
         tot=pair[0];dx=head['x']-.149
@@ -53,11 +63,12 @@ def parse(doc):
             loc=f'{label} {ix}행';row_error_start=len(r['errors'])
             dt=field(r,c['date'],loc+' 이용일',lambda s:_rangedate(s,rg),True)
             merchant=name_field(r,c['merchant'],loc+' 가맹점')
-            orig=field(r,c['orig'],loc+' 이용금액',required=True);pay=field(r,c['pay'],loc+' 이번달 결제금액',required=True)
+            orig=field(r,c['orig'],loc+' 이용금액',won_amount,required=True);pay=field(r,c['pay'],loc+' 이번달 결제금액',won_amount,required=True)
             card=field(r,c['card'],loc+' 카드별칭',tight)
             if card and not re.fullmatch(r'[가-힣A-Za-z]+[0-9*]{1,4}',card):
                 error(r,loc+' 카드별칭 형식 미확인');card=None
             cancel=bool((orig is not None and orig<0) or (pay is not None and pay<0))
+            if orig is not None and pay is not None and orig*pay<0:error(r,loc+' 이번달 결제금액/이용금액 부호 상충')
             loc_text=field(r,c['location'],loc+' 가맹점 소재지',clean)
             def fx_norm(v):
                 v=tight(v)
@@ -82,17 +93,32 @@ def parse(doc):
         mc=re.search(r'합계([\d,]+)건',count_text)
         check(r,label+' 이용건수',amount(mc[1]) if mc else None,len(rows),'rows',pn)
         for key,col,nam in [('original_amount','orig','이용금액'),('billed_amount','pay','이번달 결제금액')]:
-            ex=field(r,xs[-1][col],label+' 합계 '+nam,required=True)
+            ex=field(r,xs[-1][col],label+' 합계 '+nam,won_amount,required=True)
             check(r,label+' '+nam,ex,verified_sum(rows,key,strict=tab.img is not None),key,pn)
+        # Independently establish row IDs from source pixels in each lane.
+        # Token-only diagnostic parses retain existing behavior; they never
+        # receive physical proof and the Rust mandatory gate blocks export.
+        witness=None;adj_witness=[];adjrows=[];adj_end=None
+        r['physical_required_pages'].append(pn)
+        subtotals=cluster([z['y'] for z in ts if head['y']<z['y']<tot['y'] and z['x']<.35
+                           and re.fullmatch(r'(?:카드별)?소계(?:[0-9,]+건)?',tight(z['t']))],.005)
+        if tab.img is not None:
+            if len(subtotals)<=1 and tab.img.shape==(p['height'],p['width']):
+                witness=inventory(tab,cols,head['y']+.005,tot['y']-.0085,ys,
+                    ('date','merchant','orig','pay'),('fx','point'),subtotals[0] if subtotals else None)
+            if not total_boundary(tab,cols,tot['y'],('orig','pay')):witness=None
+            if witness is None:error(r,label+' 거래 독립 원문 물리행 1:1 대응 미확정')
         # Non-included refund/adjustment table is supplementary evidence only.
+
         # Never add it again to either transaction population or monetary sums.
         adjust_head=[z for z in ts if z['y']>tot['y'] and '처리결과' in tight(z['t'])]
+        if len(adjust_head)>1:error(r,label+' 별도조정 표머리 중복')
         if adjust_head:
             ay=adjust_head[0]['y']
             tails=[z for z in totals if z['y']>ay]
-            if not tails:error(r,label+' 별도조정 합계 없음')
+            if len(tails)!=1:error(r,label+' 별도조정 합계 없음 또는 중복')
             else:
-                az=min(tails,key=lambda z:z['y'])
+                az=min(tails,key=lambda z:z['y']);adj_end=az['y']
                 acols={k:(a+dx,b+dx) for k,(a,b) in {'card':(.056,.129),'date':(.183,.239),'merchant':(.243,.46),'orig':(.465,.576),'type':(.584,.695),'processed':(.700,.752),'adj':(.755,.867),'result':(.871,.956)}.items()}
                 aylist=tab.centers(*acols['date'],ay+.008,az['y']-.005,.0048)
                 acell=tab.cells(aylist+[az['y']],acols,.0054); adjrows=[]
@@ -102,7 +128,7 @@ def parse(doc):
                 for j,ce in enumerate(acell[:-1],1):
                     pre=f'{label} 별도조정 {j}행';row_error_start=len(r['errors'])
                     d=field(r,ce['date'],pre+' 이용일',adt,True); pd=field(r,ce['processed'],pre+' 처리일',adt,True)
-                    oa=field(r,ce['orig'],pre+' 이용금액',required=True); pa=field(r,ce['adj'],pre+' 처리금액',required=True)
+                    oa=field(r,ce['orig'],pre+' 이용금액',won_amount,required=True); pa=field(r,ce['adj'],pre+' 처리금액',won_amount,required=True)
                     card=field(r,ce['card'],pre+' 카드별칭',tight)
                     if card and not re.fullmatch(r'[가-힣A-Za-z]+[0-9*]{1,4}',card):
                         error(r,pre+' 카드별칭 형식 미확인');card=None
@@ -117,14 +143,39 @@ def parse(doc):
                 anum=re.search(r'합계([\d,]+)건',atxt)
                 check(r,label+' 별도조정 건수',amount(anum[1]) if anum else None,len(adjrows),'adjustment_rows',pn)
                 for key,col in [('original_amount','orig'),('process_amount','adj')]:
-                    ex=field(r,acell[-1][col],label+' 별도조정 합계',required=True)
+                    ex=field(r,acell[-1][col],label+' 별도조정 합계',won_amount,required=True)
                     check(r,label+' 별도조정 '+('이용금액' if col=='orig' else '처리금액'),ex,verified_sum(adjrows,key,strict=tab.img is not None),'adjustment_'+key,pn)
                 r.setdefault('adjustments',[]).extend(adjrows)
+                if tab.img is not None:
+                    adj_witness=inventory(tab,acols,ay+.005,az['y']-.0085,aylist,
+                        ('date','merchant','orig','adj','processed'),())
+                    if not total_boundary(tab,acols,az['y'],('orig','adj')):adj_witness=None
+                    if adj_witness is None:error(r,label+' 별도조정 독립 원문 물리행 1:1 대응 미확정')
+
         elif '미포함' in tight(tjoin(z for z in ts if z['y']>tot['y'])):error(r,label+' 별도조정 표 위치 미확인')
+        if tab.img is not None:
+            # Extra grand totals or tables outside the independently bounded
+            # single transaction/adjustment population are not accepted.
+            if len(totals)!=(2 if adjust_head else 1):
+                error(r,label+' 중복 또는 추가 합계 원문 범위 미확정');witness=None
+            titles=[z['y'] for z in ts if tot['y']<z['y'] and adjust_head and z['y']<adjust_head[0]['y'] and '미포함' in tight(z['t'])]
+            stop=min([adjust_head[0]['y']-.012]+[y-.0085 for y in titles]) if adjust_head else .87
+            if (trailing_ink(tab,cols,tot['y']+.0085,stop,('date','merchant','orig','pay'))
+                    or (adjust_head and trailing_ink(tab,cols,stop,adjust_head[0]['y']-.0085,('orig','pay')))):
+                error(r,label+' 거래 합계 뒤 원문 금액 행 미확정');witness=None
+            if adj_end is not None and trailing_ink(tab,acols,adj_end+.0085,.87,('date','processed','merchant','orig','adj')):
+                error(r,label+' 별도조정 합계 뒤 원문 금액 행 미확정');adj_witness=None
+            if witness is not None and adj_witness is not None and len(witness)==len(rows) and len(adj_witness)==len(adjrows):
+                ids=[f'{pn}:kb:{y}' for y in witness];aids=[f'{pn}:kb:{y}' for y in adj_witness]
+                if len(set(ids+aids))!=len(ids)+len(aids):error(r,label+' 중복 물리행 원문 증거')
+                else:
+                    for row,id in zip(rows,ids):row['physical_row_id']=id
+                    for row,id in zip(adjrows,aids):row['physical_row_id']=id
+                    r['physical_pages'].append(dict(page=pn,row_ids=ids,adjustment_row_ids=aids))
         tail=tight(tjoin(z for z in ts if z['y']>.87))
-        page_m=re.search(r'[\[(](\d{1,3})/(\d{1,3})[\])]?(?:PAGE|페이지)',tail,re.I)
-        if page_m:
-            if int(page_m[1])!=pn or int(page_m[2])!=len(doc['pages']):error(r,label+' 인쇄 쪽수와 PDF 쪽수가 달라 전체 명세서 미확인')
+        counters=re.findall(r'[\[(](\d{1,3})/(\d{1,3})[\])]?(?:PAGE|페이지)',tail,re.I)
+        if counters:
+            if len(counters)!=1 or tuple(map(int,counters[0]))!=(pn,len(doc['pages'])):error(r,label+' 인쇄 쪽수와 PDF 쪽수가 달라 전체 명세서 미확인')
         elif any(s in tail for s in ('다음페이지','이어집니다')):error(r,label+' 다음 쪽 존재 여부 미확인')
         else:error(r,label+' 인쇄된 쪽수/문서 끝 미확인')
         r['rows']+=rows;r['covered_pages'].append(pn)

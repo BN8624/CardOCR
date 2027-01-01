@@ -76,14 +76,17 @@ def unreadable_report(page_count,errors,issuer="UNKNOWN"):
             "rows":[],"adjustments":[],"checks":[],"errors":list(errors),"warnings":[],
             "covered_pages":[],"excluded_pages":[]}
 
-def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verified_segments=None,review=False,local_pdf=False):
+def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verified_segments=None,review=False,local_pdf=False,verified_segments_source_sha256=None):
     from ocr_worker import _windows_local_mode
     if local_pdf and sys.platform!="win32":raise ValueError("Windows local selection only")
     token=_windows_local_mode.set(bool(local_pdf))
-    try:return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf)
+    try:
+        if verified_segments_source_sha256 is None:
+            return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf)
+        return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf,verified_segments_source_sha256)
     finally:_windows_local_mode.reset(token)
 
-def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf):
+def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf,verified_segments_source_sha256=None):
     if draft and review:raise ValueError("미검증 출력과 검토필요 출력은 함께 사용할 수 없습니다.")
     from ocr_worker import run, isolate_worker
     isolate_worker()  # Fail before reading input or importing parsers.
@@ -128,6 +131,9 @@ def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review
             source=pdf;original=hashlib.sha256(trial_bytes).digest()
         else:
             source,original=snapshot_input(pdf,safe)
+        if verified_segments_source_sha256 is not None or (local_pdf and verified_segments):
+            if not local_pdf or not verified_segments or original.hex()!=verified_segments_source_sha256:
+                raise ValueError("기간 확인 자료가 이 PDF 원본과 일치하지 않습니다.")
         # Review only: continue past page-local empty/invalid OCR. Model, PDF
         # rendering, security and IO failures still propagate to a hard stop.
         page_dir=safe/"ocr_pages"
@@ -181,11 +187,12 @@ def main():
     p.add_argument("--core")
     p.add_argument("--local-pdf",action="store_true",help="Convert an explicitly user-selected local Windows PDF; trial remains the default CLI mode")
     p.add_argument("--verified-segments-json", help="현대카드의 확인한 연월 JSON 목록(원문에 없는 값만)")
+    p.add_argument("--verified-segments-source-sha256",help="Bind local period attestation to exact source PDF snapshot")
     a=p.parse_args()
     try:
         from period_context import load_segments
         ctx=load_segments(a.verified_segments_json)
-        code,result=convert(a.pdf,a.xlsx,a.issuer,a.draft,a.threads,a.core,ctx,a.review,a.local_pdf)
+        code,result=convert(a.pdf,a.xlsx,a.issuer,a.draft,a.threads,a.core,ctx,a.review,a.local_pdf,a.verified_segments_source_sha256)
         print(json.dumps(result,ensure_ascii=False))
         return code
     except (ValueError,RuntimeError) as ex:

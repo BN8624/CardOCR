@@ -528,6 +528,7 @@ def parse(doc):
             for key,nm,i in [('billed_principal','당월 원금',0),('fee','당월 수수료',1)]:
                 got=sum(r[key] for r in rr) if all(r[key] is not None for r in rr) else None
                 ck(mo+' '+nm,active['total'][i],got,metric=key,statement_month=active['month'],statement_scope=active['scope'])
+                if active.get('total_direct', [False,False])[i] and checks[-1]['ok']:checks[-1]['printed_control_verified']=True
         got=sum(r['billed_amount'] for r in rr) if all(r['billed_amount'] is not None for r in rr) else None
         if not active.get('provisional'):
             ck(mo+' 표지 청구액',active['cover'],got,metric='billed_amount',statement_month=active['month'],statement_scope=active['scope'])
@@ -649,6 +650,17 @@ def parse(doc):
                 else:
                     if active['total'] is not None:errors.append(f'{n}쪽 중복 합계')
                     active['total']=(pval,fval);done=True
+                    if pg.get('image_path') and any(r.get('date') is None and r.get('type')=='할부' for r in active['rows']):
+                        try:
+                            from nh_refine import reread_printed_total
+                            from ocr_worker import make_engine
+                            if rereader is None:rereader=make_engine(1)
+                            reads=reread_printed_total(pg,y,bounds,rereader)
+                            if len(reads)==2:
+                                active['total_direct']=[v is not None and amount(raw)==v and .85<=score<=1 for v,(raw,score) in zip((pval,fval),reads)]
+                        except OCRFatalError:raise
+                        except (ImportError,RuntimeError,ValueError,OSError,KeyError):pass
+
                 continue
             if y>.947:continue
             if not cells['day'] and not (cells['merchant'] and (cells['original'] or cells['principal'])):
@@ -755,6 +767,35 @@ def parse(doc):
                     if printed is None or reread_printed is None or printed!=reread_printed:
                         r['date']=None
                         errors.append(f'{n}쪽 {idx}행: 이용일 재판독 결과 불일치');issue(r,'date','이용일 재판독 불일치')
+                    # Only the specific historical-installment year issue may be
+                    # resolved as an accepted blank C cell. A mismatched source
+                    # day or installment OCR is never eligible.
+                    if (r.get('date') is None and r.get('type')=='할부'
+                            and r.get('field_issues',{}).get('date')==[f'할부 원거래 연도 미확정 (원문 월일 {r.get("original_date")})']
+                            and not active.get('date_period_conflict')
+                            and not active.get('date_footer_conflict') and contiguous
+                            and active.get('period') and ds>=.85):
+                        from installment_date_evidence import evidence
+                        inst2,inscore=e.get('install',('',0))
+                        ins_tokens=[t for t in primary_tokens if bounds[4]<=t['x']<bounds[5] and abs(t['y']-info[idx-1][0])<=.004]
+                        if len(ins_tokens)==1:
+                            proof=evidence(dict(text=c['day'],score=left['score'],alt=dict(text=d,score=ds)),
+                              dict(text=c['install'],score=ins_tokens[0]['score'],alt=dict(text=inst2,score=inscore)),
+                              *active['period'],n,'pending',r['source'],first=r.get('installment_round')==1)
+                            if proof:
+                                msg=f'{n}쪽 {idx}행: 이용일 미확인'
+                                first=r.get('installment_round')==1
+                                dated=date_in_statement(c['day'],None,active['period'],None) if first else None
+                                if errors.count(msg)==1 and (not first or dated):
+                                    errors.remove(msg)
+                                    r['field_issues'].pop('date')
+                                    if first:
+                                        r['date']=dated
+                                        r['date_source']='printed_installment_period'
+                                    r['installment_date_evidence']=proof
+                                    r['period_start']=active['period'][0]
+                                    r['period_end']=active['period'][1]
+                                    r['period_end_source']='printed_installment_window'
                     for field,key in [('original','original_amount'),('principal','billed_principal'),('fee','fee')]:
                         reread,confidence=e.get(field,('',0))
                         # Blank original may be a documented waived charge; never infer a zero.
@@ -763,6 +804,11 @@ def parse(doc):
                             errors.append(f'{n}쪽 {idx}행: {field} 금액 독립 재판독 불일치/저신뢰')
                             reason='금액 재판독 누락' if not reread else '금액 재판독 숫자 형식 불가' if amount(reread) is None else '금액 재판독 저신뢰' if confidence<.75 else '금액 재판독 값 불일치'
                             issue(r,key,reason)
+                            if field=='fee':
+                                candidate,cs=e.get('fee_review_candidate',('',0))
+                                value=amount(candidate)
+                                if cs>=.85 and value is not None:
+                                    issue(r,key,f'원본 수수료 재판독 참고 후보 {value}원 (미확정)')
             except OCRFatalError:raise
             except (ImportError,RuntimeError,ValueError,OSError,KeyError) as exc:
                 errors.append(f'{n}쪽: 원본 인쇄행/가맹점 재판독을 완료하지 못했습니다.')

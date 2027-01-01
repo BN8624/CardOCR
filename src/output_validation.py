@@ -8,6 +8,9 @@ REVIEW_SUFFIX = "_검토필요.xlsx"
 NORMAL_STATUSES = {
     "검산통과", "검산통과(무일자 업무규칙)",
     "검산통과(사용자 연월 입력)", "검산통과(사용자 연월·무일자 규칙)",
+    "검산통과(할부연도 미확인)", "검산통과(사용자 연월 입력·할부연도 미확인)",
+    "검산통과(무일자 업무규칙·할부연도 미확인)",
+    "검산통과(사용자 연월 입력·무일자 업무규칙·할부연도 미확인)",
 }
 
 
@@ -37,6 +40,16 @@ def validated_output(rc, summary, normal):
         if (summary.get("review_saved") is not False or errors or rows == 0
                 or summary.get("status") not in NORMAL_STATUSES):
             raise ValueError("정상 결과를 확인하지 못했습니다.")
+        n=summary.get("installment_year_unknown_rows",0)
+        if type(n) is not int or not 0<=n<=rows or ("할부연도 미확인" in summary["status"]) != (n>0):
+            raise ValueError("할부연도 미확인 검산 결과 불일치")
+        if n:
+            for k,tag in (("user_supplied_period_rows","사용자 연월 입력"),("policy_date_rows","무일자 업무규칙")):
+                count=summary.get(k)
+                if type(count) is not int or not 0<=count<=rows or (tag in summary["status"])!=(count>0):
+                    raise ValueError("할부연도 복합 검산 결과 불일치")
+            if n+summary["policy_date_rows"]>rows:
+                raise ValueError("할부연도·부속항목 건수 불일치")
         expected = normal
     # Refuse unrelated files, traversal, and mixed normal/review outputs;
     # never publish by following a converter-supplied arbitrary path.

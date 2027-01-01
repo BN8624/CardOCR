@@ -252,7 +252,7 @@ def parse(doc):
             err.append(f'{base}: 일시불/할부 원본 구역 증거 미확정.')
             out['unread_pages'].append({'page':n,'reason':'삼성 일시불/할부 원본 구역 증거 미확정'});continue
         group=sections[0]; section_index=0; section_rows=0
-        subtotals={}; subtotal_issues={}; subtotal_blank_confirmed={}; last=None
+        subtotals={}; subtotal_issues={}; subtotal_blank_confirmed={}; subtotal_direct={}; last=None
         for ix,r in enumerate(gs):
             where=f'{base} 표 {ix+1}행'
             name=r['group']; merchant=word(r,'merchant');benefit=word(r,'benefit')
@@ -298,6 +298,7 @@ def parse(doc):
                         err.append(f'{where}: 상세행/소계 원본 순서 불일치.')
                 subtotals[name]={k:readnum(k) for k in ('principal','fee','balance','points')}
                 subtotal_issues[name]=set(issues)
+                subtotal_direct[name]={k for k in ('principal','fee') if anchor_number(r.get(k)) is not None}
                 subtotal_blank_confirmed[name]={k for k in ('fee','balance','points') if opt_blank(k)}
                 if subtotals[name]['principal'] is None:err.append(f'{where}: 인쇄 결제원금 합계가 비어 있습니다.')
                 if anchored:
@@ -320,6 +321,10 @@ def parse(doc):
                     issue('installment_months','할부 개월/회차를 확정하지 못했습니다.');issue('installment_round','할부 개월/회차를 확정하지 못했습니다.')
                 else:term,step=map(int,m.groups())
             date_iso=as_date(rawdate,p,step,term,name=='inst',scope_verified=bool(period_end));typ='할부' if name=='inst' else '일시불'
+            undated_installment=None
+            if date_iso is None and name=='inst' and step and step>1 and term and witness_ok and period_end and p and p[0]:
+                from installment_date_evidence import evidence
+                undated_installment=evidence(r.get('date',{}),r.get('installment',{}),p[0].isoformat(),p[1].isoformat(),n,r.get('physical_row_id'),f'{n}쪽 표 {ix+1}행')
             discount_carry=not rawdate and not card and not merchant and last is not None and name=='normal' and all(v is None for v in (original,principal,fee,balance,pts,sale)) and ben is not None and ben<0 and bool(benefit)
             # The row shape demonstrates a linked benefit, not that the date pixels are blank.
             date_blank_verified=bool(discount_carry and (r.get('date') or {}).get('blank_verified') is True and (r.get('date') or {}).get('blank_evidence')=='explicit_ancillary_section_visible_blank' and (r.get('date') or {}).get('ink') is False)
@@ -329,7 +334,7 @@ def parse(doc):
                 # Original principal on the previous line already includes this discount: do not double bill.
                 last['_extra']+=ben
             else:
-                if not rawdate or not date_iso:issue('date','이용일을 인쇄 이용기간과 연결하지 못했습니다.')
+                if not rawdate or (not date_iso and not undated_installment):issue('date','이용일을 인쇄 이용기간과 연결하지 못했습니다.')
                 textual('date','date');textual('card','card');textual('merchant','merchant',.88)
                 if not card or not re.search(r'\d',card):issue('card','이용카드 식별값 누락.')
                 if not merchant or not re.search(r'[가-힣A-Za-z]',merchant):issue('merchant','가맹점 이름 누락.')
@@ -370,8 +375,8 @@ def parse(doc):
                 field_issues=issues,confirmed_blank_fields=sorted(set(confirmed)),
                 linked_source=last['source'] if discount_carry and last else None,
                 date_blank_evidence='explicit_ancillary_section_visible_blank' if date_blank_verified else None,
-                date_source='printed' if date_iso and rawdate else None,date_role='usage' if date_iso and rawdate else None,
-                statement_scope=statement_scope,period_end=period_end,
+                date_source='printed' if date_iso and rawdate else None,date_role='usage' if date_iso and rawdate else None,installment_date_evidence=undated_installment,
+                statement_scope=statement_scope,period_end=period_end,period_start=p[0].isoformat() if period_end and p and p[0] else None,
                 period_end_source='printed_installment_window' if period_end else None,
                 note='직전 거래의 부속 혜택(거래일 원본 공란 확인 필요)' if discount_carry and not date_blank_verified else ('직전 거래의 부속 혜택(원문 날짜 공란 확인)' if discount_carry else None),points=pts,point_type=word(r,'point_type') or None,installment_sale_amount=sale,source=f'{n}쪽 표 {ix+1}행',
                 _group=name,_extra=0)
@@ -415,6 +420,7 @@ def parse(doc):
                 metric=outk if scope=='total' and outk in ('billed_principal','fee') else None
                 if expected[k] is not None:
                     check(scope+' '+k,expected[k],actual,metric,known=outk not in subtotal_issues.get(scope,set()))
+                    if k in subtotal_direct.get(scope,set()) and out['checks'][-1]['ok']:out['checks'][-1]['printed_control_verified']=True
                     if actual is None or outk in subtotal_issues.get(scope,set()):out['checks'][-1]['candidate_scope_verified']=False
                 elif k in subtotal_blank_confirmed.get(scope,set()) and actual==0:
                     # Optional source column visibly blank and every row known
