@@ -1,6 +1,7 @@
 """Shinhan monthly itemized purchases layout with installment and FX subsections."""
 import re
 from card_table import *
+from shinhan_merchant import collect as collect_merchant,resolve as resolve_merchants
 
 def short_date(s):
     s=tight(s)
@@ -713,6 +714,7 @@ def independent_page_witness(tab,cols,y0,y1,ys):
 
 def parse(doc):
     r=start('SHINHAN','신한 이번달 내실 금액·총합계형')
+    merchant_pages=[]
     for p in doc.get('pages',[]):
         pn=p['page'];label=f'{pn}쪽';tab=Table(p)
         tab._sh_source_image_path=p.get('image_path')
@@ -761,7 +763,7 @@ def parse(doc):
         else:error(r,label+' 독립 원본 물리행 증거를 확인하지 못했습니다.')
         row_positions=ys+[tot['y']]
         cells=_recover_faint_missing(tab,row_positions,cols,tab.cells(row_positions,cols,.0065))
-        page_rows=[]
+        page_rows=[];merchant_items=[];merchant_pages.append(merchant_items)
         for ix,(y,c) in enumerate(zip(ys,cells),1):
             # This exception is only for independently located dated
             # purchases, not a subtotal, retained fee or undated row.
@@ -912,6 +914,9 @@ def parse(doc):
             if annual_fee and any(k in issues for k in ('billed_principal','fee','merchant','original_amount','card','installment')):
                 row['date_blank_verified']=False;row['date_blank_evidence']=None
             page_rows.append(row)
+            if not retained_fee and y not in getattr(tab,'_sh_undated_purchase_rows',set()):
+                item=collect_merchant(tab,p,y,cols['merchant'],row,loc,c['merchant'])
+                if item:merchant_items.append(item)
         section_start=subgroup_start=y0;section_evidence=True
         ordered_subtotals=sorted(subtotals)
         for sy,sc in zip(ordered_subtotals,_faint_cells(tab,ordered_subtotals,cols)):
@@ -971,6 +976,7 @@ def parse(doc):
                 error(r,f'{label} {ix}행 연회비 원문 날짜 공란 복수 근거 미확증')
                 issue_add(row['field_issues'],'date','연회비 원문 날짜 공란 복수 근거 미확증')
         r['rows']+=page_rows;r['covered_pages'].append(pn)
+    resolve_merchants(r,merchant_pages)
     duplicate_pages(r)
     if not r['rows']:error(r,'판독된 거래행 없음')
     return r

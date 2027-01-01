@@ -13,7 +13,7 @@ import re
 def windows_monthdays(views, lane):
     """Month/day values that Windows OCR read at the start of the date lane."""
     from hyundai_compact import _printed_mmdd_candidate
-    from hyundai_merchant import compact, lane_text
+    from windows_ocr import compact, lane_text
     values = set()
     for strip, words in views.values():
         text = compact(lane_text(words, lane[0] * strip.shape[1], lane[1] * strip.shape[1]))
