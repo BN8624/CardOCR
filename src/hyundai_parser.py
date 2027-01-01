@@ -29,6 +29,24 @@ def _date(s,year=None):
         return d.isoformat() if m[1] or year else d.strftime('%m-%d')
     except (ValueError,TypeError):return None
 
+def latest_monthday_before_statement_end(month_day, billing_month):
+    """Return the most recent valid occurrence, never apply it as a guessed year."""
+    from calendar import monthrange
+    if not isinstance(month_day,str) or not re.fullmatch(r"[0-9]{2}-[0-9]{2}",month_day):
+        return None
+    if not isinstance(billing_month,str) or not re.fullmatch(r"(?:19[0-9]{2}|20[0-9]{2}|2100)-(?:0[1-9]|1[0-2])",billing_month):
+        return None
+    y,m=map(int,billing_month.split('-')); mm,dd=map(int,month_day.split('-'))
+    if _date(month_day) != month_day:return None
+    end=date(y,m,monthrange(y,m)[1])
+    # Feb 29 is valid only in leap years; do not normalize to Feb 28.
+    for candidate_year in range(y,1899,-1):
+        try: candidate=date(candidate_year,mm,dd)
+        except ValueError:continue
+        if candidate<=end:return candidate.isoformat()
+    return None
+
+
 def _cells(c):
     p=' '.join(c.get('primary',[])); arr=c.get('secondary',[])
     s=' '.join(i[0] for i in arr); q=min((i[1] for i in arr),default=0)
@@ -291,6 +309,16 @@ def parse(doc):
                     z['note']=' / '.join(x for x in (z.get('note') or '').split(' / ') if x!='거래연도: 사용자 직접 확인')
                     z.setdefault('field_issues',{}).setdefault('date',[]).append('혼합 연도 또는 연말 경계: 일괄 이용연도 사용 금지')
                     errs.append(f"{z['page']}: 혼합 연도 거래일의 원문 확인 필요")
+        # The attested year is not automatically corrected if it is stale.
+        # Complete printed dates retain their own provenance, even if historical.
+        for z in subset:
+            if z.get('date_source')!='user':continue
+            expected=latest_monthday_before_statement_end(z.get('source_date'),seg.get('month'))
+            if expected is None or z.get('date')!=expected:
+                z['date']=None;z['date_source']=None
+                z['note']=' / '.join(x for x in (z.get('note') or '').split(' / ') if x!='거래연도: 사용자 직접 확인')
+                z.setdefault('field_issues',{}).setdefault('date',[]).append('사용자 이용연도가 청구월 말일 이전 가장 최근 원문 월일과 불일치')
+                errs.append(f"{z['page']}쪽: 이용연도와 청구월 기준 최근 원문 월일 확인 필요")
         if not subset:errs.append(f'구간 {n}: 상세 거래행 없음')
         label,ct,bill,fee=entry
         segment_totals.append((bill,fee,seg['top']))
@@ -422,6 +450,10 @@ def parse(doc):
                         or not (term==0 and step==0 or type(term) is int and 1<=term<=99 and step==1)):
                     dt=None;date_source=None
                     mark('date','과거 할부 또는 회차 불명: 일괄 이용연도 사용 금지')
+            if date_source=='user' and latest_monthday_before_statement_end(original_date,ym)!=dt:
+                dt=None;date_source=None
+                mark('date','사용자 이용연도가 청구월 말일 이전 가장 최근 원문 월일과 불일치')
+                bad(pp,'이용연도와 청구월 기준 최근 원문 월일 확인 필요')
             for name in ('original_amount','billed_principal','fee'):
                 if vals[name] is None and name not in field_issues:mark(name,'필수 금액 미확정')
             if any(k in field_issues for k in ('billed_principal','fee')):mark('billed_amount','원금 또는 수수료 미확정')
