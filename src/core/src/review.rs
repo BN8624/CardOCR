@@ -236,6 +236,7 @@ fn collect_row(
     i: usize,
     adj: bool,
     proved_pages: &BTreeSet<u32>,
+    mixed_user_segments: &BTreeSet<u32>,
 ) {
     for (k, vs) in &r.field_issues {
         for v in vs {
@@ -346,6 +347,9 @@ fn collect_row(
         }
         let user_date = r.date_source.as_deref() == Some("user");
         let user_month = r.period_source.as_deref() == Some("user");
+        if user_date && r.segment_start_page.is_some_and(|page| mixed_user_segments.contains(&page)) {
+            add(map, adj, i, "date", "혼합 연도 구간의 일괄 이용연도 사용 금지");
+        }
         if user_date || user_month {
             let c = p
                 .verified_segments
@@ -354,6 +358,7 @@ fn collect_row(
             if user_date
                 && !c.is_some_and(|v| {
                     r.date.as_deref().and_then(date_parts).map(|d| d.0) == Some(v.transaction_year)
+                        && (p.issuer != "HYUNDAI" || r.statement_month.as_deref().is_none_or(|m| m == v.statement_month))
                 })
             {
                 add(map, adj, i, "date", "사용자 제공 이용연도와 구간 불일치");
@@ -525,11 +530,12 @@ fn candidate_scope_ok(
 pub(super) fn build_review(p: &Parsed, s: &Summary) -> ReviewInfo {
     let mut issues = BTreeMap::new();
     let (proved_pages, _) = physical_evidence(p);
+    let mixed_user_segments = hyundai_mixed_user_segments(p);
     for (i, r) in p.rows.iter().enumerate() {
-        collect_row(p, &mut issues, r, i, false, &proved_pages);
+        collect_row(p, &mut issues, r, i, false, &proved_pages, &mixed_user_segments);
     }
     for (i, r) in p.adjustments.iter().enumerate() {
-        collect_row(p, &mut issues, r, i, true, &proved_pages);
+        collect_row(p, &mut issues, r, i, true, &proved_pages, &mixed_user_segments);
     }
     // Values outside a successful printed scope are not part of a confirmed
     // document total. Keep a separate row-level review reason, not a fake 0.
@@ -784,11 +790,12 @@ pub(super) fn confirmed_total(p: &Parsed, k: &str, info: &ReviewInfo) -> Option<
 pub(super) fn strict_required_issues(p: &Parsed) -> Vec<String> {
     let mut m = BTreeMap::new();
     let (proved_pages, _) = physical_evidence(p);
+    let mixed_user_segments = hyundai_mixed_user_segments(p);
     for (i, r) in p.rows.iter().enumerate() {
-        collect_row(p, &mut m, r, i, false, &proved_pages);
+        collect_row(p, &mut m, r, i, false, &proved_pages, &mixed_user_segments);
     }
     for (i, r) in p.adjustments.iter().enumerate() {
-        collect_row(p, &mut m, r, i, true, &proved_pages);
+        collect_row(p, &mut m, r, i, true, &proved_pages, &mixed_user_segments);
     }
     // Any field evidence (including an explicit source-required missing cell)
     // must block normal export even when its global parser error was omitted.

@@ -275,7 +275,16 @@ def parse(doc):
         printed_years={z['date'][:4] for z in subset if z.get('date_source')=='printed' and z.get('date')}
         months={z.get('source_date','')[:2] if len(z.get('source_date') or '')==5 else
                 (z.get('source_date') or '')[5:7] for z in subset}
-        if (seg.get('year') and (printed_years-{str(seg['year'])} or {'12','01'}<=months)):
+        # A statement-month boundary can fall in any month, not only January.
+        # Only source dates with no year contribute to this additional veto.
+        partial_months={int(z['source_date'][:2]) for z in subset
+                        if len(z.get('source_date') or '')==5}
+        billing_month=int(seg['month'][-2:]) if seg.get('month') else seg.get('month_number')
+        crosses_billing_month=(billing_month is not None
+                              and any(m>billing_month for m in partial_months)
+                              and any(m<=billing_month for m in partial_months))
+        if (seg.get('year') and (printed_years-{str(seg['year'])} or {'12','01'}<=months
+                                or crosses_billing_month)):
             for z in subset:
                 if z.get('date_source')=='user':
                     z['date']=None;z['date_source']=None

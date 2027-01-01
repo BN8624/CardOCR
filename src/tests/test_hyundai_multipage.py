@@ -104,6 +104,63 @@ class Multi(unittest.TestCase):
         r=parse({"pages":[p],"verified_segments":ctx})
         self.assertIsNone(r["rows"][0]["date"]);self.assertIsNone(r["rows"][1]["date"])
 
+    def test_billing_month_boundary_attestation(self):
+        cases=[
+            ("2032-02",["12.25","02.03"],False),
+            ("2032-01",["11.25","01.03"],False),
+            ("2032-01",["12.25","01.03"],False),
+            ("2032-01",["12.25","12.28"],True),
+        ]
+        for billing, dates, allowed in cases:
+            with self.subTest(billing=billing,dates=dates):
+                p=page(sm=False)
+                p["tokens"].append(tok("청구연월:"+billing,250,30))
+                for i, b in enumerate(p["_grid_rows"][:-1]):
+                    b["cells"][0]=cell(dates[i%2])
+                ctx=[dict(start_page=1,statement_month=billing,transaction_year=2031,attestation=True)]
+                result=parse({"pages":[p],"verified_segments":ctx})
+                self.assertEqual(len(result["rows"]),5)
+                if allowed:
+                    self.assertFalse(result["errors"],result["errors"])
+                    self.assertTrue(all(r["date"] is not None and r["date_source"]=="user" for r in result["rows"]))
+                else:
+                    self.assertTrue(result["errors"])
+                    self.assertTrue(all(r["date"] is None and "date" in r["field_issues"] for r in result["rows"]))
+                    self.assertTrue(all(r.get("date_source") is None for r in result["rows"]))
+
+    def test_core_independent_billing_month_boundary(self):
+        # Bypass the parser date veto deliberately: inject its previous
+        # plausible-looking expanded dates into a verified physical inventory.
+        # Rust must reject these on its own and hide the dates in review output.
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);base=parse_document(rendered_doc(d),"HYUNDAI")
+            self.assertFalse(base["errors"],base["errors"])
+            for index,(billing,dates,allowed) in enumerate([
+                ("2032-02",["12-25","02-03"],False),
+                ("2032-01",["11-25","01-03"],False),
+                ("2032-01",["12-25","01-03"],False),
+                ("2032-01",["12-25","12-28"],True),
+            ]):
+                obj=copy.deepcopy(base)
+                obj["verified_segments"]=[dict(start_page=1,statement_month=billing,transaction_year=2031,attestation=True)]
+                for i,r in enumerate(obj["rows"]):
+                    date=dates[i%2]
+                    r.update(date="2031-"+date,source_date=date,date_source="user",segment_start_page=1,
+                             statement_month=billing,printed_statement_month=None,statement_month_basis="user_attested",period_source="user")
+                rc,s,out=run_core(CORE,obj,d,"mixed_"+str(index),review=True)
+                self.assertEqual(rc,0 if allowed else 2,s)
+                self.assertEqual(out.is_file(),allowed)
+                if not allowed:
+                    self.assertTrue(s["review_saved"])
+                    from test_audit6_core_entry import cells
+                    x=cells(Path(s["output"]))
+                    for i in (2,3,4):self.assertIsNone(x.get(f"C{i}",(None,))[0])
+                    # Missing supplemental parser source_date must not bypass
+                    # the core veto when expanded user dates still span sides.
+                    for row in obj["rows"]:row.pop("source_date",None)
+                    rc,s,out=run_core(CORE,obj,d,"no_source_"+str(index),review=True)
+                    self.assertEqual(rc,2);self.assertFalse(out.is_file())
+
     def test_gui_bound_context(self):
         # Drive the Windows-only selection contract everywhere, without
         # pretending the host OS has Windows path APIs or requiring a display.
