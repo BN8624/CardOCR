@@ -52,7 +52,8 @@ py -3 -m unittest discover -s tools -p test_issuer_xlsx_adapter.py -v
 
 The existing `pass` remains the selected-issuer financial test, and legacy
 manifests without the optional `physical_inventory` remain readable.
-To claim a full four-issuer financial inventory pass, require
+To claim a full four-issuer financial inventory pass, use schema 2
+(including printed usage; schema 1 cannot satisfy the full criterion), require
 `all_four_financial_inventory_pass=true`, or use the CLI flag
 `--require-full-inventory` (exit 0 only for that stricter result).
 

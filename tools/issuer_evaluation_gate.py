@@ -196,7 +196,7 @@ def evaluate(manifest, selected=None):
     return {"target": TARGET, "schema": schema, "includes_printed_usage": schema == 2,
             "scope": list(selected), "all_four_issuers": all_four,
             "has_independent_physical_inventory": inventory is not None,
-            "all_four_financial_inventory_pass": all_four and inventory is not None and scoped_pass,
+            "all_four_financial_inventory_pass": schema == 2 and all_four and inventory is not None and scoped_pass,
             "pass": scoped_pass, "issuers": result}
 
 
@@ -205,7 +205,7 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--issuer", choices=ISSUERS, action="append")
     parser.add_argument("--require-full-inventory", action="store_true",
-                        help="require four-issuer financial pass with explicit physical inventory")
+                        help="require schema 2 four-issuer financial pass with explicit physical inventory")
     args = parser.parse_args()
     try:
         report = evaluate(json.loads(args.manifest.read_text(encoding="utf-8-sig")), args.issuer)

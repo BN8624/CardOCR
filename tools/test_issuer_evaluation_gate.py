@@ -49,6 +49,9 @@ class GateTests(unittest.TestCase):
         d = with_inventory(sample_v2())
         self.assertTrue(evaluate(d)["all_four_financial_inventory_pass"])
         self.assertFalse(evaluate(sample_v2())["all_four_financial_inventory_pass"])
+        legacy = evaluate(with_inventory(sample()))
+        self.assertTrue(legacy["pass"])
+        self.assertFalse(legacy["all_four_financial_inventory_pass"])
         r = evaluate(d, ["NH"])
         self.assertTrue(r["pass"])
         self.assertFalse(r["all_four_financial_inventory_pass"])
@@ -102,6 +105,8 @@ class GateTests(unittest.TestCase):
             path.write_text(json.dumps(sample()), encoding="utf-8")
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
             path.write_text(json.dumps(with_inventory(sample())), encoding="utf-8")
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
+            path.write_text(json.dumps(with_inventory(sample_v2())), encoding="utf-8")
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
             self.assertEqual(subprocess.run(cmd + ["--issuer", "NH"], capture_output=True).returncode, 1)
 
