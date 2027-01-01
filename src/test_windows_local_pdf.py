@@ -36,6 +36,26 @@ class LocalSelection(unittest.TestCase):
             with self.assertRaises(ValueError):local_path(out,kind='output')
             self.assertEqual(out.read_bytes(),b'prior')
 
+    def test_cli_staging_withholds_changed_source_and_preserves_prior(self):
+        if sys.platform!="win32":return
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();source=root/"in.pdf"
+            source.write_bytes(b"%PDF-synthetic")
+            original=convert.fingerprint(source)
+            staged=root/"staged.xlsx";staged.write_bytes(b"synthetic staged")
+            out=root/"out.xlsx"
+            summary={"output":str(staged),"review_saved":False}
+            source.write_bytes(b"changed")
+            with self.assertRaises(RuntimeError):
+                convert.publish_local_core_result(source,original,out,staged,0,summary)
+            self.assertFalse(out.exists())
+            source.write_bytes(b"%PDF-synthetic")
+            out.write_bytes(b"prior")
+            with self.assertRaises(RuntimeError):
+                convert.publish_local_core_result(source,original,out,staged,0,summary)
+            self.assertEqual(out.read_bytes(),b"prior")
+            self.assertEqual(staged.read_bytes(),b"synthetic staged")
+
     def test_local_worker_does_not_disable_network_audit(self):
         # Explicitly install local mode in a disposable Python process; the
         # synthetic audit events never attempt an actual external connection.

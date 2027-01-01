@@ -35,6 +35,27 @@ def output_core(parsed_path,output,draft,core,review=False):
     try:s=json.loads(proc.stdout.strip().splitlines()[-1])
     except (ValueError,IndexError):raise RuntimeError("검산 결과를 읽지 못했습니다.")
     return proc.returncode,s
+def publish_local_core_result(pdf,original,out,staged,code,summary):
+    """Publish only the staged Rust workbook after final source validation."""
+    from local_windows_pdf import local_path
+    local_path(pdf,kind="file")
+    if fingerprint(pdf)!=original:raise RuntimeError("Source PDF changed during conversion")
+    review_suffix="_검토필요.xlsx"
+    review_path=lambda p:p.with_name(p.stem+review_suffix)
+    if code==2 and summary.get("review_saved") is True:
+        produced,target=review_path(staged),review_path(out)
+    elif code==0 and summary.get("review_saved") is False:
+        produced,target=staged,out
+    else:raise RuntimeError("Local core result has inconsistent status")
+    if (summary.get("output")!=str(produced) or not produced.is_file()
+            or produced.is_symlink() or os.path.lexists(out) or os.path.lexists(review_path(out))):
+        raise RuntimeError("Local output path changed or already exists")
+    local_path(target,kind="output")
+    # This entry point is Windows-only: rename cannot replace an existing path.
+    os.rename(produced,target)
+    summary["output"]=str(target)
+
+
 def fingerprint(path):
     h=hashlib.sha256()
     with open(path,"rb") as f:
@@ -146,10 +167,9 @@ def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review
         if local_pdf:local_path(pdf,kind="file")
         if fingerprint(pdf)!=original:
             raise RuntimeError("변환 도중 원본 PDF가 변경되었습니다. 기존 결과는 저장하지 않았습니다.")
-        code,summary=output_core(data,out,draft,exe,review)
-        if local_pdf:
-            local_path(pdf,kind="file")
-            if fingerprint(pdf)!=original:raise RuntimeError("Source PDF changed during conversion")
+        staged=safe/"converted.xlsx" if local_pdf else out
+        code,summary=output_core(data,staged,draft,exe,review)
+        if local_pdf:publish_local_core_result(pdf,original,out,staged,code,summary)
         if local_pdf or summary.get("review_saved"):
             summary["source_pdf_sha256"]=original.hex()
         summary["ocr_seconds"]=round(ocr_elapsed,1)
