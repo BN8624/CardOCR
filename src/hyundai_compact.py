@@ -90,6 +90,18 @@ def _dateprefix(v):
     d=_date(m[1])
     return (d,m[2].strip()) if d else None
 
+def _printed_mmdd_candidate(text):
+    """Only display an unconfirmed two-digit month/day OCR candidate.
+
+    Do not turn it into a transaction date or source verification. A malformed
+    numeric suffix (including O/0 confusion) is not a candidate; the only
+    tolerated trailing content is the separately grouped printed card role.
+    """
+    m=re.fullmatch(r'\s*([0-9]{2}[./-][0-9]{2})\s*(?:(?:본인|가족).*)?',str(text))
+    if not m or not _date(m[1]):return None
+    return m[1]
+
+
 def _read_integer(tokens):
     vals=[amount(z['t']) for z in tokens]
     return vals[0] if len(vals)==1 and vals[0] is not None else None
@@ -147,7 +159,12 @@ def parse(doc):
             field_issues={k:['압축형 원본 셀 독립 재판독 미완'] for k in ('date','merchant','original_amount','billed_principal','fee','billed_amount','benefit_amount','remaining','installment_months','installment_round','cancel','type')}
             if period_error:field_issues['statement_month']=[period_error]
             if date_source=='user' and dt:field_issues['date']=['사용자 연도 확인됨; 원문 날짜 셀 독립 판독 미확정']
-            if not dt or len(dt)!=10:field_issues['date'].append('이용일 연도 미확정')
+            if not dt or len(dt)!=10:
+                raw_candidate=_printed_mmdd_candidate(left[0]['t'])
+                reason='이용일 연도 미확정'
+                if raw_candidate:
+                    reason+=f'; 미확정 OCR 월일 후보: {raw_candidate} (원본 대조 필요)'
+                field_issues['date'].append(reason)
             page_rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',source_y=y,page=no,date=dt,**month_metadata(ym,period_source),merchant=merchant,card=None,segment_start_page=no,date_source=date_source,period_source=period_source,note='이용카드 표기는 미검증'+(' / 거래연도: 사용자 직접 확인' if date_source=='user' else '')+(' / 청구월: 사용자 직접 확인' if period_source=='user' else ''),original_amount=original,billed_principal=principal,fee=None,billed_amount=None,benefit_amount=benefit,cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용'))
         # Recover *only* independently read monetary cells in a verified
         # physical purchase group. All other compact diagnostic flags stand.
