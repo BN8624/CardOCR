@@ -27,6 +27,17 @@ class PolicyTests(unittest.TestCase):
         v=fee(date_blank_eligible=False,date_blank_verified=False,type="일시불");evaluate(v,tx("2032-01-03"));self.assertIsNone(v["date"])
     def test_printed_preserved(self):
         v=fee(date="2032-01-01",date_blank_eligible=False,date_source="printed");evaluate(v,tx("2032-01-03"));self.assertEqual(v["date"],"2032-01-01")
+    def test_original_date_counterevidence_preserved(self):
+        for evidence in ({"original_date":"2032-01-03"},
+                         {"date_source":"printed"},
+                         {"original_date":7}):
+            v=fee(**evidence,period_end="2032-01-31",
+                  period_end_source="printed_installment_window")
+            r=evaluate(v)
+            self.assertTrue(r["errors"])
+            self.assertIsNone(v["date"])
+            self.assertEqual(r["policy_date_rows"],0)
+            for k,value in evidence.items():self.assertEqual(v[k],value)
     def test_missing_blank_evidence_blocks(self):
         v=fee(date_blank_evidence=None);self.assertTrue(evaluate(v,tx("2032-01-03"))["errors"]);self.assertIsNone(v["date"])
     def test_native_blank_unverified(self):

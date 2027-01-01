@@ -36,6 +36,14 @@ def apply_blank_adjustment_dates(result):
         if row.get("date_blank_eligible") is not True:
             # Ordinary missing date must remain missing; parser and Rust guard it.
             continue
+        # A recorded original date or a printed date source contradicts
+        # the claimed blank, even when the parsed date itself is missing.
+        # Do not erase this counterevidence before the Rust verifier sees it.
+        original=row.get("original_date")
+        if (original is not None and (not isinstance(original,str) or original.strip())
+                or row.get("date_source")=="printed"):
+            append_error(result,loc+" 원문 이용일 기록과 공란 증거 충돌")
+            continue
         if row.get("date_source") in (POLICY_END,POLICY_MAX):
             # Reopening a parsed result does not modify the date again. The
             # independent Rust verifier recomputes the allowed policy result.
