@@ -550,6 +550,7 @@ def parse(doc):
             active['scope']=f'NH:cover:{n}';active['cover_page']=n
             active['month_hint']=_cover_claims(tok)['hint'];active['month_conflict']=month_conflict
             active['month_evidence_contiguous']=bool(foot and foot[0]==1)
+            active['date_footer_conflict']=bool(footer and (not foot or foot[0]!=1))
             active['last_evidence_page']=n
             if month_conflict:errors.append(f'{n}쪽: 인쇄 명세월/결제일의 원문 형식·판독 근거 또는 연월 상충 확인이 필요합니다.')
             if not any(('농협' in folded(t['s']) or 'NH' in folded(t['s']).upper()) for t in tok if t['y']<.17):errors.append(f'{n}쪽: 농협 표지 로고를 확인하지 못했습니다.')
@@ -584,6 +585,10 @@ def parse(doc):
         # schedule, must still satisfy the printed page sequence.
         expected_foot=(len(active['footer_seen'])+1,active['footer_total'])
         contiguous=n==active['last_evidence_page']+1 and foot==expected_foot
+        # A contradictory printed sequence breaks inherited date scope.
+        # Direct full dates still remain readable even after the conflict.
+        if footer and (not foot or (active['footer_total'] is not None and foot!=expected_foot)):
+            active['date_footer_conflict']=True
         active['month_evidence_contiguous'] &= (contiguous and active['total'] is None)
         active['last_evidence_page']=n
         if foot and foot[1]==active['footer_total']:active['footer_seen'].append(foot[0])
@@ -662,7 +667,7 @@ def parse(doc):
                 if m and 0<int(m[2])<=int(m[1])<=99:inst=tuple(map(int,m.groups()))
                 else:errors.append(f'{n}쪽 {found+1}행: 할부개월/회차 판독 실패')
             date_inst=inst or ((1,1) if instr else None)
-            date_period=None if active.get('date_period_conflict') else active['period']
+            date_period=None if active.get('date_period_conflict') or active.get('date_footer_conflict') else active['period']
             day=date_in_statement(cells['day'],active['month'],date_period,date_inst)
             if not day:errors.append(f'{n}쪽 {found+1}행: 이용일 미확인')
             op,pr,fe=map(amount,[cells['original'],cells['principal'],cells['fee']])
@@ -691,10 +696,10 @@ def parse(doc):
                 issue(row,'statement_month','인쇄 명세월/결제일 또는 이용기간 표기 형식·근거 상충')
             if not day:
                 parts=printed_date_parts(cells['day'])
-                if active.get('date_period_conflict') and parts and parts[0] is None:
+                if (active.get('date_period_conflict') or active.get('date_footer_conflict')) and parts and parts[0] is None:
                     mmdd=f'{parts[1]:02}/{parts[2]:02}'
                     row['original_date']=mmdd
-                    issue(row,'date',f'인쇄 이용기간 충돌: 이용일 연도 미확정 (원문 {mmdd})')
+                    issue(row,'date',f'인쇄 이용기간 또는 쪽 연속성 충돌: 이용일 연도 미확정 (원문 {mmdd})')
                 elif date_inst and parts and parts[0] is None:
                     # A normalized MM/DD is review evidence only, never a year candidate.
                     mmdd=f'{parts[1]:02}/{parts[2]:02}'
