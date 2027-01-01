@@ -289,8 +289,9 @@ def _period_claim_token(t,tok):
     text=folded(t['s'])
     if '이용기간' not in text or not _period_header_token(t,tok):return False
     if re.search(r'이용기간(?:$|[:\[\(]|[0-9])',text):return True
-    if text.startswith('이용기간'):
-        suffix=text[len('이용기간'):]
+    label=re.match(r'^(?:\[?일시불/할부\]?[:：]?)?이용기간',text)
+    if label:
+        suffix=text[label.end():]
         return not suffix.startswith(('에','은','는','을','를','이','의','별','동안','내에','내의'))
     return False
 
