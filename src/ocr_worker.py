@@ -139,6 +139,35 @@ def text_layer(page, bitmap, rendered_tokens):
     finally: tp.close()
 
 
+def sideways(result):
+    """Most multi-character boxes stand upright only on a page turned by 90."""
+    if not result.txts or result.boxes is None or len(result.boxes) != len(result.txts):
+        return False
+    shape=[]
+    for quad,text in zip(result.boxes,result.txts):
+        if len(str(text).strip())>=3:
+            w,h=quad.max(axis=0)-quad.min(axis=0)
+            shape.append(h>w*1.5)
+    return len(shape)>=12 and sum(shape)>len(shape)*.6
+
+
+def _legible(result):
+    if not result.txts or result.scores is None:return 0.
+    return sum(len(str(t).strip())*float(s) for t,s in zip(result.txts,result.scores) if s>=.8)
+
+
+def turn_upright(engine, bgr, first):
+    """(image, result) of the more legible quarter turn of a sideways page."""
+    import cv2
+    best=(_legible(first),bgr,first)
+    for turn in (cv2.ROTATE_90_CLOCKWISE,cv2.ROTATE_90_COUNTERCLOCKWISE):
+        image=cv2.rotate(bgr,turn)
+        result=engine(image)
+        if not sideways(result) and _legible(result)>best[0]:
+            best=(_legible(result),image,result)
+    return best[1],best[2]
+
+
 def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2, continue_unreadable_pages=False, verified_pdf_bytes=None):
     isolate_worker()  # Before native imports or file access.
     trial_bytes=None
@@ -156,6 +185,7 @@ def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2,
     import pypdfium2 as pdf
     import numpy as np
     import cv2
+    from PIL import Image
     start=time.monotonic()
     f=Path(input_pdf); out=Path(out)
     if f.resolve()==out.resolve(): raise ValueError("입력과 출력 위치가 같습니다.")
@@ -180,7 +210,15 @@ def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2,
                         dst=Path(render_dir)/f"p{i+1:03}.png";dst.parent.mkdir(parents=True,exist_ok=True)
                         img.save(dst,format="PNG",compress_level=1)
                         detail["image_path"]=str(dst.resolve())
-                    result=engine(cv2.cvtColor(np.asarray(img),cv2.COLOR_RGB2BGR))
+                    bgr=cv2.cvtColor(np.asarray(img),cv2.COLOR_RGB2BGR)
+                    result=engine(bgr);turned=False
+                    if sideways(result):
+                        upright,result=turn_upright(engine,bgr,result)
+                        turned=upright is not bgr
+                        if turned:
+                            detail.update(width=upright.shape[1],height=upright.shape[0])
+                            if render_dir:
+                                Image.fromarray(cv2.cvtColor(upright,cv2.COLOR_BGR2RGB)).save(dst,format="PNG",compress_level=1)
                     text_count=0 if not result.txts else len(result.txts)
                     boxes_count=0 if result.boxes is None else len(result.boxes)
                     scores_count=0 if result.scores is None else len(result.scores)
@@ -208,7 +246,7 @@ def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2,
                         print(f"page={i+1}/{len(doc)} unreadable=1",file=sys.stderr,flush=True)
                         if page_json_dir:write_json(Path(page_json_dir)/f"p{i+1:03}.json",detail)
                         continue
-                    exact=text_layer(page,bitmap,tokens)
+                    exact=None if turned else text_layer(page,bitmap,tokens)
                     if exact is not None: tokens=exact; detail["source"]="verified_text_layer"
                     detail["tokens"]=tokens
                     pages.append(detail)
