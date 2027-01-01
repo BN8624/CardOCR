@@ -269,7 +269,7 @@ fn collect_row(
     if text(&r.merchant).trim().is_empty() {
         add(map, adj, i, "merchant", "가맹점 또는 명시 조정 설명 미판독");
     }
-    if !r.date.as_deref().is_some_and(exact_iso_date) {
+    if !r.date.as_deref().is_some_and(exact_iso_date) && (adj || independently_installment_month_day(p,r).is_none()) {
         add(map, adj, i, "date", "원문 이용일 미확정");
     }
     if invalid_optional_month_evidence(r) {
@@ -1078,6 +1078,10 @@ pub(super) fn write_review(
             &issue_fmt,
         )?;
         let mut note = with_provenance(r, b("date"), b("statement_month"));
+        if let Some(day)=independently_installment_month_day(p,r).filter(|_|r.date.is_none()) {
+            if !note.is_empty(){note.push_str(" / ");}
+            note.push_str(&format!("원문 이용일 {day}, 연도 미확인"));
+        }
         let count = info
             .issues
             .keys()

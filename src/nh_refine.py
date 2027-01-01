@@ -182,7 +182,7 @@ def measure(pg, line_info, bounds, top, end, engine):
     # Do not erase rules or force numeric alphabets: a lost minus changes a refund.
     for j,(y,leftcell,base) in enumerate(line_info):
         cy=leftcell['y'] if leftcell else y
-        for field,k in [('original',2),('principal',5),('fee',6)]:
+        for field,k in [('original',2),('principal',5),('fee',6),('install',4)]:
             lo,hi=round((bounds[k]+.001)*w),round((bounds[k+1]-.001)*w)
             a,b=max(0,round((cy-.0055)*h)),min(h,round((cy+.0055)*h))
             pad=max(2,round(h*.0007))
@@ -222,3 +222,20 @@ def measure(pg, line_info, bounds, top, end, engine):
         m=re.match(r'^\s*\d{1,2}\s*[/.-]\s*\d{2}(.*)$',s)
         if m:result[j]['third_merchant']=(m.group(1).strip(),score)
     return {'readings':result,'printed_rows':len(centers),'centers':centers}
+
+
+def reread_printed_total(pg, y, bounds, engine):
+    """Independent source crop of the printed final principal/fee cells."""
+    import cv2
+    from ocr_worker import recognize_crops
+    image=cv2.imread(str(pg['image_path']),cv2.IMREAD_GRAYSCALE)
+    if image is None or image.shape!=(pg['height'],pg['width']):return []
+    h,w=image.shape
+    a,b=max(0,round((y-.0055)*h)),min(h,round((y+.0055)*h))
+    crops=[]
+    for k in (5,6):
+        lo,hi=round((bounds[k]+.001)*w),round((bounds[k+1]-.001)*w)
+        crop=image[a:b,max(0,lo):min(w,hi)]
+        if crop.size==0:return []
+        crops.append(cv2.cvtColor(crop,cv2.COLOR_GRAY2BGR))
+    return recognize_crops(engine,crops)
