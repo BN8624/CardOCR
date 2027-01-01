@@ -138,11 +138,13 @@ class ReviewDateCandidate(unittest.TestCase):
              ('25.02.29','25.02.29'),('13/01','13/01'),('0/01','0/01'),
              ('25.04.31','25.04.31'),('25.0 9.10','25.09.10'),
              ('25.０９.10','25.09.10'),('25.09.10 extra','25.09.10'),
-             ('25.09.10.','25.09.10'),('25.09.10','')]
+             ('25.09.10.','25.09.10'),('25.09.10',''),
+             ('\t25.09.10','25.09.10'),('25.09.10\n','25.09.10'),
+             ('25.09.10\x00','25.09.10'),('25.09.10\u200b','25.09.10')]
         for a,b in bad:
             with self.subTest(a=a,b=b):
                 self.assertIsNone(sh._review_mmdd_candidate([a,.95,b,.97]))
-        for q in (.899,float('nan'),float('inf'),1.01,-1):
+        for q in (.899,float('nan'),float('inf'),1.01,-1,True,False):
             self.assertIsNone(sh._review_mmdd_candidate(['25.09.10',q,'25.09.10',.99]))
 
     def test_review_hint_does_not_change_gate_or_values(self):

@@ -19,7 +19,8 @@ def _review_mmdd_candidate(cell):
     def components(raw):
         # Preserve ASCII digits and exact component boundaries. In particular
         # reject O/0 repairs, doubled separators and internal whitespace.
-        if not isinstance(raw,str):return None
+        import unicodedata
+        if not isinstance(raw,str) or any(unicodedata.category(ch).startswith('C') for ch in raw):return None
         t=raw.strip()
         m=re.fullmatch(r'(?:(20[0-9]{2}|[0-9]{2})[./,:-])?([0-9]{1,2})[./,:-]([0-9]{1,2})',t)
         if not m:return None
@@ -29,7 +30,7 @@ def _review_mmdd_candidate(cell):
         except ValueError:return None
         return year,mo,d
     a,qa,b,qb=cell
-    if not all(isinstance(q,(float,int)) and math.isfinite(q) and .90<=q<=1 for q in (qa,qb)):return None
+    if not all(type(q) in (float,int) and math.isfinite(q) and .90<=q<=1 for q in (qa,qb)):return None
     u,v=components(a),components(b)
     if u is None or u!=v:return None
     return f'{u[1]:02}/{u[2]:02}'
