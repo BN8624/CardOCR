@@ -804,6 +804,11 @@ def parse(doc):
                             errors.append(f'{n}쪽 {idx}행: {field} 금액 독립 재판독 불일치/저신뢰')
                             reason='금액 재판독 누락' if not reread else '금액 재판독 숫자 형식 불가' if amount(reread) is None else '금액 재판독 저신뢰' if confidence<.75 else '금액 재판독 값 불일치'
                             issue(r,key,reason)
+                            if field=='fee':
+                                candidate,cs=e.get('fee_review_candidate',('',0))
+                                value=amount(candidate)
+                                if cs>=.85 and value is not None:
+                                    issue(r,key,f'원본 수수료 재판독 참고 후보 {value}원 (미확정)')
             except OCRFatalError:raise
             except (ImportError,RuntimeError,ValueError,OSError,KeyError) as exc:
                 errors.append(f'{n}쪽: 원본 인쇄행/가맹점 재판독을 완료하지 못했습니다.')

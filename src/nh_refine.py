@@ -120,6 +120,26 @@ def _fee_aperture(row, a, cy, bounds, base, boxes, pad, *, source=None, physical
     if not (crop<165).any():return None
     return crop,True
 
+def _review_fee_crop(image, bounds, window, boxes, pad):
+    """A separate review-only crop, never a monetary confirmation witness."""
+    import numpy as np
+    if window is None:return None
+    wa,wb=window
+    h,w=image.shape
+    lo,hi=round(bounds[6]*w),round(bounds[7]*w)
+    if not 0<=wa<wb<=h or not 0<=lo<hi<=w:return None
+    # Do not import any ink from adjacent OCR token boxes or rows.
+    for x0,y0,x1,y1,_ in boxes:
+        if y1<=wa or y0>=wb or x1<=lo or x0>=hi:continue
+        if not (lo<=x0<x1<=hi and wa<=y0<y1<=wb):return None
+    cell=image[wa:wb,lo:hi]
+    if not (cell<165).any():return None
+    # Raw pixels are retained; a clean perimeter keeps nearby text out.
+    ys,xs=np.where(cell<255)
+    if xs.min()<pad or xs.max()>=cell.shape[1]-pad or ys.min()<pad or ys.max()>=cell.shape[0]-pad:return None
+    return cell.copy()
+
+
 def measure(pg, line_info, bounds, top, end, engine):
     import cv2
     import numpy as np
@@ -206,6 +226,25 @@ def measure(pg, line_info, bounds, top, end, engine):
         vals+=recognize_crops(engine,crops[s:s+32])
     result=[{} for _ in line_info]
     for (idx,field),v in zip(index,vals):result[idx][field]=v
+    # Missing or disagreeing fee reads get a fresh full-lane OCR candidate.
+    # Retain this separately from existing acceptance inputs at all times.
+    from nh_parser import amount
+    review_crops=[]; review_indices=[]
+    for j,(y,leftcell,base) in enumerate(line_info):
+        primary=amount(base.get('fee',''))
+        previous,score=result[j].get('fee',('',0))
+        if primary is not None and score>=.75 and amount(previous)==primary:continue
+        crop=_review_fee_crop(image,bounds,fee_windows[j],fee_boxes,max(2,round(h*.0007)))
+        if crop is None:continue
+        crop=cv2.copyMakeBorder(crop,3,3,3,3,cv2.BORDER_CONSTANT,value=255)
+        review_crops.append(cv2.cvtColor(crop,cv2.COLOR_GRAY2BGR));review_indices.append(j)
+    for start in range(0,len(review_crops),32):
+        # Model/protocol failure is fatal even on optional review crops.
+        # An ordinary low-confidence/empty reading simply has no candidate.
+        values=recognize_crops(engine,review_crops[start:start+32])
+        for j,(st,score) in zip(review_indices[start:start+32],values):
+            if score>=.85 and amount(st) is not None:
+                result[j]['fee_review_candidate']=(st,score)
     # Third read sees a differently padded joint date+merchant crop. Keep ties
     # unresolved: normalization ignores spacing/case, not Hangul or digits.
     def norm(s):return re.sub(r'\s','',str(s)).casefold()
