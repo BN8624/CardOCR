@@ -191,6 +191,17 @@ def parse(doc):
             except OCRFatalError:raise
             except Exception:
                 error(r,f'{no}쪽 압축형 원본 금액 독립 확인 미완료')
+        # A second source-pixel read may preserve the printed month/day for
+        # review only. It never supplies a year or clears the date issue.
+        if any(v.get('physical_row_id') for v in page_rows):
+            from hyundai_printed_date import attach
+            from pipeline_errors import OCRFatalError
+            try:
+                attach(doc, pg, g, page_rows, money_reader)
+            except OCRFatalError:
+                raise
+            except Exception:
+                pass  # Optional evidence unavailable: retain original blank.
         fp=tuple((v.get('date'),v.get('merchant'),v.get('original_amount'),v.get('billed_principal')) for v in page_rows)
         if fp in fingerprints:error(r,f'{no}쪽 거래 순서 전체 중복 확인 필요')
         fingerprints.add(fp)

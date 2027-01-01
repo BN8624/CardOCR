@@ -49,6 +49,8 @@ struct Row {
     source: Option<String>,
     physical_row_id: Option<String>,
     date_source: Option<String>,
+    // Review-only printed MM/DD; never a complete or approved transaction date.
+    printed_month_day: Option<String>,
     installment_date_evidence: Option<InstallmentDateEvidence>,
     period_source: Option<String>,
     segment_start_page: Option<u32>,
@@ -917,6 +919,9 @@ fn validate(p: &Parsed) -> Summary {
     let mut row_pages = BTreeSet::new();
     for (i, r) in p.rows.iter().enumerate() {
         let n = i + 1;
+        if r.printed_month_day.is_some() {
+            errors.push(format!("{n}행 원문 월일은 연도 미확정 검토값입니다."));
+        }
         let policy_date = matches!(
             r.date_source.as_deref(),
             Some("policy_period_end" | "policy_latest_printed")
