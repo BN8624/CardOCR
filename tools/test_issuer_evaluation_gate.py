@@ -92,6 +92,23 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate(d)
 
+    def test_declared_document_without_truth_blocks_pass(self):
+        d = sample()
+        d["documents"]["a" * 64] = {"issuer": "NH", "kind": "source_visual"}
+        r = evaluate(d)
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["issuers"]["NH"]["missing_truth_documents"], 1)
+        self.assertEqual(r["issuers"]["NH"]["row_accuracy"], 1)
+        self.assertTrue(evaluate(d, ["SHINHAN"])["pass"])
+
+    def test_distinct_physical_row_swap_is_unsafe(self):
+        d = sample()
+        first, second = d["candidate"][:2]
+        first["fields"], second["fields"] = second["fields"], first["fields"]
+        r = evaluate(d)["issuers"]["NH"]
+        self.assertFalse(r["pass"])
+        self.assertEqual(r["unsafe_approved_cells"], 4)
+
     def test_missing_issuer_and_scoped_report(self):
         d = sample()
         d["truth"] = [r for r in d["truth"] if r["issuer"] != "SAMSUNG"]

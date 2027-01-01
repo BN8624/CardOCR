@@ -39,6 +39,12 @@ def evaluate(manifest, selected=None):
     if len(set(selected)) != len(selected) or any(i not in ISSUERS for i in selected):
         raise ValueError("invalid issuer selection")
     docs = manifest.get("documents", {})
+    if not isinstance(docs, dict):
+        raise ValueError("documents must be an expected source inventory")
+    for doc_sha, spec in docs.items():
+        if (not re.fullmatch(r"[0-9a-f]{64}", doc_sha) or not isinstance(spec, dict)
+            or spec.get("issuer") not in ISSUERS or spec.get("kind") != "source_visual"):
+            raise ValueError("invalid expected source document")
     truth, predictions = {}, collections.defaultdict(list)
     for row in manifest["truth"]:
         k = key(row)
@@ -71,10 +77,14 @@ def evaluate(manifest, selected=None):
     result = {}
     for issuer in selected:
         keys = {k for k in truth if k[0] == issuer}
+        expected_documents = {sha for sha, spec in docs.items() if spec["issuer"] == issuer}
+        missing_documents = expected_documents - {k[1] for k in keys}
         if not keys:
-            result[issuer] = {"pass": False, "reason": "no independently annotated rows"}
+            result[issuer] = {"pass": False, "reason": "no independently annotated rows",
+                              "missing_truth_documents": len(missing_documents)}
             continue
         counts = collections.Counter()
+        counts["missing_truth_documents"] = len(missing_documents)
         fields = {f: collections.Counter() for f in FIELDS}
         for k in sorted(keys):
             candidates = predictions.get(k, [])
@@ -139,7 +149,7 @@ def evaluate(manifest, selected=None):
                   v["value_accuracy"] is not None and v["value_accuracy"] >= TARGET
                   for v in field_out.values())
                   and not any(counts[x] for x in ("missing_rows", "duplicate_rows", "unexpected_rows",
-                                                   "unsafe_approved_cells")))
+                                                   "missing_truth_documents", "unsafe_approved_cells")))
         result[issuer] = {**dict(counts), "source_rows": n, "row_accuracy": row_accuracy,
                           "fields": field_out, "pass": passed}
     return {"target": TARGET, "scope": list(selected), "all_four_issuers": set(selected) == set(ISSUERS),
