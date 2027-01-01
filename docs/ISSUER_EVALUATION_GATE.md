@@ -15,7 +15,7 @@ py -3 -m unittest discover -s tools -p test_issuer_evaluation_gate.py -v
 
 ## 입력 계약
 
-최상위 `schema: 1`, `documents`, `truth`, `candidate`가 필요합니다. 문서 키는 원본 바이트 SHA-256 소문자 64자리이며 문서 값은 `{"issuer":"NH","kind":"source_visual"}`입니다. truth와 candidate는 행 배열입니다. 각 행에 issuer, document, page(1부터), physical_row(쪽 안의 원본 물리행, 1부터), fields를 넣습니다. 취소·조정도 별도 물리행으로 기록합니다. Excel 행 번호나 OCR 문자열만으로 대응하지 마세요. 대응이 불명확하면 수동 확인하고 확정 전에는 통과시키지 않습니다.
+최상위 `schema: 1`, `documents`, `truth`, `candidate`가 필요합니다. 문서 키는 원본 바이트 SHA-256 소문자 64자리이며 문서 값은 `{"issuer":"NH","kind":"source_visual"}`입니다. 평가할 원본 전체를 documents에 선언해야 하며, 선택한 카드사의 선언된 문서 중 독립 정답 행이 하나도 없는 문서가 있으면 통과하지 못합니다. 선언 자체에서 빠진 원본 또는 문서 내 정답에서 누락된 행까지 자동 검출하는 것은 아닙니다. truth와 candidate는 행 배열입니다. 각 행에 issuer, document, page(1부터), physical_row(쪽 안의 원본 물리행, 1부터), fields를 넣습니다. 취소·조정도 별도 물리행으로 기록합니다. Excel 행 번호나 OCR 문자열만으로 대응하지 마세요. 대응이 불명확하면 수동 확인하고 확정 전에는 통과시키지 않습니다.
 
 fields는 principal(원금), fee(수수료), billed(당월 결제금액) 세 키입니다. truth 값은 `{"state":"value","value":22250}`, 원본의 진짜 빈칸은 `{"state":"blank"}`, 원본 판독 불가는 `{"state":"unknown"}`입니다. 금액은 부호 있는 원 단위 정수만 사용합니다. candidate 값은 `{"status":"approved","value":22250}` 또는 `{"status":"review"}`입니다. 확인된 원본 빈칸만 approved/null로 표현할 수 있습니다. 검토 표시가 된 값은 자동정확도에 넣지 않습니다. 승인하지 않은 불명값은 공란으로 남겨도 오승인은 아닙니다.
 
