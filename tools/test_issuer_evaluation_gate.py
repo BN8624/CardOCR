@@ -23,7 +23,52 @@ def sample(n=25):
     return {"schema": 1, "documents": documents, "truth": truth, "candidate": candidate}
 
 
+def sample_v2(n=25):
+    d=sample(n)
+    d["schema"]=2
+    for r in d["truth"]:
+        r["fields"]["original_amount"]={"state":"value","value":-1000-r["physical_row"]}
+    for r in d["candidate"]:
+        r["fields"]["original_amount"]={"status":"approved","value":-1000-r["physical_row"]}
+    return d
+
+
 class GateTests(unittest.TestCase):
+    def test_v2_printed_usage_signed_and_legacy_scope(self):
+        self.assertFalse(evaluate(sample())["includes_printed_usage"])
+        d=sample_v2()
+        r=evaluate(d)
+        self.assertTrue(r["pass"])
+        self.assertTrue(r["includes_printed_usage"])
+        self.assertEqual(r["issuers"]["NH"]["fields"]["original_amount"]["accuracy"],1)
+        d["candidate"][0]["fields"]["original_amount"]["value"] *= -1
+        self.assertFalse(evaluate(d)["pass"])
+
+    def test_v2_missing_usage_truth_and_candidate(self):
+        d=sample_v2()
+        del d["truth"][0]["fields"]["original_amount"]
+        with self.assertRaises(ValueError):evaluate(d)
+        d=sample_v2(20)
+        del d["candidate"][0]["fields"]["original_amount"]
+        self.assertFalse(evaluate(d)["pass"])
+
+    def test_v2_true_blank_unknown_and_derived_distinct(self):
+        d=sample_v2()
+        d["truth"][0]["fields"]["original_amount"]={"state":"blank"}
+        d["candidate"][0]["fields"]["original_amount"]["value"]=0
+        self.assertFalse(evaluate(d)["pass"])
+        d["candidate"][0]["fields"]["original_amount"]["value"]=None
+        self.assertTrue(evaluate(d)["pass"])
+        for state in ("unknown","derived"):
+            d=sample_v2()
+            d["truth"][0]["fields"]["original_amount"]={"state":state}
+            d["candidate"][0]["fields"]["original_amount"]={"status":"review"}
+            r=evaluate(d)["issuers"]["NH"]["fields"]["original_amount"]
+            self.assertEqual(r["source_"+state],1)
+            self.assertEqual(r["value_denominator"],25)
+            self.assertEqual(r["value_accuracy"],.96)
+            d["candidate"][0]["fields"]["original_amount"]={"status":"approved","value":-1001}
+            self.assertFalse(evaluate(d)["pass"])
     def test_perfect_all_issuers(self):
         r = evaluate(sample())
         self.assertTrue(r["pass"])
