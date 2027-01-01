@@ -595,6 +595,20 @@ def transaction_centers(tab,cols,y0,y1):
             retained[y]=name
     tab._sh_retained_fee_rows=retained
     dates.extend(retained)
+    # A missing date band must not hide a physical purchase. Only retain a
+    # unique merchant/principal band with its own card alias, then force
+    # review; never infer a missing date or treat it as an annual fee.
+    undated=set()
+    if tab.img is not None and getattr(tab,'cv',None) is not None:
+        for y,name in extra:
+            if y in dates or not name or any(abs(y-v)<=.013 for v in dates):continue
+            if sum(abs(y-v)<=.0045 for v in ps)!=1 or sum(abs(y-v)<=.0045 for v in ms)!=1:continue
+            alias,aq=source_val(tab.ts,y,*cols['card'],.0065)
+            _,mq=source_val(tab.ts,y,*cols['merchant'],.0065)
+            if not (.73<=aq<=1 and .73<=mq<=1 and re.fullmatch(r'(?:본인|가족|법인)[0-9*]{1,5}',tight(alias))):continue
+            undated.add(y)
+    tab._sh_undated_purchase_rows=undated
+    dates.extend(undated)
     return sorted(dates),subtotals
 
 
@@ -767,6 +781,14 @@ def parse(doc):
                 for name,col,norm in reads:
                     if row.get(name) not in (None,'') and not _pair_matches(c[col],norm):
                         issue_add(issues,name,'연회비 후보 원본 복수 판독 미확증')
+            if y in getattr(tab,'_sh_undated_purchase_rows',set()):
+                reason='이용일 물리행 미확증: 거래행 보존 및 원문 확인 필요'
+                error(r,loc+' '+reason);issue_add(issues,'date',reason)
+                row['date']=None;row['date_source']=None;row['date_role']=None
+                row['date_blank_eligible']=False;row['date_blank_verified']=False;row['date_blank_evidence']=None
+                # Require the same dual evidence as other retained review rows.
+                for key,col,norm in [('merchant','merchant',tight),('card','card',tight),('billed_principal','principal',amount)]:
+                    if not _pair_matches(c[col],norm):issue_add(issues,key,'누락 이용일 행 복수 판독 미확증')
             if principal is None:issue_add(issues,'billed_principal','필수 원금 미판독')
             if not merchant:issue_add(issues,'merchant','필수 가맹점 미판독')
             if not dt and not annual_fee:issue_add(issues,'date','필수 이용일 미판독')
