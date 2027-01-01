@@ -6,10 +6,10 @@ separately; both use convert.py and its 21-column Excel writer.
 """
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import os
 import queue
-import stat
 import subprocess
 import sys
 import tempfile
@@ -17,14 +17,9 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, ttk
 from pathlib import Path
-import zipfile
+from output_validation import REVIEW_SUFFIX,NORMAL_STATUSES,expected_review,validated_output
 
 BASE = Path(__file__).resolve().parent
-REVIEW_SUFFIX = "_검토필요.xlsx"
-NORMAL_STATUSES = {
-    "검산통과", "검산통과(무일자 업무규칙)",
-    "검산통과(사용자 연월 입력)", "검산통과(사용자 연월·무일자 규칙)",
-}
 
 
 def local_absolute(value):
@@ -46,6 +41,9 @@ def local_absolute(value):
 
 
 def source_pdf(value):
+    if sys.platform=="win32":
+        from local_windows_pdf import local_path
+        return local_path(value,kind="file")
     p = local_absolute(value)
     if p.suffix.lower() != ".pdf":
         raise ValueError("PDF 파일 한 개를 선택하세요.")
@@ -59,21 +57,25 @@ def source_pdf(value):
 
 def output_folder(source, folder=None):
     p = source.parent if folder is None else local_absolute(folder)
+    if sys.platform=="win32":
+        from local_windows_pdf import local_path
+        return local_path(p,kind="directory")
     canonical = local_absolute(p.resolve(strict=True))
     if canonical != p or not canonical.is_dir():
         raise ValueError("유효한 로컬 저장 폴더가 필요합니다.")
     return canonical
 
 
-def expected_review(normal):
-    return normal.with_name(normal.stem + REVIEW_SUFFIX)
 
 
-def conversion_args(source, output):
+def conversion_args(source, output, *, strict_trial=False):
     # The normal main CLI already writes the full 21-column schema. Do not
     # use the unpublished 06 --full mode or bypass any main parser/core gate.
-    return [sys.executable, str(BASE / "convert.py"), str(source), str(output),
+    args = [sys.executable, str(BASE / "convert.py"), str(source), str(output),
             "--issuer", "auto", "--review"]
+    if sys.platform == "win32" and not strict_trial:
+        args.append("--local-pdf")
+    return args
 
 
 def run_cli(args, notify):
@@ -99,47 +101,46 @@ def run_cli(args, notify):
         return job.returncode, summary
 
 
-def validated_output(rc, summary, normal):
-    """Publish only the exact, locally generated XLSX matching core status."""
-    if not isinstance(summary, dict):
-        raise ValueError("변환 결과 형식 오류")
-    errors = summary.get("errors")
-    if rc not in (0, 2):
-        detail = errors[0] if isinstance(errors, list) and errors else "원본 또는 설치 상태를 확인하세요."
-        raise ValueError(str(detail)[:350])
-    rows = summary.get("rows")
-    if type(rows) is not int or rows < 0 or not isinstance(errors, list):
-        raise ValueError("변환 결과 형식 오류")
-    review = rc == 2
-    if review:
-        if (summary.get("review_saved") is not True
-                or summary.get("review_totals_partial") is not True
-                or summary.get("status") != "검토필요 저장" or not errors):
-            raise ValueError("검토 결과를 확인하지 못했습니다.")
-        expected = expected_review(normal)
+
+
+def bounded_output_stem(source, folder):
+    """Reserve component space for either export kind and every retry index."""
+    import hashlib
+    if sys.platform == "win32":
+        limit = 255
+        size = lambda s: len(s.encode("utf-16-le", errors="surrogatepass")) // 2
     else:
-        if (summary.get("review_saved") is not False or errors or rows == 0
-                or summary.get("status") not in NORMAL_STATUSES):
-            raise ValueError("정상 결과를 확인하지 못했습니다.")
-        expected = normal
-    # Refuse unrelated files, traversal, and mixed normal/review outputs;
-    # never publish by following a converter-supplied arbitrary path.
-    other = normal if review else expected_review(normal)
-    path = summary.get("output")
-    if (not isinstance(path, str) or Path(path) != expected or os.path.lexists(other)
-            or not expected.is_file()
-            or not stat.S_ISREG(expected.lstat().st_mode)):
-        raise ValueError("저장 파일과 검산 결과가 일치하지 않습니다.")
-    with zipfile.ZipFile(expected) as book:
-        if not {"[Content_Types].xml", "xl/workbook.xml"} <= set(book.namelist()) or book.testzip() is not None:
-            raise ValueError("Excel 파일이 올바르지 않습니다.")
-    return expected, review
+        try:
+            limit = os.pathconf(folder, "PC_NAME_MAX")
+        except (OSError, ValueError):
+            limit = 255
+        if limit < 1:
+            limit = 255
+        size = lambda s: len(os.fsencode(s))
+    budget = limit - size("_변환 (10000)" + REVIEW_SUFFIX)
+    stem = source.stem
+    if size(stem) <= budget:
+        return stem
+    tag = "_" + hashlib.sha256(os.fsencode(stem)).hexdigest()[:10]
+    if size(tag) >= budget:
+        raise OSError("Output filesystem filename limit is too small")
+    # Truncate only at Python character boundaries; never split UTF-16 or UTF-8.
+    n = 0
+    used = 0
+    for ch in stem:
+        width = size(ch)
+        if used + width + size(tag) > budget:
+            break
+        used += width
+        n += 1
+    return stem[:n] + tag
 
 
 def publish_unique(produced, source, folder, review):
     """Same-volume atomic no-clobber publication, including symlink collisions."""
+    base_stem = bounded_output_stem(source, folder)
     for index in range(1, 10001):
-        stem = source.stem + "_변환" + ("" if index == 1 else f" ({index})")
+        stem = base_stem + "_변환" + ("" if index == 1 else f" ({index})")
         normal = folder / (stem + ".xlsx")
         incomplete = expected_review(normal)
         # Reserve a number if either the normal or review sibling exists.
@@ -159,33 +160,46 @@ def publish_unique(produced, source, folder, review):
     raise OSError("새 Excel 파일 이름을 만들지 못했습니다.")
 
 
-def convert_selected(value, notify=lambda _: None, *, folder=None):
+def convert_selected(value, notify=lambda _: None, *, folder=None, strict_trial=False):
     source = source_pdf(value)
     destination = output_folder(source, folder)
+    source_hash = None
+    if sys.platform == "win32" and not strict_trial:
+        if not 0 < source.stat().st_size <= 300*1024*1024:
+            raise ValueError("PDF size exceeds local conversion limit")
+        with source.open("rb") as f:
+            source_hash = hashlib.file_digest(f,"sha256").hexdigest()
     # Only this worker owns the staging directory. The unchanged CLI performs
-    # its fail-closed network check before reading the source PDF.
+    # its local snapshot and worker network/download protections before OCR.
     with tempfile.TemporaryDirectory(prefix=".cardocr-", dir=destination) as td:
         normal = Path(td) / "converted.xlsx"
-        rc, summary = run_cli(conversion_args(source, normal), notify)
+        rc, summary = run_cli(conversion_args(source, normal,strict_trial=strict_trial), notify)
         produced, review = validated_output(rc, summary, normal)
+        if source_hash is not None:
+            source_pdf(source)
+            with source.open("rb") as f:
+                current_hash=hashlib.file_digest(f,"sha256").hexdigest()
+            if summary.get("source_pdf_sha256")!=source_hash or current_hash!=source_hash:
+                raise ValueError("Source PDF changed or is not bound to the result")
         result = publish_unique(produced, source, destination, review)
     return result, review, summary["rows"], summary["status"]
 
 
-def conversion_worker(src, folder, events):
+def conversion_worker(src, folder, events, strict_trial=False):
     # The worker owns no Tk widget or variable. Its last action is a queue
     # result; the UI joins it before releasing the busy state.
     try:
-        value = convert_selected(src, lambda p: events.put(("page", p)), folder=folder)
+        value = convert_selected(src, lambda p: events.put(("page", p)), folder=folder,strict_trial=strict_trial)
         events.put(("done", value))
     except Exception as exc:
         events.put(("fail", str(exc)[:350] or "변환에 실패했습니다."))
 
 
 class DropApp:
-    def __init__(self, root, *, folder=None):
+    def __init__(self, root, *, folder=None,strict_trial=False):
         self.root = root
         self.folder = folder
+        self.strict_trial = strict_trial
         self.q = queue.Queue()
         self.running = False
         self.worker = None
@@ -281,7 +295,7 @@ class DropApp:
 
         try:
             self.worker = threading.Thread(target=conversion_worker,
-                                           args=(src, self.folder, self.q), daemon=False)
+                                           args=(src, self.folder, self.q,self.strict_trial), daemon=False)
             self.worker.start()
         except RuntimeError:
             self.worker = None
@@ -342,9 +356,10 @@ class DropApp:
 def main():
     p = argparse.ArgumentParser(description="CardOCR PDF → Excel")
     p.add_argument("--output-dir", type=Path, help="별도 고정 출력 폴더 (Sandbox 등)")
+    p.add_argument("--strict-trial",action="store_true",help="Use the original strict trial workflow")
     args = p.parse_args()
     root = tk.Tk()
-    DropApp(root, folder=args.output_dir)
+    DropApp(root, folder=args.output_dir,strict_trial=args.strict_trial)
     root.mainloop()
 
 

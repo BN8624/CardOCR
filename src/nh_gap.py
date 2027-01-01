@@ -1,7 +1,7 @@
 """Complete independent NH segments before/after a recognition gap."""
 from collections import Counter
 import re
-from nh_parser import normalize,folded,cover_data,alignment,period_on_page,parse,baseline_lines,generic,summary,_HEADERS,table_scope
+from nh_parser import normalize,folded,cover_data,alignment,period_on_page,parse,baseline_lines,generic,summary,_HEADERS,table_scope,_header_tokens
 
 def footer(tok):
  values=[]
@@ -27,7 +27,7 @@ def independent_rows(page,image_path):
  h,w=image.shape;tok=normalize(page)
  appendix,prefix,lines,bounds,only,ambiguous=table_scope(tok)
  if not bounds or only or ambiguous:return None
- try:top=max(t['bottom'] for t in prefix if t['y']<.16 and folded(t['s']) in _HEADERS)
+ try:top=max(t['bottom'] for t in _header_tokens(prefix))
  except ValueError:return None
  end=min((median(t['y'] for t in line)-.006 for line in lines if summary(line)),default=.947)
  if appendix.present:end=min(end,appendix.start)

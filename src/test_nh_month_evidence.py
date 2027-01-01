@@ -94,6 +94,16 @@ class MonthEvidence(unittest.TestCase):
     r=self.baseline(d)
     self.assertIsNone(r['rows'][-1]['payment_month'])
     self.assertIsNone(r['rows'][-1]['statement_month_basis'])
+ def test_conflicting_printed_footer_withholds_inherited_year_only(self):
+  d=split_fixture();good=parse(d)
+  self.assertEqual(good['rows'][-1]['date'],'2032-03-03')
+  replace(d,2,'[3/3]','[2/3]PAGE')
+  r=parse(d);self.assertTrue(r['errors']);self.assertEqual(len(r['rows']),4)
+  self.assertIsNone(r['rows'][-1]['date']);self.assertEqual(r['rows'][-1]['original_date'],'03/03')
+  self.assertIn('date',r['rows'][-1]['field_issues'])
+  self.assertEqual(r['rows'][-2]['date'],'2032-02-01')
+  self.assertEqual(r['rows'][1]['date'],good['rows'][1]['date'])
+
  def test_weak_token_not_independent_evidence(self):
   d=fixture()
   for t in d['pages'][0]['tokens']:

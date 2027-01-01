@@ -10,6 +10,8 @@ def tight(v):
     return re.sub(r'\s+', '',clean(v))
 
 def amount(s):
+    # Do not concatenate adjacent OCR numeric boxes into a new amount.
+    if re.search(r'\d\s+\d',clean(s)):return None
     s=tight(s).replace('−','-').replace('–','-')
     # In a won-only integer column the period is also used/read as a thousands separator.
     # With two fractional digits this rule cannot fire (foreign money remains distinct).

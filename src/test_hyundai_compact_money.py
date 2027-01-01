@@ -29,6 +29,84 @@ _DASH=('00000','00000','00000','11111','00000','00000','00000')
 _POINT=('00000','00000','00000','00000','00000','01100','01100')
 _LABEL=('11110','11011','11111','11011','11111','11011','11110')
 
+class PaleOuterRuleTests(unittest.TestCase):
+    def test_sparse_rule_stays_outside_digits_and_rejects_unowned_ink(self):
+        import numpy as np
+        from hyundai_compact_money import _pale_outer_rule
+        w,h,L,R=2480,600,939,1396
+        top,bottom=482,489
+        def dotted(scope=(0,w),y=486,rise=-12):
+            im=np.full((h,w),255,np.uint8)
+            for x in range(*scope):
+                if x%13>=5:continue
+                q=round(y+rise*(x-(L+R)/2)/w)
+                im[q:q+2,x]=220
+            return im
+        def proof(im,a=448,b=478):return _pale_outer_rule(im,top,bottom,L,R,a,b,30)
+        good=dotted()
+        self.assertTrue(proof(good))
+        dark=good.copy();dark[486,L+60:L+70]=190
+        self.assertFalse(proof(dark))
+        faint_digit=good.copy();faint_digit[482:488,L+50:L+54]=225
+        self.assertFalse(proof(faint_digit))
+        offstripe=good.copy();offstripe[482,L+330:L+340]=220
+        self.assertFalse(proof(offstripe))
+        aligned_dash=good.copy();aligned_dash[486,L+80:L+105]=220
+        self.assertFalse(proof(aligned_dash))
+        self.assertFalse(proof(dotted((L,R))))
+        self.assertFalse(proof(dotted((0,L))))
+        self.assertFalse(proof(good,475,486))
+        two=good.copy();two=np.minimum(two,dotted(y=482))
+        self.assertFalse(proof(two))
+        # A pale rule does not allow the active numeric band to be edited.
+        self.assertTrue(np.array_equal(good,dotted()))
+
+
+    def test_pale_outer_witness_cannot_override_numeric_sign_or_digit_proof(self):
+        from hyundai_compact_money import crop_box,read_proofs
+        w,h,L,R=2480,3505,939,1396
+        y=462/h;neighbors=[409/h,y,515/h];col=(L/w,R/w);x=1060
+        im=np.full((h,w),255,np.uint8)
+        for i in range(w):
+            if i%13<5:
+                q=round(486-12*(i-(L+R)/2)/w)
+                im[q:q+2,i]=220
+        def stamp(image,s,x,ink):
+            for text in s:
+                a=np.array([[v=='1' for v in row] for row in _glyph(text)],bool).repeat(4,0).repeat(4,1)
+                image[448:476,x:x+20][a]=ink
+                x+=24
+            return x-4
+        end=stamp(im,'600',x,0)
+        owner=dict(t='600',s=.99,x=(x+end)/2/w,y=y,x0=(x-1)/w,x1=(end+1)/w,y0=447/h,y1=477/h)
+        key=('r','original_amount')
+        def confirm(image):
+            # Deliberately wrong repeated OCR: same positive 600 everywhere.
+            # Complete source-cell evidence must still veto a hidden sign or
+            # leading glyph rather than approving the model's agreement.
+            with patch('hyundai_compact_money._read_crops',side_effect=lambda ims,r:[('600',.99)]*len(ims)):
+                return read_proofs(image,[owner],[(key,y,col)],neighbors)
+        self.assertEqual(confirm(im),{key:600})
+        for label,text,ink in [('dark minus','-',0),('pale minus','-',230),('leading digit','1',220)]:
+            with self.subTest(label=label):
+                a=im.copy();stamp(a,text,x-24,ink)
+                self.assertEqual(confirm(a),{})
+        a=im.copy();a[480:485,x-24:x-18]=220
+        self.assertEqual(confirm(a),{})
+        a=im.copy();a[482,x-24:x-14]=220
+        self.assertEqual(confirm(a),{})
+        # A tiny mark exactly coincident with a verified detached separator
+        # is physically indistinguishable from a separator fragment. It is
+        # outside the digit/sign band and cannot change the crop or value.
+        xx=next(i for i in range(L+15,R-15) if i%13==6)
+        yy=round(486-12*(xx-(L+R)/2)/w)
+        a=im.copy();a[yy,xx:xx+5]=220
+        self.assertEqual(confirm(a),{key:600})
+        base=crop_box(im,[owner],y,col,neighbors)
+        extra=crop_box(a,[owner],y,col,neighbors)
+        self.assertTrue(np.array_equal(base[1],extra[1]))
+
+
 def _glyph(char):
     if char in '0123456789':return _DIGITS[int(char)]
     if char=='-':return _DASH

@@ -63,4 +63,46 @@ class CompactTests(unittest.TestCase):
     def test_merchant_with_total_word_is_preserved(self):
         d=sample();next(x for x in d['pages'][0]['tokens'] if x['text']=='가상점포가')['text']='가상합계상점'
         self.assertEqual(len(parse(d)['rows']),2)
+    @staticmethod
+    def _split(p,i,gap=0):
+        t=p['tokens'][i];a,b=t['text'].split(' ',1)
+        x,y,X,Y=t['box'];m=(x+X)/2
+        p['tokens'][i:i+1]=[dict(t,text=a,box=[x,y,m-gap/2,Y]),
+                             dict(t,text=b,box=[m+gap/2,y,X,Y])]
+
+    def test_split_headers_preserve_diagnostic_rows_and_controls(self):
+        import random
+        baseline=parse(sample())
+        for indices,gap,shuffle in [([2],0,False),([5],0,False),([8],0,False),
+                                    ([8,5,2],0,False),([8,5,2],0,True),([2],8,False)]:
+            with self.subTest(indices=indices,gap=gap,shuffle=shuffle):
+                d=sample();p=d['pages'][0]
+                for i in indices:self._split(p,i,gap)
+                if shuffle:random.Random(17).shuffle(p['tokens'])
+                self.assertTrue(match(d));r=parse(d)
+                self.assertEqual(r['rows'],baseline['rows'])
+                self.assertEqual(r['checks'],baseline['checks'])
+                self.assertEqual(r['errors'],baseline['errors'])
+                self.assertTrue(r['errors'])
+
+    def test_split_header_rejects_ambiguous_invalid_fragments(self):
+        from copy import deepcopy
+        for case in ('wide_gap','different_band','overlap','missing','duplicate','mimic','intervening'):
+            with self.subTest(case=case):
+                d=sample();p=d['pages'][0]
+                self._split(p,2,15 if case=='wide_gap' else (-4 if case=='overlap' else 0))
+                if case=='different_band':
+                    p['tokens'][3]['box'][1]+=10;p['tokens'][3]['box'][3]+=10
+                if case=='missing':p['tokens'].pop(9)
+                if case=='duplicate':p['tokens'].append(deepcopy(p['tokens'][9]))
+                if case=='mimic':
+                    t=p['tokens'].pop(9);t['box'][1]+=100;t['box'][3]+=100;p['tokens'].append(t)
+                if case=='intervening':
+                    self._split(p,6)
+                    # The third token sits between the left fragments.
+                    p['tokens'].append(tok('X',.099,.08,.001))
+                self.assertIsNone(header(p))
+                self.assertFalse(match(d))
+                self.assertFalse(parse(d)['rows'])
+
 if __name__=='__main__':unittest.main()

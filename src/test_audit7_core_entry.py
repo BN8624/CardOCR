@@ -32,6 +32,32 @@ def run_core(core, obj, folder, stem, review=False):
     return proc.returncode,summary,out
 
 class Audit7CLI(unittest.TestCase):
+    def test_nh_coverless_detail_review_retains_proved_amounts_only(self):
+        # Synthetic parser fixture and explicit synthetic physical witness.
+        # The normal writer must reject the incomplete billing scope even
+        # when each row is independently proved; the review workbook retains
+        # correctly reconciled principal/fee/derived billed amounts.
+        from test_nh_parser import NHTest
+        from nh_parser import parse
+        import xml.etree.ElementTree as ET
+        z=parse(NHTest.coverless())
+        self.assertTrue(z['errors'])
+        z.update(schema=1,source_page_count=1,physical_required_pages=[1],
+                 physical_pages=[{'page':1,'row_ids':['p1r1','p1r2']}])
+        for i,r in enumerate(z['rows'],1):r['physical_row_id']='p1r'+str(i)
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            rc,s,o=run_core(CORE,z,folder,'coverless_normal')
+            self.assertEqual(rc,2);self.assertFalse(o.exists())
+            self.assertFalse(s['output'])
+            rc,s,o=run_core(CORE,z,folder,'coverless_review',review=True)
+            self.assertEqual(rc,2);self.assertTrue(s['review_saved'])
+            with zipfile.ZipFile(s['output']) as f:
+                root=ET.fromstring(f.read('xl/worksheets/sheet1.xml'))
+            ns={'x':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+            cells={c.attrib.get('r'):c.findtext('x:v',None,ns) for c in root.findall('.//x:c',ns)}
+            self.assertEqual([cells.get(k) for k in ['L2','M2','N2','L3','M3','N3']],
+                             ['90','9','99','-5','0','-5'])
     def test_missing_original_proof_blocks_every_issuer(self):
         self.assertTrue(CORE.is_file(), f"Build Rust CLI first: {CORE}")
         with tempfile.TemporaryDirectory() as td:

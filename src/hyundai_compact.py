@@ -10,7 +10,7 @@ from statistics import median
 from card_table import page_tokens,cluster,start,check,error,tight,amount
 from hyundai_parser import _date,printed_billing_evidence,resolve_billing_month,month_metadata,verified_periods
 
-def header(pg):
+def _whole_header(pg):
     ts=page_tokens(pg)
     groups={}
     labels={'left':('이용일','이용카드'),'merchant':('이용가맹점',),
@@ -24,6 +24,52 @@ def header(pg):
     if max(ys)-min(ys)>.012:return None
     if not all(groups[k]['x']<groups[n]['x'] for k,n in zip(('left','merchant','original','principal'),('merchant','original','principal','right'))):return None
     return groups
+
+# Only the three printed grouped headings may be joined. This fallback is
+# intentionally narrower than the legacy whole-token matcher: no fuzzy text,
+# inferred role, adjacent-row merge or partial header is accepted.
+_SPLIT_HEADERS = {
+    'left': '이용일이용카드',
+    'merchant': '이용가맹점',
+    'original': '이용금액',
+    'rate': '할부/회차적립/할인율(%)',
+    'benefit': '예상적립/할인',
+    'principal': '결제원금',
+    'right': '결제후잔액수수료(이자)',
+}
+
+def _split_header(pg):
+    ts=sorted((z for z in page_tokens(pg) if z['y']<.18),key=lambda z:z['x0'])
+    groups={};used=set();merged=False
+    for key,label in _SPLIT_HEADERS.items():
+        hits=[]
+        for i,a in enumerate(ts):
+            if tight(a['t'])==label:
+                hits.append((a,(i,)))
+            if key not in ('left','rate','right'):continue
+            for j,b in enumerate(ts[i+1:],i+1):
+                gap=b['x0']-a['x1']
+                if gap>.012:break
+                if gap<0 or abs(a['y']-b['y'])>.004:continue
+                if tight(a['t']+b['t'])!=label:continue
+                # No third token may occupy the same-band intervening gap.
+                if any(abs(t['y']-a['y'])<=.004 for t in ts[i+1:j]):continue
+                y0,y1=min(a['y0'],b['y0']),max(a['y1'],b['y1'])
+                hits.append((dict(t=a['t']+' '+b['t'],s=min(a['s'],b['s']),
+                    x0=a['x0'],x1=b['x1'],y0=y0,y1=y1,
+                    x=(a['x0']+b['x1'])/2,y=(y0+y1)/2),(i,j)))
+        if len(hits)!=1:return None
+        item,indices=hits[0]
+        if used.intersection(indices):return None
+        used.update(indices);groups[key]=item
+        merged|=len(indices)>1
+    ordered=list(groups.values())
+    if not merged or max(z['y'] for z in ordered)-min(z['y'] for z in ordered)>.012:return None
+    if not all(a['x1']<=b['x0']+1e-10 for a,b in zip(ordered,ordered[1:])):return None
+    return groups
+
+def header(pg):
+    return _whole_header(pg) or _split_header(pg)
 
 def match(doc):
     candidates=[header(p) for p in doc.get('pages',[])]

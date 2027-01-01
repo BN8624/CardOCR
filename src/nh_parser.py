@@ -86,8 +86,41 @@ _BOUNDS=[.047,.104,.364,.463,.547,.584,.685,.746,.802,.850,.95]
 _KEYS=['day','merchant','original','benefit','install','principal','fee','kind','points','remaining']
 
 
+def _header_tokens(tok):
+    early=[t for t in tok if t['y']<.16 and folded(t['s']) in _HEADERS]
+    if len({folded(t['s']) for t in early})>=3:return early
+    # Displaced tables require a single complete ordered header, plus a
+    # dated transaction and terminal amount total in that same table.
+    roles={k:[t for t in tok if folded(t['s'])==k] for k in _HEADERS}
+    if any(len(v)!=1 for v in roles.values()):return []
+    head=[roles[k][0] for k in _HEADERS]
+    if (any(not math.isfinite(t['score']) or not .80<=t['score']<=1 for t in head)
+        or max(t['y'] for t in head)-min(t['y'] for t in head)>.04
+        or any(a['right']>b['left'] for a,b in zip(head,head[1:]))):return []
+    bounds=_fit_alignment(head)
+    if not bounds:return []
+    top=min(t['top'] for t in head);bottom=max(t['bottom'] for t in head)
+    seen=0;totals=0
+    for line in baseline_lines(tok):
+        y=median(t['y'] for t in line); cells=generic(line,bounds); kind=summary(line)
+        dated=bool(printed_date_parts(cells['day']) and cells['merchant'] and amount(cells['principal']) is not None)
+        if y<top and (dated or kind or any(amount(cells[k]) is not None for k in ('original','principal','fee'))):return []
+        if y<=bottom:continue
+        if kind=='total':
+            if not seen or any(amount(cells[k]) is None for k in ('principal','fee')):return []
+            totals+=1
+        elif dated:
+            if totals:return []
+            seen+=1
+    return head if seen and totals==1 else []
+
+
 def alignment(tok):
-    pts=[(_HEADERS[folded(t['s'])], t['x']) for t in tok if t['y']<.16 and folded(t['s']) in _HEADERS]
+    return _fit_alignment(_header_tokens(tok))
+
+
+def _fit_alignment(head):
+    pts=[(_HEADERS[folded(t['s'])],t['x']) for t in head]
     if len({p[0] for p in pts})<3:return None
     slopes=[(y-v)/(x-u) for x,y in pts for u,v in pts if x-u>.12]
     if not slopes:return None
@@ -238,9 +271,34 @@ def _main_period_text(text):
     return text[:cash.start()] if cash else text
 
 
+def _period_header_token(t,tok):
+    head=_header_tokens(tok)
+    if head and any(h['y']>=.16 for h in head):
+        top=min(h['top'] for h in head)
+        return max(0,top-.12)<=t['bottom']<=top
+    return t['y']<.2
+
+
+def _period_claim_token(t,tok):
+    """An explicit printed range label, not a sentence mentioning the period.
+
+    Separators, date starts and a standalone label remain claims even if the
+    following date is malformed. Korean grammatical continuations are prose,
+    not alternate claim labels unless an explicit label appears separately.
+    """
+    text=folded(t['s'])
+    if '이용기간' not in text or not _period_header_token(t,tok):return False
+    if re.search(r'이용기간(?:$|[:\[\(]|[0-9])',text):return True
+    label=re.match(r'^(?:\[?일시불/할부\]?[:：]?)?이용기간',text)
+    if label:
+        suffix=text[label.end():]
+        return not suffix.startswith(('에','은','는','을','를','이','의','별','동안','내에','내의'))
+    return False
+
+
 def direct_period_end_month(tok):
     """Only this physical page's explicit date range, independent of active period inheritance."""
-    labels=[t for t in tok if t['y']<.2 and '이용기간' in folded(t['s'])]
+    labels=[t for t in tok if _period_claim_token(t,tok)]
     if len(labels)!=1 or labels[0]['score']<.80:return None
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     matches=list(re.finditer(rg,_main_period_text(labels[0]['s'])))
@@ -256,7 +314,7 @@ def direct_period_end_month(tok):
 def period_on_page(tok):
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     for t in tok:
-        if t['y']<.2 and '이용기간' in folded(t['s']):
+        if _period_claim_token(t,tok):
             m=re.search(rg,_main_period_text(t['s']))
             if m:
                 try:return [Date(*map(int,m.groups()[:3])).isoformat(), Date(*map(int,m.groups()[3:])).isoformat()]
@@ -270,7 +328,7 @@ def period_claim_conflict(tok):
     range and agree with other main claims. A separately labelled cash-advance
     range is another role, not an alternate main period.
     """
-    labels=[t for t in tok if t['y']<.2 and '이용기간' in folded(t['s'])]
+    labels=[t for t in tok if _period_claim_token(t,tok)]
     if not labels:return False
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     known=set()
@@ -335,6 +393,109 @@ def table_scope(tok, lines=None):
     return appendix,prefix,primary_lines,bounds,only,ambiguous
 
 
+def _coverless_table(tok, lines, bounds):
+    """Strict detailed layout evidence, not a billing-scope or issuer proof."""
+    if not bounds:return False
+    headers={k:[t for t in _header_tokens(tok) if folded(t['s'])==k]
+             for k in _HEADERS}
+    if any(len(v)!=1 for v in headers.values()):return False
+    ordered=[headers[k][0] for k in _HEADERS]
+    if (any(not math.isfinite(t['score']) or not .80<=t['score']<=1 for t in ordered)
+        or max(t['y'] for t in ordered)-min(t['y'] for t in ordered)>.04
+        or any(a['x']>=b['x'] for a,b in zip(ordered,ordered[1:]))):return False
+    bottom=max(t['bottom'] for t in ordered)
+    for line in lines:
+        if median(t['y'] for t in line)<=bottom or summary(line):continue
+        cells=generic(line,bounds)
+        if (printed_date_parts(cells['day']) and cells['merchant']
+            and amount(cells['principal']) is not None):return True
+    return False
+
+
+def coverless_detail_signature(pg):
+    """Only for auto-routing ambiguous brandless detail, always review-only."""
+    tok=normalize(pg)
+    appendix,pts,lines,bounds,only,ambiguous=table_scope(tok)
+    if only or ambiguous or not _coverless_table(pts,lines,bounds):return False
+    if period_claim_conflict(pts) or period_on_page(pts) is None:return False
+    totals=[generic(line,bounds) for line in lines if summary(line)=='total']
+    return len(totals)==1 and all(amount(totals[0][k]) is not None for k in ('principal','fee'))
+
+
+def coverless_merchant_indices(pg):
+    """Indices whose entire OCR box belongs to an independently dated NH row.
+
+    This is only a routing cue for the strict coverless layout. Combined
+    date/merchant boxes, overlaps, duplicates, headers, and footer prose are
+    deliberately not suppressed. The parser and physical-row checks still run.
+    """
+    if not coverless_detail_signature(pg):return False,set()
+    tok=normalize(pg)
+    _,pts,lines,bounds,_,_=table_scope(tok)
+    header_bottom=max(t['bottom'] for t in _header_tokens(pts))
+    def reliable(t):
+        return math.isfinite(t['score']) and .80<=t['score']<=1
+    def within(t,lo,hi):
+        return lo<=t['left']<t['right']<=hi
+    def key(t):
+        return (t['s'],t['left'],t['right'],t['top'],t['bottom'])
+    raw={}
+    for i,t in enumerate(pg.get('tokens',[])):
+        n=normalize(dict(width=pg['width'],height=pg['height'],tokens=[t]))
+        if n:raw.setdefault(key(n[0]),[]).append(i)
+    ignored=set()
+    for line in lines:
+        y=median(t['y'] for t in line)
+        if y<=header_bottom:continue
+        kind=summary(line)
+        if kind=='total':break
+        if kind or y>.947:continue
+        date=[t for t in line if reliable(t) and within(t,bounds[0],bounds[1])
+              and printed_date_parts(t['s'])]
+        principal=[t for t in line if reliable(t) and within(t,bounds[5],bounds[6])
+                   and amount(t['s']) is not None]
+        if len(date)!=1 or len(principal)!=1:continue
+        cells=generic(line,bounds)
+        if (printed_date_parts(cells['day'])!=printed_date_parts(date[0]['s'])
+            or amount(cells['principal'])!=amount(principal[0]['s'])):continue
+        for t in line:
+            if reliable(t) and within(t,bounds[1],bounds[2]):
+                indices=raw.get(key(t),[])
+                if len(indices)==1:ignored.add(indices[0])
+    return True,ignored
+
+
+def coverless_notice_indices(pg):
+    """Strict, routing-only exception for explicitly labelled post-total prose."""
+    if not coverless_detail_signature(pg):return set()
+    tok=normalize(pg)
+    _,pts,lines,_,_,_=table_scope(tok)
+    totals=[line for line in lines if summary(line)=='total']
+    if len(totals)!=1:return set()
+    bottom=max(t['bottom'] for t in totals[0])
+    suffix=[]
+    for i,t in enumerate(pg.get('tokens',[])):
+        n=normalize(dict(width=pg['width'],height=pg['height'],tokens=[t]))
+        if not n:continue
+        t=n[0]
+        if t['bottom']>bottom:
+            # A crossing box, additional footer line, or later table is not proof.
+            if t['top']<=bottom:return set()
+            suffix.append((i,t))
+    if len(suffix)!=1:return set()
+    i,t=suffix[0]
+    if not (math.isfinite(t['score']) and .80<=t['score']<=1 and
+            0<=t['left']<t['right']<=1 and bottom<t['top']<t['bottom']<=1):
+        return set()
+    # Explicitly says "other card issuers"; allow only a list of names,
+    # not a statement heading, transaction, or other free-form content.
+    label=r'타\s*카드사\s*이용\s*안내\s*[:：]\s*'
+    brand=r'(?:현대카드|신한카드|삼성카드|KB국민카드|국민카드)'
+    if not re.fullmatch(label+brand+r'(?:[\s,·/]+'+brand+r')*',t['s']):
+        return set()
+    return {i}
+
+
 def parse(doc):
     out=dict(issuer='NH',layout='농협 이용대금명세서·당월 결제하실 금액 상세표',rows=[],checks=[],errors=[],
              warnings=[],covered_pages=[],excluded_pages=[])
@@ -368,7 +529,8 @@ def parse(doc):
                 got=sum(r[key] for r in rr) if all(r[key] is not None for r in rr) else None
                 ck(mo+' '+nm,active['total'][i],got,metric=key,statement_month=active['month'],statement_scope=active['scope'])
         got=sum(r['billed_amount'] for r in rr) if all(r['billed_amount'] is not None for r in rr) else None
-        ck(mo+' 표지 청구액',active['cover'],got,metric='billed_amount',statement_month=active['month'],statement_scope=active['scope'])
+        if not active.get('provisional'):
+            ck(mo+' 표지 청구액',active['cover'],got,metric='billed_amount',statement_month=active['month'],statement_scope=active['scope'])
     for pg in doc.get('pages',[]):
         n=pg['page'];tok=normalize(pg);lines=baseline_lines(tok)
         footer=[]
@@ -377,12 +539,18 @@ def parse(doc):
                 footer.extend((int(a),int(b)) for a,b in re.findall(r'\[(\d{1,3})/(\d{1,3})\]PAGE',folded(t['s']).upper()))
         foot=footer[0] if len(footer)==1 and 1<=footer[0][0]<=footer[0][1] else None
         cov=cover_data(tok)
-        if cov is not None:
+        appendix,primary_tokens,primary_lines,bounds,appendix_only,ambiguous=table_scope(tok,lines)
+        detailed_start=bool(n==1 and active is None and not appendix_only and not ambiguous
+                            and _coverless_table(primary_tokens,primary_lines,bounds))
+        # A title alone does not turn a complete detail table into a cover.
+        # A real cover with an independently printed payable total still takes precedence.
+        if cov is not None and (not detailed_start or cov[1] is not None):
             close();active=dict(month=cov[0],cover=cov[1],rows=[],period=None,total=None,split=0,footer_total=foot[1] if foot else None,footer_seen=[foot[0]] if foot else [])
             active['month_evidence'],month_conflict=cover_month_evidence(tok,cov[0])
             active['scope']=f'NH:cover:{n}';active['cover_page']=n
             active['month_hint']=_cover_claims(tok)['hint'];active['month_conflict']=month_conflict
             active['month_evidence_contiguous']=bool(foot and foot[0]==1)
+            active['date_footer_conflict']=bool(footer and (not foot or foot[0]!=1))
             active['last_evidence_page']=n
             if month_conflict:errors.append(f'{n}쪽: 인쇄 명세월/결제일의 원문 형식·판독 근거 또는 연월 상충 확인이 필요합니다.')
             if not any(('농협' in folded(t['s']) or 'NH' in folded(t['s']).upper()) for t in tok if t['y']<.17):errors.append(f'{n}쪽: 농협 표지 로고를 확인하지 못했습니다.')
@@ -398,7 +566,15 @@ def parse(doc):
                     errors.append(f'{n}쪽: 명세서 표지 사이에 결제계좌 표시가 다릅니다.')
                 seen_account=account[0]
             out['excluded_pages'].append(dict(page=n,reason='표지(월·청구액 대조에 사용)'));continue
-        appendix,primary_tokens,primary_lines,bounds,appendix_only,ambiguous=table_scope(tok,lines)
+        if active is None and detailed_start:
+            # Preserve actual detailed rows but do not certify a complete statement.
+            # No implicit cover, month, page count, or billed total is constructed.
+            active=dict(month=None,cover=None,rows=[],period=None,total=None,split=0,
+                        footer_total=foot[1] if foot else None,footer_seen=[],
+                        month_evidence={},scope=f'NH:detail:{n}',cover_page=n,
+                        month_hint=None,month_conflict=False,month_evidence_contiguous=False,
+                        last_evidence_page=n-1,provisional=True)
+            errors.append(f'{n}쪽: 표지 없는 상세내역; 전체 명세서 범위 확인 필요')
         if active is None:
             errors.append(f'{n}쪽: 앞선 명세서 표지가 없습니다.');continue
         if not bounds and not appendix_only:
@@ -409,6 +585,10 @@ def parse(doc):
         # schedule, must still satisfy the printed page sequence.
         expected_foot=(len(active['footer_seen'])+1,active['footer_total'])
         contiguous=n==active['last_evidence_page']+1 and foot==expected_foot
+        # A contradictory printed sequence breaks inherited date scope.
+        # Direct full dates still remain readable even after the conflict.
+        if footer and (not foot or (active['footer_total'] is not None and foot!=expected_foot)):
+            active['date_footer_conflict']=True
         active['month_evidence_contiguous'] &= (contiguous and active['total'] is None)
         active['last_evidence_page']=n
         if foot and foot[1]==active['footer_total']:active['footer_seen'].append(foot[0])
@@ -426,6 +606,7 @@ def parse(doc):
         direct_end_month=direct_period_end_month(primary_tokens)
         period_conflict=period_claim_conflict(primary_tokens)
         if period_conflict:
+            active['date_period_conflict']=True
             errors.append(f'{n}쪽: 인쇄 이용기간 날짜 형식 또는 기간 상충 확인이 필요합니다.')
             active['month_evidence_contiguous']=False
         if period:
@@ -448,11 +629,13 @@ def parse(doc):
                 if active['month_hint'] not in (endmonth,endmonth%12+1):
                     errors.append(f'{n}쪽: 표지 인쇄 월과 상세 이용기간이 상충합니다.')
                     active['month_evidence_contiguous']=False
-        hdr=max(t['bottom'] for t in primary_tokens if folded(t['s']) in _HEADERS and t['y']<.16)
+        heads=_header_tokens(primary_tokens)
+        hdr=max(t['bottom'] for t in heads)
+        if any(t['y']>=.16 for t in heads):errors.append(f'{n}쪽: 상단에서 이동한 상세 표 머리글 검토 필요')
         found=0;done=False;info=[];end_table=appendix.start if appendix.present else .947
         for line in primary_lines:
             y=median(t['y'] for t in line)
-            if y<hdr-.001 or done or (appendix.present and y>=appendix.start):continue
+            if y<=hdr or done or (appendix.present and y>=appendix.start):continue
             typ=summary(line);cells=generic(line,bounds)
             if typ:
                 end_table=min(end_table,y-.006)
@@ -484,7 +667,8 @@ def parse(doc):
                 if m and 0<int(m[2])<=int(m[1])<=99:inst=tuple(map(int,m.groups()))
                 else:errors.append(f'{n}쪽 {found+1}행: 할부개월/회차 판독 실패')
             date_inst=inst or ((1,1) if instr else None)
-            day=date_in_statement(cells['day'],active['month'],active['period'],date_inst)
+            date_period=None if active.get('date_period_conflict') or active.get('date_footer_conflict') else active['period']
+            day=date_in_statement(cells['day'],active['month'],date_period,date_inst)
             if not day:errors.append(f'{n}쪽 {found+1}행: 이용일 미확인')
             op,pr,fe=map(amount,[cells['original'],cells['principal'],cells['fee']])
             if op is None and not (not cells['original'] and '면제' in cells['merchant'] and (pr,fe)==(0,0)):
@@ -512,7 +696,11 @@ def parse(doc):
                 issue(row,'statement_month','인쇄 명세월/결제일 또는 이용기간 표기 형식·근거 상충')
             if not day:
                 parts=printed_date_parts(cells['day'])
-                if date_inst and parts and parts[0] is None:
+                if (active.get('date_period_conflict') or active.get('date_footer_conflict')) and parts and parts[0] is None:
+                    mmdd=f'{parts[1]:02}/{parts[2]:02}'
+                    row['original_date']=mmdd
+                    issue(row,'date',f'인쇄 이용기간 또는 쪽 연속성 충돌: 이용일 연도 미확정 (원문 {mmdd})')
+                elif date_inst and parts and parts[0] is None:
                     # A normalized MM/DD is review evidence only, never a year candidate.
                     mmdd=f'{parts[1]:02}/{parts[2]:02}'
                     row['original_date']=mmdd

@@ -1,5 +1,6 @@
 """Local CPU-only scanned statement reader. Does not upload files or fetch models."""
 import argparse
+from contextvars import ContextVar
 import json
 import math
 import os
@@ -13,6 +14,8 @@ from pipeline_errors import OCRFatalError
 
 
 _offline_guard_installed=False
+# Set only by the explicit user-selected local conversion entry point.
+_windows_local_mode=ContextVar("windows_local_pdf",default=False)
 
 
 def disable_worker_network():
@@ -31,8 +34,9 @@ def isolate_worker():
         from offline_linux import install
         install()
     elif sys.platform == "win32":
-        from offline_windows import assert_disconnected
-        assert_disconnected()
+        if not _windows_local_mode.get():
+            from offline_windows import assert_disconnected
+            assert_disconnected()
     else:
         raise RuntimeError("이 OS에서 네트워크 격리를 확인하지 못했습니다.")
     disable_worker_network()
@@ -139,8 +143,14 @@ def run(input_pdf, out, dpi=300, render_dir=None, page_json_dir=None, threads=2,
     isolate_worker()  # Before native imports or file access.
     trial_bytes=None
     if sys.platform=="win32":
-        from offline_windows import read_trial_pdf,verify_trial_bytes
-        trial_bytes=read_trial_pdf(input_pdf) if verified_pdf_bytes is None else verify_trial_bytes(input_pdf,verified_pdf_bytes)
+        if _windows_local_mode.get():
+            # Only immutable bytes supplied by the selected-file converter.
+            if type(verified_pdf_bytes) is not bytes or not 0<len(verified_pdf_bytes)<=300*1024*1024:
+                raise ValueError("Local PDF snapshot required")
+            trial_bytes=verified_pdf_bytes
+        else:
+            from offline_windows import read_trial_pdf,verify_trial_bytes
+            trial_bytes=read_trial_pdf(input_pdf) if verified_pdf_bytes is None else verify_trial_bytes(input_pdf,verified_pdf_bytes)
     elif verified_pdf_bytes is not None:
         raise ValueError("가상 PDF 바이트 전용 경로는 Windows 시험용입니다.")
     import pypdfium2 as pdf

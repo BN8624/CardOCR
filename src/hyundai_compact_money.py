@@ -382,6 +382,77 @@ def _peripheral_region(image,top,bottom,L,R,text_height):
     return peripheral_blank(remainder,text_height)
 
 
+def _pale_outer_rule(image,top,bottom,L,R,text_top,text_bottom,text_height):
+    """Prove a detached, sparse pale separator independently of the cell.
+
+    Only outer space around an already located text band may use this witness.
+    Fit exclusively on both sides of the cell, require a unique narrow peak
+    and dispersed sub-glyph fragments in the cell, and keep every glyph pixel
+    intact. Dark ink, sign/digit-height marks, isolated dashes and unbound
+    fragments are not treated as a rule.
+    """
+    import cv2,numpy as np
+    h,w=image.shape
+    raw=image[top:bottom,L:R]
+    if not raw.size or text_height<12 or (raw<205).any():return False
+    yy,xx=np.where(raw<245)
+    if not len(xx) or xx.max()-xx.min()<(R-L)*.70:return False
+    stats=cv2.connectedComponentsWithStats((raw<245).astype('uint8'),8)[2][1:]
+    if len(stats)<10:return False
+    if any(a[2]>max(3,round(text_height*.35)) or a[3]>max(2,round(text_height*.10))
+           or a[4]>max(4,round(text_height*.55)) for a in stats):return False
+    edges=np.linspace(0,R-L,7,dtype=int)
+    if sum(bool((raw[:,a:b]<245).any()) for a,b in zip(edges,edges[1:]))<5:return False
+
+    # Search a bounded family in the original image. Keep the target lane
+    # out of the objective, including its immediate neighbors at the edges.
+    xs=np.arange(round(w*.055),round(w*.945),max(1,round(w/1240)))
+    mid=(L+R)/2;frac=(xs-mid)/w
+    left=xs<L-w*.02;right=xs>R+w*.02;outside=left|right
+    edges=np.linspace(xs[0],xs[-1]+1,13)
+    masks=[outside&(xs>=a)&(xs<b) for a,b in zip(edges,edges[1:])]
+    masks=[m for m in masks if m.sum()>=20]
+    if len(masks)<6 or min(left.sum(),right.sum())<40:return False
+    radius=max(1,round(text_height*.035))
+    tolerance=max(1.5,text_height*.085)
+    shift=max(4,round(text_height*.13));far=max(6,round(text_height*.20))
+    offsets=np.arange(-radius,radius+1)[:,None]
+    best=None;alternatives=[]
+    for rise in np.arange(-w*.02,w*.02+1,max(1,round(text_height*.03))):
+        for y in np.arange(top+1,bottom-1,.5):
+            line=np.rint(y+rise*frac).astype(int)
+            if line.min()<far+radius or line.max()>=h-far-radius:continue
+            hits=np.any(image[line[None,:]+offsets,xs[None,:]]<245,axis=0)
+            rates=[hits[m].mean() for m in masks]
+            key=(sum(v>=.03 for v in rates),min(hits[left].mean(),hits[right].mean()),np.mean(rates))
+            if best is None or key>best[0]:best=(key,y,rise,line,hits)
+            p=hits[outside].mean()
+            if key[0]>=max(6,len(masks)-1) and key[1]>=.08 and p>=.12:
+                alternatives.append((y,rise,p))
+    if best is None:return False
+    (spread,both,_),y,rise,line,hits=best
+    peak=hits[outside].mean()
+    if spread<max(6,len(masks)-1) or both<.08 or peak<.12:return False
+    # A similarly supported different source line within the search window
+    # makes ownership ambiguous, even if the off-peak parallel samples are
+    # empty. Compare the independent fits at both boundaries of this cell.
+    for ay,ar,ap in alternatives:
+        if ap<.85*peak:continue
+        if max(abs(ay-y+(ar-rise)*(x-mid)/w) for x in (L,R))>tolerance:return False
+    adjacent=max(np.any(image[line[None,:]+d+offsets,xs[None,:]]<245,axis=0)[outside].mean()
+                 for d in (-far,-shift,shift,far))
+    if peak<=3*adjacent:return False
+    yl=y+rise*(L-mid)/w;yr=y+rise*(R-mid)/w
+    stripe_top=min(yl,yr)-tolerance;stripe_bottom=max(yl,yr)+tolerance
+    # Entire separator must lie in detached outer space, far from actual
+    # text strokes even allowing the fit tolerance. Never mask sign ink.
+    separation=max(2,round(text_height*.10))
+    if not(stripe_bottom<=text_top-separation or stripe_top>=text_bottom+separation):return False
+    expected=y+rise*(xx+L-mid)/w
+    if np.any(np.abs(yy+top-expected)>tolerance):return False
+    return True
+
+
 def _amount_band(image,T,B,L,R,x0,x1,y,diagnostic=None):
     """Unique raw digit-height text band anchored by the source row.
     Use a projection for band location only; all pixels in that band remain
@@ -405,6 +476,7 @@ def _amount_band(image,T,B,L,R,x0,x1,y,diagnostic=None):
     if at>=ab:return None
     for lo,hi in ((T,at),(ab,B)):
         if _peripheral_region(image,lo,hi,L,R,height):continue
+        if _pale_outer_rule(image,lo,hi,L,R,a,b,height):continue
         if diagnostic is not None and hi>lo:
             # A detached digit-height source component outside the proven
             # glyph band is contradictory geometry, not an ordinary unclear

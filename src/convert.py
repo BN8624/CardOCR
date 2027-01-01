@@ -35,6 +35,22 @@ def output_core(parsed_path,output,draft,core,review=False):
     try:s=json.loads(proc.stdout.strip().splitlines()[-1])
     except (ValueError,IndexError):raise RuntimeError("검산 결과를 읽지 못했습니다.")
     return proc.returncode,s
+def publish_local_core_result(pdf,original,out,staged,code,summary):
+    """Publish only the staged Rust workbook after final source validation."""
+    from local_windows_pdf import local_path
+    local_path(pdf,kind="file")
+    if fingerprint(pdf)!=original:raise RuntimeError("Source PDF changed during conversion")
+    from output_validation import expected_review,validated_output
+    if os.path.lexists(out) or os.path.lexists(expected_review(out)):
+        raise RuntimeError("Local output path changed or already exists")
+    produced,review=validated_output(code,summary,staged)
+    target=expected_review(out) if review else out
+    local_path(target,kind="output")
+    # This entry point is Windows-only: rename cannot replace an existing path.
+    os.rename(produced,target)
+    summary["output"]=str(target)
+
+
 def fingerprint(path):
     h=hashlib.sha256()
     with open(path,"rb") as f:
@@ -60,7 +76,14 @@ def unreadable_report(page_count,errors,issuer="UNKNOWN"):
             "rows":[],"adjustments":[],"checks":[],"errors":list(errors),"warnings":[],
             "covered_pages":[],"excluded_pages":[]}
 
-def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verified_segments=None,review=False):
+def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verified_segments=None,review=False,local_pdf=False):
+    from ocr_worker import _windows_local_mode
+    if local_pdf and sys.platform!="win32":raise ValueError("Windows local selection only")
+    token=_windows_local_mode.set(bool(local_pdf))
+    try:return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf)
+    finally:_windows_local_mode.reset(token)
+
+def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf):
     if draft and review:raise ValueError("미검증 출력과 검토필요 출력은 함께 사용할 수 없습니다.")
     from ocr_worker import run, isolate_worker
     isolate_worker()  # Fail before reading input or importing parsers.
@@ -72,20 +95,36 @@ def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verif
             raise ValueError("명시 연월 입력은 현대카드의 해당 서식에만 사용할 수 있습니다.")
     start=time.monotonic()
     pdf=Path(input_pdf);out=Path(output)
+    if local_pdf:
+        from local_windows_pdf import local_path
+        pdf=local_path(pdf,kind="file")
+        out=local_path(out,kind="output")
+        # Check the already-installed pinned local models before reading PDF bytes.
+        from model_setup import MODEL_DIR,MODELS,checked_paths
+        try:
+            local_path(MODEL_DIR,kind="directory")
+            for name in MODELS:local_path(MODEL_DIR/name,kind="model")
+            checked_paths()
+        except (OSError,ValueError,RuntimeError):
+            raise RuntimeError("\uc124\uce58\ub41c OCR \ubaa8\ub378\uc774 \uc5c6\uac70\ub098 \uc62c\ubc14\ub974\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. setup_windows.cmd\ub97c \uba3c\uc800 \uc2e4\ud589\ud558\uc138\uc694.") from None
     if pdf.suffix.lower()!=".pdf" or not pdf.is_file():
         raise ValueError("읽을 PDF를 선택하세요.")
     if out.suffix.lower()!=".xlsx":raise ValueError("엑셀 출력 파일 확장자는 .xlsx여야 합니다.")
     if not out.parent.is_dir():raise ValueError("출력 폴더가 존재하지 않습니다.")
     if out.exists():raise ValueError("출력 파일이 이미 있습니다. 다른 이름을 선택하세요.")
     exe=locate_core(core)
-    with tempfile.TemporaryDirectory(prefix="cardocr_private_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cardocr_private_",dir=out.parent if local_pdf else None) as tmp:
         safe=Path(tmp); ocr=safe/"ocr.json"; data=safe/"parsed.json"
         trial_bytes=None
         if sys.platform=="win32":
             # Read once, hash these exact immutable synthetic bytes, and
             # render only them. A changed caller path is never reread by OCR.
-            from offline_windows import read_trial_pdf
-            trial_bytes=read_trial_pdf(pdf)
+            if local_pdf:
+                from local_windows_pdf import read_local_pdf
+                trial_bytes=read_local_pdf(pdf)
+            else:
+                from offline_windows import read_trial_pdf
+                trial_bytes=read_trial_pdf(pdf)
             source=pdf;original=hashlib.sha256(trial_bytes).digest()
         else:
             source,original=snapshot_input(pdf,safe)
@@ -120,10 +159,13 @@ def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verif
             result["unread_pages"]=[{"page":pg["page"],"reason":"독립 서식/상세 범위 미확정"} for pg in doc["pages"]]
         if has_gap and verified_segments:result.setdefault("errors",[]).append("일부 페이지 미판독으로 입력한 청구월/이용연도를 적용하지 않았습니다.")
         data.write_text(json.dumps(result,ensure_ascii=False),encoding="utf-8")
+        if local_pdf:local_path(pdf,kind="file")
         if fingerprint(pdf)!=original:
             raise RuntimeError("변환 도중 원본 PDF가 변경되었습니다. 기존 결과는 저장하지 않았습니다.")
-        code,summary=output_core(data,out,draft,exe,review)
-        if summary.get("review_saved"):
+        staged=safe/"converted.xlsx" if local_pdf else out
+        code,summary=output_core(data,staged,draft,exe,review)
+        if local_pdf:publish_local_core_result(pdf,original,out,staged,code,summary)
+        if local_pdf or summary.get("review_saved"):
             summary["source_pdf_sha256"]=original.hex()
         summary["ocr_seconds"]=round(ocr_elapsed,1)
         summary["total_seconds"]=round(time.monotonic()-start,1)
@@ -137,12 +179,13 @@ def main():
     mode.add_argument("--review",action="store_true",help="검산 실패 시 미판독 빈칸/사유를 별도 _검토필요 Excel로 저장")
     p.add_argument("--threads",type=int,default=2,choices=[1,2,4])
     p.add_argument("--core")
+    p.add_argument("--local-pdf",action="store_true",help="Convert an explicitly user-selected local Windows PDF; trial remains the default CLI mode")
     p.add_argument("--verified-segments-json", help="현대카드의 확인한 연월 JSON 목록(원문에 없는 값만)")
     a=p.parse_args()
     try:
         from period_context import load_segments
         ctx=load_segments(a.verified_segments_json)
-        code,result=convert(a.pdf,a.xlsx,a.issuer,a.draft,a.threads,a.core,ctx,a.review)
+        code,result=convert(a.pdf,a.xlsx,a.issuer,a.draft,a.threads,a.core,ctx,a.review,a.local_pdf)
         print(json.dumps(result,ensure_ascii=False))
         return code
     except (ValueError,RuntimeError) as ex:
