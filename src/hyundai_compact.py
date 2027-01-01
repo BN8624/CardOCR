@@ -202,6 +202,13 @@ def parse(doc):
                 raise
             except Exception:
                 pass  # Optional evidence unavailable: retain original blank.
+            from hyundai_merchant import attach as attach_merchant
+            try:
+                attach_merchant(doc, pg, g, page_rows, money_reader)
+            except OCRFatalError:
+                raise
+            except Exception:
+                pass  # Windows OCR evidence unavailable: retain original blank.
         fp=tuple((v.get('date'),v.get('merchant'),v.get('original_amount'),v.get('billed_principal')) for v in page_rows)
         if fp in fingerprints:error(r,f'{no}쪽 거래 순서 전체 중복 확인 필요')
         fingerprints.add(fp)
