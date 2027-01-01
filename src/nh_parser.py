@@ -584,6 +584,7 @@ def parse(doc):
         direct_end_month=direct_period_end_month(primary_tokens)
         period_conflict=period_claim_conflict(primary_tokens)
         if period_conflict:
+            active['date_period_conflict']=True
             errors.append(f'{n}쪽: 인쇄 이용기간 날짜 형식 또는 기간 상충 확인이 필요합니다.')
             active['month_evidence_contiguous']=False
         if period:
@@ -644,7 +645,8 @@ def parse(doc):
                 if m and 0<int(m[2])<=int(m[1])<=99:inst=tuple(map(int,m.groups()))
                 else:errors.append(f'{n}쪽 {found+1}행: 할부개월/회차 판독 실패')
             date_inst=inst or ((1,1) if instr else None)
-            day=date_in_statement(cells['day'],active['month'],active['period'],date_inst)
+            date_period=None if active.get('date_period_conflict') else active['period']
+            day=date_in_statement(cells['day'],active['month'],date_period,date_inst)
             if not day:errors.append(f'{n}쪽 {found+1}행: 이용일 미확인')
             op,pr,fe=map(amount,[cells['original'],cells['principal'],cells['fee']])
             if op is None and not (not cells['original'] and '면제' in cells['merchant'] and (pr,fe)==(0,0)):
@@ -672,7 +674,11 @@ def parse(doc):
                 issue(row,'statement_month','인쇄 명세월/결제일 또는 이용기간 표기 형식·근거 상충')
             if not day:
                 parts=printed_date_parts(cells['day'])
-                if date_inst and parts and parts[0] is None:
+                if active.get('date_period_conflict') and parts and parts[0] is None:
+                    mmdd=f'{parts[1]:02}/{parts[2]:02}'
+                    row['original_date']=mmdd
+                    issue(row,'date',f'인쇄 이용기간 충돌: 이용일 연도 미확정 (원문 {mmdd})')
+                elif date_inst and parts and parts[0] is None:
                     # A normalized MM/DD is review evidence only, never a year candidate.
                     mmdd=f'{parts[1]:02}/{parts[2]:02}'
                     row['original_date']=mmdd

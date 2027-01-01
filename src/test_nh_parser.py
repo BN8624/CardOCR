@@ -64,6 +64,21 @@ class NHTest(unittest.TestCase):
             elif mode=='missing_total':p['tokens']=[t for t in p['tokens'] if t['box'][1]<755]
             self.assertIsNone(identify(d)[0],mode)
 
+    def test_conflicting_period_withholds_only_inferred_year(self):
+        from dispatch import parse_document
+        for shift in (0,500):
+            d=self.coverless();p=d['pages'][0];p['height']+=shift
+            for t in p['tokens']:
+                t['box'][1]+=shift;t['box'][3]+=shift
+            t=copy.deepcopy(p['tokens'][6])
+            t['text']=t['text'].replace('2032.03.06','2033.03.06').replace('2032.02.07','2033.02.07')
+            p['tokens'].append(t)
+            r=parse_document(d,'NH')
+            self.assertEqual([x['date'] for x in r['rows']],['2032-02-01',None])
+            self.assertEqual(r['rows'][1]['original_date'],'03/03')
+            self.assertIn('date',r['rows'][1]['field_issues'])
+            self.assertTrue(r['errors'])
+
     def test_coverless_without_period_keeps_full_date_not_guessed_year(self):
         from dispatch import identify,parse_document
         d=self.coverless()
