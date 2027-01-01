@@ -8,6 +8,34 @@ def short_date(s):
     if m:return iso(('20'+m[1] if len(m[1])==2 else m[1]),m[2],m[3])
     return None
 
+def _review_mmdd_candidate(cell):
+    """Two complete, calendar-valid component readings; review text only.
+
+    A single comma/colon may be a misread printed separator. Never repair
+    missing digits, join split numbers, infer a year, or use this as a date.
+    """
+    import math
+    from datetime import date
+    def components(raw):
+        # Preserve ASCII digits and exact component boundaries. In particular
+        # reject O/0 repairs, doubled separators and internal whitespace.
+        import unicodedata
+        if not isinstance(raw,str) or any(unicodedata.category(ch).startswith('C') for ch in raw):return None
+        t=raw.strip()
+        m=re.fullmatch(r'(?:(20[0-9]{2}|[0-9]{2})[./,:-])?([0-9]{1,2})[./,:-]([0-9]{1,2})',t)
+        if not m:return None
+        y,mo,d=m.groups();mo,d=int(mo),int(d)
+        year=int(y)+2000 if y and len(y)==2 else int(y) if y else None
+        try:date(year if year is not None else 2000,mo,d)
+        except ValueError:return None
+        return year,mo,d
+    a,qa,b,qb=cell
+    if not all(type(q) in (float,int) and math.isfinite(q) and .90<=q<=1 for q in (qa,qb)):return None
+    u,v=components(a),components(b)
+    if u is None or u!=v:return None
+    return f'{u[1]:02}/{u[2]:02}'
+
+
 def _count(s):
     m=re.fullmatch(r'([0-9,]+)건',tight(s));return amount(m[1]) if m else None
 
@@ -777,6 +805,12 @@ def parse(doc):
             if any(k in issues for k in ('original_amount','billed_principal','benefit_type')):
                 issue_add(issues,'type','거래 구분 근거 미확인')
                 issue_add(issues,'cancel','취소 여부 근거 미확인')
+            # Existing date issue remains unresolved; a corroborated
+            # month/day candidate is only a review hint, never a source date.
+            if 'date' in issues and row['physical_row_id'] and not annual_fee and not retained_fee:
+                mmdd=_review_mmdd_candidate(c['date'])
+                if mmdd:
+                    issue_add(issues,'date',f'재판독 후보 {mmdd} (이용일 미확정)')
             row['field_issues']=issues;row['confirmed_blank_fields']=blanks
             if annual_fee and any(k in issues for k in ('billed_principal','fee','merchant','original_amount','card','installment')):
                 row['date_blank_verified']=False;row['date_blank_evidence']=None

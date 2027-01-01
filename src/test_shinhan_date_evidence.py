@@ -124,4 +124,76 @@ class Evidence(unittest.TestCase):
             self.assertTrue(sh.native_date_blank_verified(doc,{'page':1,'width':1000,'height':1000},tab,.1,(.05,.15)))
             tab.deskew_angle=.1
             self.assertFalse(sh.native_date_blank_verified(doc,{'page':1,'width':1000,'height':1000},tab,.1,(.05,.15)))
+class ReviewDateCandidate(unittest.TestCase):
+    def test_numeric_component_agreement_only(self):
+        good=[('25,09.30','25,09.30','09/30'),('25.09.10','25.09,10','09/10'),
+              ('24.12.25','24.12:25','12/25'),('2024-02-29','24.02.29','02/29'),
+              ('2/29','02.29','02/29')]
+        for a,b,want in good:
+            with self.subTest(a=a,b=b):
+                self.assertEqual(sh._review_mmdd_candidate([a,.95,b,.97]),want)
+        bad=[('25.11,.04','25.11.04'),('25.0O.10','25.00.10'),
+             ('25.09.1O','25.09.10'),('25.09.10','25.09.11'),
+             ('25.09.10','26.09.10'),('25.09.10','09.10'),
+             ('25.02.29','25.02.29'),('13/01','13/01'),('0/01','0/01'),
+             ('25.04.31','25.04.31'),('25.0 9.10','25.09.10'),
+             ('25.０９.10','25.09.10'),('25.09.10 extra','25.09.10'),
+             ('25.09.10.','25.09.10'),('25.09.10',''),
+             ('\t25.09.10','25.09.10'),('25.09.10\n','25.09.10'),
+             ('25.09.10\x00','25.09.10'),('25.09.10\u200b','25.09.10')]
+        for a,b in bad:
+            with self.subTest(a=a,b=b):
+                self.assertIsNone(sh._review_mmdd_candidate([a,.95,b,.97]))
+        for q in (.899,float('nan'),float('inf'),1.01,-1,True,False):
+            self.assertIsNone(sh._review_mmdd_candidate(['25.09.10',q,'25.09.10',.99]))
+
+    def test_review_hint_does_not_change_gate_or_values(self):
+        from unittest.mock import patch
+        from copy import deepcopy
+        from card_table import Table
+        from fee_date_policy import apply_blank_adjustment_dates
+        class DateCells(Table):
+            def cells(self,ys,cols,dy):
+                out=super().cells(ys,cols,dy)
+                for row in out:
+                    if row.get('date',[''])[0]=='32.05.01':
+                        row['date']=['32.05,01',.96,'32.05.01',.98]
+                return out
+        witness=({'inventory_verified':True,'ok':True},['p1:r1','p1:r2'],['p1:r1','p1:r2'])
+        with patch.object(sh,'Table',DateCells),patch.object(sh,'independent_page_witness',return_value=witness):
+            with patch.object(sh,'_review_mmdd_candidate',return_value=None):
+                old=sh.parse(synthetic_sh());apply_blank_adjustment_dates(old)
+            new=sh.parse(synthetic_sh());apply_blank_adjustment_dates(new)
+            hint=new['rows'][0]['field_issues']['date'][-1]
+            self.assertIn('05/01',hint)
+            self.assertNotIn('2032',hint)
+            self.assertFalse(new['rows'][0]['date_blank_eligible'])
+            self.assertFalse(new['rows'][0]['date_blank_verified'])
+            self.assertIsNone(new['rows'][0]['date_source'])
+            new['rows'][0]['field_issues']['date'].pop()
+            self.assertEqual(new,old)
+        with patch.object(sh,'Table',DateCells),patch.object(sh,'independent_page_witness',return_value=None):
+            no_id=sh.parse(synthetic_sh())
+            self.assertFalse(any('05/01' in z for z in no_id['rows'][0]['field_issues']['date']))
+
+    def test_core_no_normal_and_review_date_blank(self):
+        from test_audit7_core_entry import CORE,fixture,run_core
+        import zipfile,json,xml.etree.ElementTree as ET
+        if not CORE.is_file():self.skipTest('Rust CLI not built')
+        z=fixture('SHINHAN')
+        row=z['rows'][0]
+        row['date_source']=None;row['date_role']=None
+        row['field_issues']={'date':['unresolved',f'review candidate {sh._review_mmdd_candidate(["32.05,03",.96,"32.05.03",.98])}']}
+        with tempfile.TemporaryDirectory() as td:
+            rc,s,o=run_core(CORE,z,Path(td),'date_normal')
+            self.assertEqual(rc,2);self.assertFalse(o.exists())
+            rc,s,o=run_core(CORE,z,Path(td),'date_review',review=True)
+            self.assertEqual(rc,2);self.assertTrue(s['review_saved'])
+            self.assertIn('review candidate 05/03',json.dumps(s,ensure_ascii=False))
+            with zipfile.ZipFile(s['output']) as f:
+                root=ET.fromstring(f.read('xl/worksheets/sheet1.xml'))
+                ns={'x':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+                c=root.find('.//x:c[@r="C2"]',ns)
+                self.assertTrue(c is None or (c.find('x:v',ns) is None and c.find('x:is',ns) is None))
+                self.assertTrue(any(b'review candidate 05/03' in f.read(n) for n in f.namelist() if n.endswith('.xml')))
 if __name__=='__main__':unittest.main()

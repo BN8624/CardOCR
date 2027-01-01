@@ -1,5 +1,5 @@
 """Synthetic Hyundai A monetary-source boundary; no real statement values."""
-import copy, json, os, subprocess, tempfile, unittest
+import copy, hashlib, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 import cv2
@@ -456,11 +456,20 @@ class NativeCore(unittest.TestCase):
             d=Path(td).resolve();src=d/'가상 현대 명세서.pdf';shutil.copyfile(drop_app.BASE/'synthetic'/'synthetic_ok.pdf',src)
             before=src.read_bytes();normal=d/(src.stem+'_변환.xlsx');review=drop_app.expected_review(normal)
             normal.write_bytes(b'KEEP_NORMAL');review.write_bytes(b'KEEP_REVIEW')
+            common=['--issuer','auto','--review']
+            self.assertEqual(drop_app.conversion_args(src,normal,strict_trial=True)[4:],common)
+            expected=common+(['--local-pdf'] if sys.platform=='win32' else [])
             def adapter(args,notify):
-                self.assertEqual(args[4:],['--issuer','auto','--review'])
+                self.assertEqual(args[4:],expected)
+                self.assertEqual(Path(args[2]).read_bytes(),before)
+                source_hash=hashlib.sha256(before).hexdigest()
                 out=Path(args[3]);p=out.parent/'synthetic.json';p.write_text(json.dumps(r,ensure_ascii=False),encoding='utf8')
                 q=subprocess.run([os.environ['CARD_OCR_TEST_CORE'],str(p),str(out),'--review'],capture_output=True,encoding='utf8')
-                return q.returncode,json.loads(q.stdout)
+                summary=json.loads(q.stdout)
+                # The mocked CLI substitutes only parsing/OCR with synthetic
+                # data. A real local CLI binds its summary to the input hash.
+                if sys.platform=='win32':summary['source_pdf_sha256']=source_hash
+                return q.returncode,summary
             with patch.object(drop_app,'run_cli',side_effect=adapter):
                 path,needs_review,rows,status=drop_app.convert_selected(src)
             self.assertTrue(needs_review);self.assertEqual(rows,4);self.assertEqual(status,'검토필요 저장')

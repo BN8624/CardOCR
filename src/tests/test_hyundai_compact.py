@@ -24,6 +24,29 @@ class CompactTests(unittest.TestCase):
         self.assertTrue(all(x['ok'] for x in r['checks']))
         self.assertTrue(all(x['fee'] is None and x['statement_month'] is None for x in r['rows']))
         self.assertTrue(r['errors']) # no independent crop/reference for normal save
+    def test_mmdd_unconfirmed_review_hint_only(self):
+        from hyundai_compact import _printed_mmdd_candidate
+        for raw in ('12.09 본인 현대카드','02/29본인현대카드(구)하이패','01-01'):
+            self.assertIsNotNone(_printed_mmdd_candidate(raw))
+        for raw in ('O2.09 본인가상','12.0O 본인가상','12.1O 본인가상','12.10O 본인가상',
+                    '12.1 본인가상','12.10 0 본인가상','12.10 12.11 본인가상','12.10 본인 12.11','12.10 본인0','12.10 본인현대카드 12.11','12.10 본인\t현대카드','02.30 본인가상',
+                    '13.01 본인가상','01.00 본인가상','2032.01.01 본인가상'):
+            self.assertIsNone(_printed_mmdd_candidate(raw),raw)
+        d=sample()
+        for t in d['pages'][0]['tokens']:
+            if t['text'].startswith('2031.'):
+                t['text']='01.01 본인 현대카드'
+        r=parse(d);self.assertEqual(len(r['rows']),2)
+        for row in r['rows']:
+            self.assertEqual(row['date'],'01-01');self.assertIsNone(row['date_source'])
+            self.assertNotIn('date',row.get('confirmed_fields',[]))
+            self.assertIn('압축형 원본 셀 독립 재판독 미완',row['field_issues']['date'])
+            self.assertTrue(any('미확정 OCR 월일 후보: 01.01' in x for x in row['field_issues']['date']))
+        self.assertTrue(r['errors'])
+        # A competing OCR token on the same physical row remains unresolved.
+        d['pages'][0]['tokens'].append(tok('01.02 본인현대카드',.10,.12,.09))
+        conflict=parse(d);self.assertEqual(len(conflict['rows']),1);self.assertTrue(conflict['errors'])
+
     def test_mismatched_total_and_count(self):
         r=parse(sample(amount=301,count=3))
         self.assertEqual(sum(not x['ok'] for x in r['checks']),2)
