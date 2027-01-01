@@ -850,6 +850,35 @@ fn date_cell(
     }
     Ok(())
 }
+// The only partial date display path is a physically bound Hyundai compact
+// row, independently reread from the source crop. It remains an issue and can
+// never satisfy the normal date validator or produce an Excel date serial.
+fn hyundai_review_month_day(p: &Parsed, r: &Row, proved_pages: &BTreeSet<u32>) -> Option<String> {
+    if p.issuer != "HYUNDAI" || r.date_source.is_some() || r.date_blank_eligible == Some(true) {
+        return None;
+    }
+    let page = r.page?;
+    let id = r.physical_row_id.as_deref()?;
+    if !id.starts_with(&format!("{page}:compact:"))
+        || !proved_pages.contains(&page)
+        || !p.physical_required_pages.contains(&page)
+        || p.physical_pages.iter().filter(|v| v.page == page && v.row_ids.iter().any(|s| s == id)).count() != 1
+        || !r.field_issues.get("date").is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let md = r.printed_month_day.as_deref()?;
+    let b = md.as_bytes();
+    if b.len() != 5 || b[2] != b'/' || !b[..2].iter().chain(b[3..].iter()).all(u8::is_ascii_digit) {
+        return None;
+    }
+    // Use a leap reference year only to validate month/day, never as output.
+    let canonical = format!("2000-{}-{}", &md[..2], &md[3..]);
+    date_parts(&canonical)?;
+    if r.date.as_deref()? != format!("{}-{}", &md[..2], &md[3..]) { return None; }
+    Some(md.to_owned())
+}
+
 fn with_provenance(r: &Row, date_bad: bool, period_bad: bool) -> String {
     let mut note = text(&r.note).replace(
         "청구월: 사용자 제공",
@@ -1034,12 +1063,21 @@ pub(super) fn write_review(
         )?;
     }
     sheet.set_freeze_panes(1, 0)?;
+    let (proved_date_pages, _) = physical_evidence(p);
     for (i, r) in p.rows.iter().enumerate() {
         let at = (i + 1) as u32;
         let b = |k: &str| key_has(&info.issues, false, i, k);
         sheet.write_string(at, 0, issuer_name(&p.issuer).unwrap_or("미확인"))?;
         text_cell(sheet, at, 1, &masked(text(&r.card)), b("card"), &issue_fmt)?;
-        date_cell(sheet, at, 2, &r.date, b("date"), &issue_fmt, &date_fmt)?;
+        if b("date") {
+            if let Some(md) = hyundai_review_month_day(p, r, &proved_date_pages) {
+                sheet.write_string_with_format(at, 2, md, &issue_fmt)?;
+            } else {
+                date_cell(sheet, at, 2, &r.date, true, &issue_fmt, &date_fmt)?;
+            }
+        } else {
+            date_cell(sheet, at, 2, &r.date, false, &issue_fmt, &date_fmt)?;
+        }
         text_cell(sheet, at, 3, text(&r.merchant), b("merchant"), &issue_fmt)?;
         text_cell(
             sheet,
@@ -1371,6 +1409,39 @@ mod review_tests {
               {"name":"fee","expected":30,"actual":null,"ok":false,"metric":"fee","page":1,"statement_month":"2032-05","statement_scope":"s1","card":"0001","printed_control_verified":true,"candidate_scope_verified":true,"count_control_name":"count"},
               {"name":"principal","expected":3000,"actual":3000,"ok":true,"metric":"billed_principal","page":1}] })).unwrap()
     }
+    #[test]
+    fn hyundai_partial_date_is_review_only_and_physically_bound() {
+        let mut p = fixture();
+        p.issuer = "HYUNDAI".into();
+        p.rows[0].date = Some("02-29".into());
+        p.rows[0].printed_month_day = Some("02/29".into());
+        p.rows[0].date_source = None;
+        p.rows[0].physical_row_id = Some("1:compact:1".into());
+        p.physical_pages[0].row_ids[0] = "1:compact:1".into();
+        p.rows[0].field_issues.insert("date".into(), vec!["year unresolved".into()]);
+        let (proved, _) = physical_evidence(&p);
+        assert_eq!(hyundai_review_month_day(&p, &p.rows[0], &proved).as_deref(), Some("02/29"));
+        assert!(!validate(&p).errors.is_empty());
+        for value in ["02/30", "2/29", "2032-02-29", "02/29=1", "０２/２９"] {
+            p.rows[0].printed_month_day = Some(value.into());
+            assert!(hyundai_review_month_day(&p, &p.rows[0], &proved).is_none());
+        }
+        p.rows[0].printed_month_day = Some("02/29".into());
+        p.rows[0].date_source = Some("printed".into());
+        assert!(hyundai_review_month_day(&p, &p.rows[0], &proved).is_none());
+        p.rows[0].date_source = None;
+        p.rows[0].field_issues.remove("date");
+        assert!(hyundai_review_month_day(&p, &p.rows[0], &proved).is_none());
+        p.rows[0].field_issues.insert("date".into(), vec!["year unresolved".into()]);
+        p.rows[1].physical_row_id = p.rows[0].physical_row_id.clone();
+        let (bad_pages, _) = physical_evidence(&p);
+        assert!(hyundai_review_month_day(&p, &p.rows[0], &bad_pages).is_none());
+        p.rows[1].physical_row_id = Some("p1:row2".into());
+        p.physical_pages[0].row_ids.push("1:compact:1".into());
+        let (bad_pages, _) = physical_evidence(&p);
+        assert!(hyundai_review_month_day(&p, &p.rows[0], &bad_pages).is_none());
+    }
+
     #[test]
     fn unique_arithmetic_candidate_is_not_a_value() {
         let p = fixture();
