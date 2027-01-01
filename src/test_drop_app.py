@@ -5,6 +5,7 @@ through the actual unchanged Rust executable. Windows runs the native HWND
 WM_DROPFILES path; Linux CI tests the same queued callback and chooser.
 """
 import gc
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ def actual_core_adapter(args, notify, *, bad=False):
     """A real core invocation; only the OCR input is a synthetic JSON fixture."""
     assert CORE.is_file(), "Build the current Rust core first"
     assert args == app.conversion_args(Path(args[2]), Path(args[3]))
-    assert Path(args[1]).name == "convert.py" and args[4:] == ["--issuer", "auto", "--review"]
+    assert Path(args[1]).name == "convert.py" and args[4:] == ["--issuer", "auto", "--review"] + (["--local-pdf"] if sys.platform=="win32" else [])
     out = Path(args[3])
     data = fixture("NH")
     # Main's optional month and physical evidence gates remain authoritative.
@@ -55,7 +56,9 @@ def actual_core_adapter(args, notify, *, bad=False):
     notify("1/1")
     proc = subprocess.run([str(CORE), str(p), str(out), "--review"], capture_output=True,
                           encoding="utf-8", timeout=30)
-    return proc.returncode, json.loads(proc.stdout)
+    summary=json.loads(proc.stdout)
+    summary["source_pdf_sha256"]=hashlib.sha256(Path(args[2]).read_bytes()).hexdigest()
+    return proc.returncode, summary
 
 
 def workbook_sheets(path):
@@ -156,6 +159,9 @@ class DropTests(unittest.TestCase):
         self.assertEqual(review.read_bytes(), b"existing-review")
         self.assertFalse((self.dir / (self.pdf.stem + "_변환 (3).xlsx")).exists())
 
+    def test_explicit_strict_trial_args_unchanged(self):
+        self.assertEqual(app.conversion_args(self.pdf,self.dir/"out.xlsx",strict_trial=True)[4:],["--issuer","auto","--review"])
+
     def test_long_unicode_source_name_normal_review_repeat(self):
         # A legal source basename whose longer output suffix would overflow
         # NTFS's UTF-16 component limit (or the POSIX byte limit).
@@ -219,6 +225,23 @@ class DropTests(unittest.TestCase):
                     app.convert_selected(self.pdf)
             self.assertEqual(existing.read_bytes(), b"existing")
             self.assertEqual(list(self.dir.glob("*.xlsx")), [existing])
+            self.assertFalse(list(self.dir.glob(".cardocr-*")))
+
+    def test_local_source_binding_rejects_stale_or_mutated_result(self):
+        if sys.platform!="win32":return
+        source=self.dir/"synthetic-copy.pdf";shutil.copyfile(self.pdf,source)
+        def stale(args,notify):
+            rc,summary=actual_core_adapter(args,notify)
+            summary["source_pdf_sha256"]="0"*64
+            return rc,summary
+        def changed(args,notify):
+            rc,summary=actual_core_adapter(args,notify)
+            source.write_bytes(b"synthetic changed")
+            return rc,summary
+        for runner in (stale,changed):
+            with patch.object(app,"run_cli",side_effect=runner):
+                with self.assertRaises(ValueError):app.convert_selected(source)
+            self.assertFalse(list(self.dir.glob("*.xlsx")))
             self.assertFalse(list(self.dir.glob(".cardocr-*")))
 
     def test_atomic_collision_race_never_replaces(self):

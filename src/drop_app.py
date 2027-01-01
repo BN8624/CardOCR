@@ -6,6 +6,7 @@ separately; both use convert.py and its 21-column Excel writer.
 """
 from __future__ import annotations
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -46,6 +47,9 @@ def local_absolute(value):
 
 
 def source_pdf(value):
+    if sys.platform=="win32":
+        from local_windows_pdf import local_path
+        return local_path(value,kind="file")
     p = local_absolute(value)
     if p.suffix.lower() != ".pdf":
         raise ValueError("PDF 파일 한 개를 선택하세요.")
@@ -59,6 +63,9 @@ def source_pdf(value):
 
 def output_folder(source, folder=None):
     p = source.parent if folder is None else local_absolute(folder)
+    if sys.platform=="win32":
+        from local_windows_pdf import local_path
+        return local_path(p,kind="directory")
     canonical = local_absolute(p.resolve(strict=True))
     if canonical != p or not canonical.is_dir():
         raise ValueError("유효한 로컬 저장 폴더가 필요합니다.")
@@ -69,11 +76,14 @@ def expected_review(normal):
     return normal.with_name(normal.stem + REVIEW_SUFFIX)
 
 
-def conversion_args(source, output):
+def conversion_args(source, output, *, strict_trial=False):
     # The normal main CLI already writes the full 21-column schema. Do not
     # use the unpublished 06 --full mode or bypass any main parser/core gate.
-    return [sys.executable, str(BASE / "convert.py"), str(source), str(output),
+    args = [sys.executable, str(BASE / "convert.py"), str(source), str(output),
             "--issuer", "auto", "--review"]
+    if sys.platform == "win32" and not strict_trial:
+        args.append("--local-pdf")
+    return args
 
 
 def run_cli(args, notify):
@@ -193,33 +203,46 @@ def publish_unique(produced, source, folder, review):
     raise OSError("새 Excel 파일 이름을 만들지 못했습니다.")
 
 
-def convert_selected(value, notify=lambda _: None, *, folder=None):
+def convert_selected(value, notify=lambda _: None, *, folder=None, strict_trial=False):
     source = source_pdf(value)
     destination = output_folder(source, folder)
+    source_hash = None
+    if sys.platform == "win32" and not strict_trial:
+        if not 0 < source.stat().st_size <= 300*1024*1024:
+            raise ValueError("PDF size exceeds local conversion limit")
+        with source.open("rb") as f:
+            source_hash = hashlib.file_digest(f,"sha256").hexdigest()
     # Only this worker owns the staging directory. The unchanged CLI performs
-    # its fail-closed network check before reading the source PDF.
+    # its local snapshot and worker network/download protections before OCR.
     with tempfile.TemporaryDirectory(prefix=".cardocr-", dir=destination) as td:
         normal = Path(td) / "converted.xlsx"
-        rc, summary = run_cli(conversion_args(source, normal), notify)
+        rc, summary = run_cli(conversion_args(source, normal,strict_trial=strict_trial), notify)
         produced, review = validated_output(rc, summary, normal)
+        if source_hash is not None:
+            source_pdf(source)
+            with source.open("rb") as f:
+                current_hash=hashlib.file_digest(f,"sha256").hexdigest()
+            if summary.get("source_pdf_sha256")!=source_hash or current_hash!=source_hash:
+                raise ValueError("Source PDF changed or is not bound to the result")
         result = publish_unique(produced, source, destination, review)
     return result, review, summary["rows"], summary["status"]
 
 
-def conversion_worker(src, folder, events):
+def conversion_worker(src, folder, events, strict_trial=False):
     # The worker owns no Tk widget or variable. Its last action is a queue
     # result; the UI joins it before releasing the busy state.
     try:
-        value = convert_selected(src, lambda p: events.put(("page", p)), folder=folder)
+        value = convert_selected(src, lambda p: events.put(("page", p)), folder=folder,strict_trial=strict_trial)
         events.put(("done", value))
     except Exception as exc:
         events.put(("fail", str(exc)[:350] or "변환에 실패했습니다."))
 
 
 class DropApp:
-    def __init__(self, root, *, folder=None):
+    def __init__(self, root, *, folder=None,strict_trial=False):
         self.root = root
         self.folder = folder
+        self.strict_trial = strict_trial
         self.q = queue.Queue()
         self.running = False
         self.worker = None
@@ -315,7 +338,7 @@ class DropApp:
 
         try:
             self.worker = threading.Thread(target=conversion_worker,
-                                           args=(src, self.folder, self.q), daemon=False)
+                                           args=(src, self.folder, self.q,self.strict_trial), daemon=False)
             self.worker.start()
         except RuntimeError:
             self.worker = None
@@ -376,9 +399,10 @@ class DropApp:
 def main():
     p = argparse.ArgumentParser(description="CardOCR PDF → Excel")
     p.add_argument("--output-dir", type=Path, help="별도 고정 출력 폴더 (Sandbox 등)")
+    p.add_argument("--strict-trial",action="store_true",help="Use the original strict trial workflow")
     args = p.parse_args()
     root = tk.Tk()
-    DropApp(root, folder=args.output_dir)
+    DropApp(root, folder=args.output_dir,strict_trial=args.strict_trial)
     root.mainloop()
 
 

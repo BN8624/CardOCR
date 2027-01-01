@@ -1,0 +1,62 @@
+"""Synthetic source and mode boundaries; never opens a user statement."""
+import hashlib,os,subprocess,sys,tempfile,unittest
+from pathlib import Path
+from unittest.mock import patch
+import convert
+import ocr_worker as worker
+from local_windows_pdf import local_path,read_local_pdf
+
+class LocalSelection(unittest.TestCase):
+    def test_explicit_mode_restored_and_trial_default(self):
+        with patch.object(convert,'_convert',side_effect=RuntimeError('synthetic')) as runner:
+            if sys.platform=="win32":
+                with self.assertRaisesRegex(RuntimeError,'synthetic'):
+                    convert.convert('a','b',local_pdf=True)
+                self.assertFalse(worker._windows_local_mode.get())
+                self.assertTrue(runner.call_args.args[-1])
+            else:
+                with self.assertRaises(ValueError):convert.convert('a','b',local_pdf=True)
+                runner.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError,'synthetic'):convert.convert('a','b')
+            self.assertFalse(runner.call_args.args[-1])
+
+    def test_selected_local_immutable_bytes(self):
+        if sys.platform!="win32":
+            with self.assertRaises(ValueError):local_path('a.pdf',kind='file')
+            return
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();p=root/"새 파일.pdf"
+            p.write_bytes(b'%PDF-synthetic-A')
+            data=read_local_pdf(p);p.write_bytes(b'%PDF-synthetic-B')
+            self.assertEqual(data,b'%PDF-synthetic-A')
+            self.assertNotEqual(hashlib.sha256(data).digest(),hashlib.sha256(p.read_bytes()).digest())
+            for value in (Path('relative.pdf'),root/'absent.pdf',root/'x.pdf:stream'):
+                with self.assertRaises((ValueError,OSError)):read_local_pdf(value)
+            out=root/'prior.xlsx';out.write_bytes(b'prior')
+            with self.assertRaises(ValueError):local_path(out,kind='output')
+            self.assertEqual(out.read_bytes(),b'prior')
+
+    def test_local_worker_does_not_disable_network_audit(self):
+        # Explicitly install local mode in a disposable Python process; the
+        # synthetic audit events never attempt an actual external connection.
+        script=r"""
+import sys
+from unittest.mock import patch
+import ocr_worker as w
+with patch.object(sys,'platform','win32'),patch('offline_windows.assert_disconnected',side_effect=RuntimeError('strict trial')):
+    try:w.isolate_worker()
+    except RuntimeError as e:assert str(e)=='strict trial'
+    else:raise AssertionError('default trial must retain preflight')
+    t=w._windows_local_mode.set(True)
+    try:
+        w.isolate_worker()
+        for event in ('socket.connect','socket.getaddrinfo','socket.sendto'):
+            try:sys.audit(event,None,None)
+            except PermissionError:pass
+            else:raise AssertionError(event)
+    finally:w._windows_local_mode.reset(t)
+"""
+        r=subprocess.run([sys.executable,'-B','-c',script],capture_output=True,timeout=20)
+        self.assertEqual(r.returncode,0,r.stderr.decode(errors='replace'))
+
+if __name__=='__main__':unittest.main()
