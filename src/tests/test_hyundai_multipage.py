@@ -166,6 +166,22 @@ class Multi(unittest.TestCase):
                     for row in obj["rows"]:row.pop("source_date",None)
                     rc,s,out=run_core(CORE,obj,d,"no_source_"+str(index),review=True)
                     self.assertEqual(rc,2);self.assertFalse(out.is_file())
+            # A source date without a year must count even when its expanded
+            # user date was already withheld, including on another page.
+            obj=copy.deepcopy(base);billing="2032-02"
+            obj["verified_segments"]=[dict(start_page=1,statement_month=billing,transaction_year=2031,attestation=True)]
+            for row in obj["rows"]:
+                row.update(date="2031-12-25",source_date="12-25",date_source="user",segment_start_page=1,
+                           statement_month=billing,printed_statement_month=None,statement_month_basis="user_attested",period_source="user")
+            obj["rows"][-1].update(date=None,source_date="02-03",date_source=None)
+            rc,s,out=run_core(CORE,obj,d,"missing_user_expansion",review=True)
+            self.assertEqual(rc,2);self.assertFalse(out.is_file())
+            x=cells(Path(s["output"]))
+            for i in (2,3,4):self.assertIsNone(x.get(f"C{i}",(None,))[0])
+            # A complete printed date is not an ambiguous partial date.
+            obj["rows"][-1].update(date="2031-02-03",source_date="2031-02-03",date_source="printed")
+            rc,s,out=run_core(CORE,obj,d,"printed_prioritized",review=True)
+            self.assertEqual(rc,0,s);self.assertTrue(out.is_file())
 
     def test_gui_bound_context(self):
         # Drive the Windows-only selection contract everywhere, without
