@@ -56,6 +56,26 @@ class LocalSelection(unittest.TestCase):
             self.assertEqual(out.read_bytes(),b"prior")
             self.assertEqual(staged.read_bytes(),b"synthetic staged")
 
+    def test_cli_rejects_inconsistent_normal_or_review_summary(self):
+        if sys.platform!="win32":return
+        from output_validation import NORMAL_STATUSES,expected_review
+        import zipfile
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();source=root/"in.pdf"
+            source.write_bytes(b"%PDF-synthetic")
+            original=convert.fingerprint(source);staged=root/"stage.xlsx";out=root/"out.xlsx"
+            for code in (0,2):
+                produced=staged if code==0 else expected_review(staged)
+                with zipfile.ZipFile(produced,"w") as z:
+                    z.writestr("[Content_Types].xml","");z.writestr("xl/workbook.xml","")
+                bad={"output":str(produced),"review_saved":code==2,"rows":1,
+                     "status":next(iter(NORMAL_STATUSES)),"errors":["synthetic review"],
+                     "review_totals_partial":code==2}
+                with self.assertRaises(ValueError):
+                    convert.publish_local_core_result(source,original,out,staged,code,bad)
+                self.assertFalse(out.exists());self.assertFalse(expected_review(out).exists())
+                produced.unlink()
+
     def test_local_worker_does_not_disable_network_audit(self):
         # Explicitly install local mode in a disposable Python process; the
         # synthetic audit events never attempt an actual external connection.

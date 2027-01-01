@@ -40,16 +40,11 @@ def publish_local_core_result(pdf,original,out,staged,code,summary):
     from local_windows_pdf import local_path
     local_path(pdf,kind="file")
     if fingerprint(pdf)!=original:raise RuntimeError("Source PDF changed during conversion")
-    review_suffix="_검토필요.xlsx"
-    review_path=lambda p:p.with_name(p.stem+review_suffix)
-    if code==2 and summary.get("review_saved") is True:
-        produced,target=review_path(staged),review_path(out)
-    elif code==0 and summary.get("review_saved") is False:
-        produced,target=staged,out
-    else:raise RuntimeError("Local core result has inconsistent status")
-    if (summary.get("output")!=str(produced) or not produced.is_file()
-            or produced.is_symlink() or os.path.lexists(out) or os.path.lexists(review_path(out))):
+    from output_validation import expected_review,validated_output
+    if os.path.lexists(out) or os.path.lexists(expected_review(out)):
         raise RuntimeError("Local output path changed or already exists")
+    produced,review=validated_output(code,summary,staged)
+    target=expected_review(out) if review else out
     local_path(target,kind="output")
     # This entry point is Windows-only: rename cannot replace an existing path.
     os.rename(produced,target)

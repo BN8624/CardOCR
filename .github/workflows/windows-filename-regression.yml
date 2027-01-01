@@ -40,3 +40,6 @@ jobs:
           test_drop_app.DropTests.test_failed_or_interrupted_cli_never_publishes_staged_workbook
           test_drop_app.DropTests.test_atomic_collision_race_never_replaces
           test_drop_app.DropTests.test_bad_paths_no_cli
+          test_drop_app.DropTests.test_explicit_strict_trial_args_unchanged
+          test_drop_app.DropTests.test_local_source_binding_rejects_stale_or_mutated_result
+          test_windows_local_pdf
