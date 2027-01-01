@@ -602,6 +602,12 @@ def transaction_centers(tab,cols,y0,y1):
     if tab.img is not None and getattr(tab,'cv',None) is not None:
         for y,name in extra:
             if y in dates or not name or any(abs(y-v)<=.013 for v in dates):continue
+            # Subtotal-like undated bands (even with a card alias and
+            # principal) are not transaction candidates. Keep their physical
+            # witness unresolved; only the existing exact subtotal proof may
+            # exclude a band from the independent inventory. Dated merchants
+            # continue through the ordinary transaction path above.
+            if re.search(r'(?:소계|합계|총계)$',name):continue
             if sum(abs(y-v)<=.0045 for v in ps)!=1 or sum(abs(y-v)<=.0045 for v in ms)!=1:continue
             alias,aq=source_val(tab.ts,y,*cols['card'],.0065)
             _,mq=source_val(tab.ts,y,*cols['merchant'],.0065)

@@ -1,7 +1,7 @@
 """Synthetic actual raster projection, OCR token injection only."""
 import unittest
 from unittest.mock import patch
-from test_shinhan_kb import synthetic_sh
+from test_shinhan_kb import synthetic_sh,row
 from test_shinhan_subtotal_faint_fee import SyntheticRaster
 import shinhan_parser as sh
 
@@ -51,6 +51,35 @@ class UndatedPurchase(unittest.TestCase):
                     self.assertIsNotNone(cell)
                     self.assertIn(cell.get('t'),(None,'n'))
                     self.assertEqual(cell.findtext('x:v',None,ns),expected)
+
+    def test_undated_summary_with_alias_is_not_a_transaction(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from test_audit7_core_entry import CORE,run_core
+        for name in ('소계','카드소계','일시불합계','카드총계'):
+            with self.subTest(name=name):
+                d=synthetic_sh()
+                d['pages'][0]['tokens']+=row([(.14,'본인123'),(.23,name),(.51,'300')],.195)
+                r=parse(d)
+                self.assertEqual(len(r['rows']),2)
+                self.assertEqual([x['billed_principal'] for x in r['rows']],[200,100])
+                self.assertFalse(r['physical_witness'][0]['ok'])
+                self.assertEqual(r['physical_witness'][0]['missing'],1)
+                self.assertTrue(r['errors'])
+                if CORE.is_file():
+                    r.update(schema=1,source_page_count=1)
+                    with TemporaryDirectory() as td:
+                        rc,summary,out=run_core(CORE,r,Path(td),'normal')
+                        self.assertEqual(rc,2);self.assertFalse(out.exists())
+    def test_dated_merchant_with_summary_suffix_remains_transaction(self):
+        d=synthetic_sh()
+        for t in d['pages'][0]['tokens']:
+            if t['text']=='가상연구용문구':t['text']='가상상호합계'
+        r=parse(d)
+        self.assertEqual(len(r['rows']),2)
+        self.assertEqual(r['rows'][0]['merchant'],'가상상호합계')
+        self.assertTrue(r['physical_witness'][0]['ok'])
+        self.assertFalse(r['errors'])
 
     def test_no_alias_or_tokens_only(self):
         self.assertEqual(len(parse(missing(False))['rows']),1)
