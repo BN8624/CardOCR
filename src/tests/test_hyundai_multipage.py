@@ -1,7 +1,8 @@
 """Synthetic raster/PDF roundtrip; injected OCR, actual independent pixel witness and Rust XLSX."""
-import copy,hashlib,os,sys,tempfile,unittest
+import copy,hashlib,json,os,sys,tempfile,unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
+from types import SimpleNamespace
 from PIL import Image,ImageDraw,ImageFont
 import pypdfium2 as pdfium
 from test_hyundai_parser import page,row,summary,tok,cell
@@ -104,15 +105,62 @@ class Multi(unittest.TestCase):
         self.assertIsNone(r["rows"][0]["date"]);self.assertIsNone(r["rows"][1]["date"])
 
     def test_gui_bound_context(self):
-        if sys.platform!="win32":self.skipTest("local Windows path")
+        # Drive the Windows-only selection contract everywhere, without
+        # pretending the host OS has Windows path APIs or requiring a display.
+        # Patch the module's sys reference, not global sys.platform.
         with tempfile.TemporaryDirectory() as td:
             d=Path(td);f=d/"local.pdf";f.write_bytes(b"%PDF-1.4\n%%EOF")
             ctx=[dict(start_page=1,statement_month="2031-04",transaction_year=2031,attestation=True)]
             h=hashlib.sha256(f.read_bytes()).hexdigest()
+            with patch.object(drop_app,"sys",SimpleNamespace(platform="win32",executable=sys.executable)), \
+                 patch.object(drop_app,"source_pdf",return_value=f) as source, \
+                 patch.object(drop_app,"output_folder",return_value=d):
+                args=drop_app.conversion_args(f,d/"out.xlsx",period_attestation=(h,ctx))
+                self.assertIn("--local-pdf",args)
+                self.assertEqual(args[args.index("--verified-segments-source-sha256")+1],h)
+                self.assertEqual(json.loads(args[args.index("--verified-segments-json")+1]),ctx)
+                with self.assertRaises(ValueError):
+                    drop_app.conversion_args(f,d/"out.xlsx",strict_trial=True,period_attestation=(h,ctx))
+                ui=object.__new__(drop_app.DropApp)
+                ui.root=Mock();ui.running=False;ui.choosing=False;ui.drop_pending=False;ui.strict_trial=False
+                ui.attest_next=Mock();ui.attest_next.get.return_value=True
+                ui.status=Mock()
+                with patch.object(drop_app.simpledialog,"askstring",return_value="1,2031-04,2031"), \
+                     patch.object(drop_app.messagebox,"askyesno",return_value=False), \
+                     patch.object(drop_app.threading,"Thread") as thread:
+                    self.assertFalse(ui.submit((str(f),)))
+                    source.assert_called_with(str(f))
+                    ui.attest_next.set.assert_called_once_with(False)
+                    self.assertFalse(ui.running);self.assertFalse(ui.choosing)
+                    thread.assert_not_called()
+                with patch.object(drop_app.simpledialog,"askstring",return_value="1,2031-04,2031"), \
+                     patch.object(drop_app.messagebox,"askyesno",return_value=True):
+                    self.assertEqual(ui.confirm_period(f),(h,ctx))
+                    other=d/"other.pdf";other.write_bytes(b"%PDF-1.4\nOther\n%%EOF")
+                    self.assertNotEqual(ui.confirm_period(other)[0],h)
+                f.write_bytes(b"%PDF-1.4\nchanged\n%%EOF")
+                with patch.object(drop_app,"run_cli") as call:
+                    with self.assertRaises(ValueError):
+                        drop_app.convert_selected(f,period_attestation=(h,ctx))
+                    call.assert_not_called()
+
+    def test_gui_native_platform_contract(self):
+        # Native Windows path APIs and Tk lifecycle are exercised on Windows.
+        # On other hosts, run the actual rejection path rather than skip.
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);f=d/"local.pdf";f.write_bytes(b"%PDF-1.4\n%%EOF")
+            ctx=[dict(start_page=1,statement_month="2031-04",transaction_year=2031,attestation=True)]
+            h=hashlib.sha256(f.read_bytes()).hexdigest()
+            if sys.platform!="win32":
+                with self.assertRaises(ValueError):
+                    drop_app.conversion_args(f,d/"out.xlsx",period_attestation=(h,ctx))
+                with patch.object(drop_app,"run_cli") as call:
+                    with self.assertRaises(ValueError):
+                        drop_app.convert_selected(f,period_attestation=(h,ctx))
+                    call.assert_not_called()
+                return
             args=drop_app.conversion_args(f,d/"out.xlsx",period_attestation=(h,ctx))
             self.assertIn("--local-pdf",args);self.assertIn(h,args)
-            # The optional dialog is one-shot and no attestation is created
-            # by a canceled confirmation.
             root=drop_app.tk.Tk()
             root.withdraw()
             ui=drop_app.DropApp(root)
