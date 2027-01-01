@@ -31,7 +31,7 @@ def period_of(page,grid):
     date_rx=r'((?:19|20)\d\d)년(\d{1,2})[가-힣](\d{1,2})일'
     sources=[word(grid['meta'],'period')]
     sources+=[t['text'] for t in page.get('tokens',[]) if t['box'][1]<.13*page['height'] and ('이용기간' in fold(t['text']) or len(re.findall(r'20\d\d년',fold(t['text'])))>=3)]
-    found=[];ends=[]
+    found=[];ends=[];invalid_claim=False
     for s in sources:
         # Stop before the second (cash-advance) range, which can be a different month.
         ss=fold(s).lstrip('[（(')
@@ -41,13 +41,14 @@ def period_of(page,grid):
         m=re.search(date_rx,parts[1]); fm=re.search(date_rx,parts[0])
         if not m:continue
         try:b=date(*map(int,m.groups()))
-        except ValueError:continue
+        except ValueError:invalid_claim=True;continue
         ends.append(b)
         if fm:
             try:a=date(*map(int,fm.groups()))
-            except ValueError:continue
+            except ValueError:invalid_claim=True;continue
             if timedelta(days=25)<=b-a<=timedelta(days=35):found.append((a,b))
-    if len(set(ends))!=1 or len(set(found))>1:return None
+            else:invalid_claim=True
+    if invalid_claim or len(set(ends))!=1 or len(set(found))>1:return None
     return found[0] if found else (None,ends[0])
 
 def printed_month_evidence(page):
@@ -131,19 +132,31 @@ def explicit_installment_end(page,grid,period):
         if check==period:return period[1].isoformat()
     return None
 
-def as_date(raw,period,step,term,inst):
-    m=re.fullmatch(r'(\d{1,2})[-./](\d{1,2})',fold(raw))
-    if not m or not period:return None
+def as_date(raw,period,step,term,inst,scope_verified=True):
+    text=fold(raw)
+    # A complete printed year is not inferred from statement or system time.
+    full=re.fullmatch(r'((?:19|20)[0-9]{2})[-./]([0-9]{1,2})[-./]([0-9]{1,2})',text)
+    if full:
+        try:d=date(*map(int,full.groups()))
+        except ValueError:return None
+        if period:
+            a,b=period
+            if b is not None and d>b:return None
+            if not inst and a is not None and d<a:return None
+        return d.isoformat()
+    m=re.fullmatch(r'([0-9]{1,2})[-./]([0-9]{1,2})',text)
+    if not m or not period or not scope_verified:return None
     a,b=period
-    if a is None:a=(b.replace(day=1)-timedelta(days=1)).replace(day=1)
-    # Month/day only: require unique calendar year within the printed/possible period.
-    # Long installment histories can repeat MM-DD in more than one calendar year.
-    early=a-timedelta(days=(32*(step+1))) if inst and step else a
+    # The printed end alone never proves the start. A later installment
+    # can refer to an older purchase; its round is not a printed date range.
+    # Only a first installment may use the explicit current usage window.
+    if a is None or b is None or a>b or (inst and (step!=1 or not term)):
+        return None
     opts=[]
-    for year in range(early.year,b.year+1):
-        try: d=date(year,*map(int,m.groups()))
-        except ValueError: continue
-        if early<=d<=b:opts.append(d)
+    for year in range(a.year,b.year+1):
+        try:d=date(year,*map(int,m.groups()))
+        except ValueError:continue
+        if a<=d<=b:opts.append(d)
     return opts[0].isoformat() if len(opts)==1 else None
 
 def similar(s,k):
@@ -306,7 +319,7 @@ def parse(doc):
                 if not m or not 1<=int(m[2])<=int(m[1]):
                     issue('installment_months','할부 개월/회차를 확정하지 못했습니다.');issue('installment_round','할부 개월/회차를 확정하지 못했습니다.')
                 else:term,step=map(int,m.groups())
-            date_iso=as_date(rawdate,p,step,term,name=='inst');typ='할부' if name=='inst' else '일시불'
+            date_iso=as_date(rawdate,p,step,term,name=='inst',scope_verified=bool(period_end));typ='할부' if name=='inst' else '일시불'
             discount_carry=not rawdate and not card and not merchant and last is not None and name=='normal' and all(v is None for v in (original,principal,fee,balance,pts,sale)) and ben is not None and ben<0 and bool(benefit)
             # The row shape demonstrates a linked benefit, not that the date pixels are blank.
             date_blank_verified=bool(discount_carry and (r.get('date') or {}).get('blank_verified') is True and (r.get('date') or {}).get('blank_evidence')=='explicit_ancillary_section_visible_blank' and (r.get('date') or {}).get('ink') is False)
