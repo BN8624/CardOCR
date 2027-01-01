@@ -183,6 +183,99 @@ class Multi(unittest.TestCase):
             rc,s,out=run_core(CORE,obj,d,"printed_prioritized",review=True)
             self.assertEqual(rc,0,s);self.assertTrue(out.is_file())
 
+    def test_latest_occurrence_attested_year(self):
+        from hyundai_parser import latest_monthday_before_statement_end
+        self.assertEqual(latest_monthday_before_statement_end("02-29","2033-02"),"2032-02-29")
+        self.assertEqual(latest_monthday_before_statement_end("02-29","2036-01"),"2032-02-29")
+        self.assertEqual(latest_monthday_before_statement_end("02-28","2033-02"),"2033-02-28")
+        self.assertEqual(latest_monthday_before_statement_end("02-29","2100-02"),"2096-02-29")
+        self.assertIsNone(latest_monthday_before_statement_end("02-29","1900-02"))
+        self.assertIsNone(latest_monthday_before_statement_end("02-30","2032-02"))
+        for billing, dates, year, allowed in [
+            ("2032-02",["01.05","01.20"],2031,False),
+            ("2032-02",["01.05","01.20"],2032,True),
+            ("2032-01",["12.25","12.28"],2031,True),
+            ("2033-02",["02.29","02.29"],2032,True),
+            ("2033-02",["02.29","02.29"],2028,False),
+            ("2033-02",["02.28","02.28"],2033,True),
+            ("2033-02",["02.28","02.28"],2032,False),
+        ]:
+            with self.subTest(billing=billing,dates=dates,year=year):
+                p=page(sm=False)
+                p["tokens"].append(tok("청구연월:"+billing,250,30))
+                for i,b in enumerate(p["_grid_rows"][:-1]):b["cells"][0]=cell(dates[i%2])
+                ctx=[dict(start_page=1,statement_month=billing,transaction_year=year,attestation=True)]
+                result=parse({"pages":[p],"verified_segments":ctx})
+                if allowed:
+                    self.assertFalse(result["errors"],result["errors"])
+                    self.assertTrue(all(r["date"].startswith(str(year)) and r["date_source"]=="user" for r in result["rows"]))
+                else:
+                    self.assertTrue(result["errors"])
+                    self.assertTrue(all(r["date"] is None and "date" in r["field_issues"] for r in result["rows"]))
+                    self.assertTrue(all(r.get("date_source") is None for r in result["rows"]))
+        # A missing terminal summary cannot leave the stale year on a row
+        # before the segment's closed() validation is reached.
+        p=page(sm=False);p["tokens"].append(tok("청구연월:2032-02",250,30));p["_grid_rows"].pop()
+        for b in p["_grid_rows"]:b["cells"][0]=cell("01.05")
+        result=parse({"pages":[p],"verified_segments":[dict(start_page=1,statement_month="2032-02",transaction_year=2031,attestation=True)]})
+        self.assertTrue(result["errors"]);self.assertTrue(all(r["date"] is None for r in result["rows"]))
+        # A complete printed historical date is never forced to the most recent year.
+        p=page(sm=False);p["tokens"].append(tok("청구연월:2032-02",250,30))
+        for b in p["_grid_rows"][:-1]:b["cells"][0]=cell("2030.01.05")
+        result=parse({"pages":[p]})
+        self.assertTrue(all(r["date"]=="2030-01-05" and r["date_source"]=="printed" for r in result["rows"]))
+
+    def test_core_independent_latest_occurrence(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);base=parse_document(rendered_doc(d),"HYUNDAI")
+            self.assertFalse(base["errors"],base["errors"])
+            for index,(billing,dates,year,allowed) in enumerate([
+                ("2032-02",["01-05","01-20"],2031,False),
+                ("2032-02",["01-05","01-20"],2032,True),
+                ("2032-01",["12-25","12-28"],2031,True),
+                ("2033-02",["02-29","02-29"],2032,True),
+                ("2033-02",["02-29","02-29"],2028,False),
+                ("2033-02",["02-28","02-28"],2033,True),
+                ("2033-02",["02-28","02-28"],2032,False),
+                ("2032-02",["01-05","01-20"],2033,False),
+            ]):
+                obj=copy.deepcopy(base)
+                obj["verified_segments"]=[dict(start_page=1,statement_month=billing,transaction_year=year,attestation=True)]
+                for i,r in enumerate(obj["rows"]):
+                    date=dates[i%2]
+                    r.update(date=str(year)+"-"+date,source_date=date,date_source="user",segment_start_page=1,
+                             statement_month=billing,printed_statement_month=None,statement_month_basis="user_attested",period_source="user")
+                rc,s,out=run_core(CORE,obj,d,"recent_"+str(index),review=True)
+                self.assertEqual(rc,0 if allowed else 2,s);self.assertEqual(out.is_file(),allowed)
+                if not allowed:
+                    self.assertTrue(s["review_saved"])
+                    x=cells(Path(s["output"]))
+                    for i in (2,3,4):self.assertIsNone(x.get("C"+str(i),(None,))[0])
+                    # Do not allow the stale year to become printed by changing its label.
+                    for row in obj["rows"]:row["date_source"]="printed"
+                    rc,s,out=run_core(CORE,obj,d,"stale_forged_"+str(index),review=True)
+                    self.assertEqual(rc,2);self.assertFalse(out.is_file())
+                elif index==1:
+                    # Complete printed historical date is not subject to this rule, even
+                    # in an otherwise user-attested segment. No auto-rewrite.
+                    for row in obj["rows"]:row.update(date="2030-01-05",source_date="2030-01-05",date_source="printed")
+                    rc,s,out=run_core(CORE,obj,d,"printed_historical",review=True)
+                    self.assertEqual(rc,0,s);self.assertTrue(out.is_file())
+
+    def test_compact_latest_occurrence_review_only(self):
+        from test_hyundai_compact import sample
+        from hyundai_compact import parse as compact_parse
+        for year,allowed in [(2031,False),(2032,True)]:
+            doc=sample()
+            for token in doc["pages"][0]["tokens"]:
+                if token["text"].startswith("2031."):
+                    token["text"]="01.05 현대카드"
+            doc["verified_segments"]=[dict(start_page=1,statement_month="2032-02",transaction_year=year,attestation=True)]
+            r=compact_parse(doc)
+            self.assertTrue(r["errors"])
+            if allowed:self.assertTrue(all(row["date"]=="2032-01-05" and row["date_source"]=="user" for row in r["rows"]))
+            else:self.assertTrue(all(row["date"] is None and row["date_source"] is None for row in r["rows"]))
+
     def test_gui_bound_context(self):
         # Drive the Windows-only selection contract everywhere, without
         # pretending the host OS has Windows path APIs or requiring a display.

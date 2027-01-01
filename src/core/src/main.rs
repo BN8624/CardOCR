@@ -287,6 +287,32 @@ fn hyundai_mixed_user_segments(p: &Parsed) -> BTreeSet<u32> {
     mixed
 }
 
+// Independently check, but never synthesize, the user-supplied date.
+// Pick the most recent valid MM/DD on or before the statement month end.
+fn hyundai_user_date_is_most_recent(r: &Row, c: &VerifiedSegment) -> bool {
+    if !is_month(&c.statement_month) { return false; }
+    let Some(actual) = r.date.as_deref().and_then(date_parts) else { return false; };
+    if let Some(source) = r.source_date.as_deref() {
+        if !partial_date(source) { return false; }
+        let normalized = source.trim().replace(['.', '/'], "-");
+        let Some((m, d)) = normalized.split_once('-') else { return false; };
+        if m.parse::<u8>().ok() != Some(actual.1) || d.parse::<u8>().ok() != Some(actual.2) { return false; }
+    }
+    let Ok(year) = c.statement_month[..4].parse::<u16>() else { return false; };
+    let Ok(month) = c.statement_month[5..].parse::<u8>() else { return false; };
+    // In the billing month's own month, date_parts checks the actual day
+    // count including leap years. Earlier valid months are also before end.
+    for candidate_year in (1900..=year).rev() {
+        let candidate = (candidate_year, actual.1, actual.2);
+        if candidate_year == year && actual.1 > month { continue; }
+        let canonical = format!("{candidate_year:04}-{:02}-{:02}", actual.1, actual.2);
+        if date_parts(&canonical).is_some() {
+            return actual == candidate && actual.0 == c.transaction_year;
+        }
+    }
+    false
+}
+
 fn is_month(s: &str) -> bool {
     let p: Vec<_> = s.split('-').collect();
     p.len() == 2

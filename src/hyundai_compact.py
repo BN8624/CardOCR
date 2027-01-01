@@ -8,7 +8,7 @@ import re
 from copy import deepcopy
 from statistics import median
 from card_table import page_tokens,cluster,start,check,error,tight,amount
-from hyundai_parser import _date,printed_billing_evidence,resolve_billing_month,month_metadata,verified_periods
+from hyundai_parser import _date,printed_billing_evidence,resolve_billing_month,month_metadata,verified_periods,latest_monthday_before_statement_end
 
 def _whole_header(pg):
     ts=page_tokens(pg)
@@ -147,10 +147,15 @@ def parse(doc):
             if len(left)!=1:
                 error(r,f'{no}쪽 거래일 중복/누락');continue
             dt,card=_dateprefix(left[0]['t'])
+            source_date=dt
             date_source='printed' if dt and len(dt)==10 else None
             if dt and len(dt)==5 and year:
                 dt=_date(dt,year)
                 date_source='user' if dt else None
+            attested_year_conflict=False
+            if date_source=='user' and latest_monthday_before_statement_end(source_date,ym)!=dt:
+                dt=None;date_source=None;attested_year_conflict=True
+                error(r,f'{no}쪽 이용연도와 청구월 기준 최근 원문 월일 확인 필요')
             if dt and len(dt)==10 and ym and dt[:7]>ym:error(r,f'{no}쪽 이용일이 청구월 이후')
             merchant=' '.join(v['t'] for v in sorted(z,key=lambda t:t['x']) if xleft<=v['x']<xorig)
             original=_read_integer([v for v in z if g['original']['x0']-.015<=v['x']<=min(g['original']['x0']+.062,g['original']['x1']+.015)])
@@ -161,13 +166,15 @@ def parse(doc):
             field_issues={k:['압축형 원본 셀 독립 재판독 미완'] for k in ('date','merchant','original_amount','billed_principal','fee','billed_amount','benefit_amount','remaining','installment_months','installment_round','cancel','type')}
             if period_error:field_issues['statement_month']=[period_error]
             if date_source=='user' and dt:field_issues['date']=['사용자 연도 확인됨; 원문 날짜 셀 독립 판독 미확정']
+            if attested_year_conflict:
+                field_issues['date'].append('사용자 이용연도가 청구월 말일 이전 가장 최근 원문 월일과 불일치')
             if not dt or len(dt)!=10:
                 raw_candidate=_printed_mmdd_candidate(left[0]['t'])
                 reason='이용일 연도 미확정'
                 if raw_candidate:
                     reason+=f'; 미확정 OCR 월일 후보: {raw_candidate} (원본 대조 필요)'
                 field_issues['date'].append(reason)
-            page_rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',source_y=y,page=no,date=dt,**month_metadata(ym,period_source),merchant=merchant,card=None,segment_start_page=no,date_source=date_source,period_source=period_source,note='이용카드 표기는 미검증'+(' / 거래연도: 사용자 직접 확인' if date_source=='user' else '')+(' / 청구월: 사용자 직접 확인' if period_source=='user' else ''),original_amount=original,billed_principal=principal,fee=None,billed_amount=None,benefit_amount=benefit,cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용'))
+            page_rows.append(dict(field_issues=field_issues,confirmed_blank_fields=[],source=f'{no}쪽 y={y:.5f}',source_y=y,page=no,date=dt,source_date=source_date,**month_metadata(ym,period_source),merchant=merchant,card=None,segment_start_page=no,date_source=date_source,period_source=period_source,note='이용카드 표기는 미검증'+(' / 거래연도: 사용자 직접 확인' if date_source=='user' else '')+(' / 청구월: 사용자 직접 확인' if period_source=='user' else ''),original_amount=original,billed_principal=principal,fee=None,billed_amount=None,benefit_amount=benefit,cancel=bool(original is not None and original<0),type='취소' if original is not None and original<0 else '이용'))
         # Recover *only* independently read monetary cells in a verified
         # physical purchase group. All other compact diagnostic flags stand.
         purchase_proof=None

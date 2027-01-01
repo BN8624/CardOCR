@@ -351,6 +351,11 @@ fn collect_row(
             && r.segment_start_page.is_some_and(|page| mixed_user_segments.contains(&page)) {
             add(map, adj, i, "date", "혼합 연도 구간의 일괄 이용연도 사용 금지");
         }
+        if p.issuer == "HYUNDAI" && !user_date
+            && r.source_date.as_deref().is_some_and(partial_date)
+            && r.date.as_deref().and_then(date_parts).is_some() {
+            add(map, adj, i, "date", "연도 없는 원문 이용일의 확장 근거 미확인");
+        }
         if user_date || user_month {
             let c = p
                 .verified_segments
@@ -363,6 +368,10 @@ fn collect_row(
                 })
             {
                 add(map, adj, i, "date", "사용자 제공 이용연도와 구간 불일치");
+            }
+            if p.issuer == "HYUNDAI" && user_date
+                && !c.is_some_and(|v| hyundai_user_date_is_most_recent(r, v)) {
+                add(map, adj, i, "date", "사용자 이용연도가 청구월 말일 이전 가장 최근 원문 월일과 불일치");
             }
             if user_month
                 && !c.is_some_and(|v| {

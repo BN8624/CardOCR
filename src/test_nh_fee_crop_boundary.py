@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 import cv2
-from nh_refine import _fee_aperture,measure
+from nh_refine import _fee_aperture,_review_fee_crop,measure
 
 B=[.047,.104,.364,.463,.547,.584,.685,.746,.802,.850,.95]
 W,H=2480,39
@@ -113,5 +113,38 @@ class NHFeeAperture(unittest.TestCase):
     def test_blank_with_primary_claim_not_promoted(self):
         im=blank();v,changed=aperture(im,[box(HI-27,HI-7)])
         self.assertFalse(changed);self.assertFalse((v<165).any())
+
+class NHReviewFeeCandidate(unittest.TestCase):
+    def test_candidate_crop_preserves_faint_minus_and_rejects_boundaries(self):
+        im=blank();circle(im,HI-20);im[19,LO+10:LO+20]=254
+        v=_review_fee_crop(im,B,(0,H),[],2)
+        self.assertIsNotNone(v);self.assertEqual(int((v<255).sum()),int((im<255).sum()))
+        self.assertIsNone(_review_fee_crop(blank(),B,(0,H),[],2))
+        self.assertIsNone(_review_fee_crop(im,B,(0,H),[box(HI-10,HI+10)],2))
+        im[0,LO+20]=254
+        self.assertIsNone(_review_fee_crop(im,B,(0,H),[],2))
+
+    def test_ocr_candidate_separate_from_normal_read(self):
+        h=3505;cy=.35;center=round(h*cy)
+        im=np.full((h,W),255,np.uint8)
+        cv2.ellipse(im,(HI-20,center),(8,12),0,0,360,0,2)
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/'synthetic.png';self.assertTrue(cv2.imwrite(str(path),im))
+            pg=dict(image_path=str(path),width=W,height=h,tokens=[])
+            rows=[(cy,None,dict(merchant='',fee='')),(cy+.02,None,dict(merchant='',fee=''))]
+            with patch('ocr_worker.recognize_crops',side_effect=lambda e,c:[('0',.99)]*len(c)):
+                rr=measure(pg,rows,B,.1,.9,object())['readings']
+            self.assertNotIn('fee',rr[0]);self.assertEqual(rr[0]['fee_review_candidate'],('0',.99))
+            self.assertNotIn('fee_review_candidate',rr[1])
+            from pipeline_errors import OCRFatalError
+            def fail_candidate(engine,crops):
+                if crops:raise OCRFatalError('candidate recognition protocol failure')
+                return []
+            with patch('ocr_worker.recognize_crops',side_effect=fail_candidate):
+                with self.assertRaises(OCRFatalError):
+                    measure(pg,rows,B,.1,.9,object())
+            with patch('ocr_worker.recognize_crops',side_effect=lambda e,c:[('0',.5)]*len(c)):
+                rr=measure(pg,rows,B,.1,.9,object())['readings']
+            self.assertNotIn('fee_review_candidate',rr[0])
 
 if __name__=='__main__':unittest.main()
