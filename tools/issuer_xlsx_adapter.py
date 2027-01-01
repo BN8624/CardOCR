@@ -35,11 +35,17 @@ def review_flags(sheet, last_row):
             summary_seen = True
             continue
         if summary_seen:
-            if kind in ("거래", "별도조정", "문서 검토") or (
-                isinstance(location, str) and location.startswith(REVIEW)
-            ):
-                raise ValueError("review issue after summary header")
-            continue  # validation summary, not an issue
+            # The writer emits a text scope name, optional integer amounts /
+            # counts in B:F, and a textual status in G. Reject malformed issue
+            # rows even after the summary header, rather than silently hiding
+            # a misspelled kind or a bare Excel reference such as L2.
+            if (not isinstance(kind, str) or not kind.strip()
+                or kind.strip() in ("거래", "별도조정", "문서 검토")
+                or kind != kind.strip()
+                or any(v is not None and not valid_money(v) for v in cells[1:6])
+                or not isinstance(cells[6], str) or not cells[6].strip()):
+                raise ValueError("malformed review summary row")
+            continue
         if kind == "문서 검토":
             if location is not None:
                 raise ValueError("document review unexpectedly references a cell")

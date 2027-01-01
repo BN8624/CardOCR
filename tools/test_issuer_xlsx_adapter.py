@@ -6,7 +6,7 @@ from issuer_xlsx_adapter import extract, NORMAL, REVIEW
 from issuer_evaluation_gate import evaluate
 
 class AdapterTests(unittest.TestCase):
-    def fixture(self, sheet=NORMAL, extra=None, monetary=1000, review_locations=(), review_kind="거래", summary=True):
+    def fixture(self, sheet=NORMAL, extra=None, monetary=1000, review_locations=(), review_kind="거래", summary=True, after_summary=None):
         w=Workbook(); s=w.active; s.title=sheet
         if sheet==REVIEW:
             review=w.create_sheet("검토필요")
@@ -19,6 +19,10 @@ class AdapterTests(unittest.TestCase):
             if summary:
                 review.cell(8+len(review_locations),1,"원문 검산 항목")
                 review.cell(8+len(review_locations),2,"인쇄값 판독 후보")
+                if after_summary is not None:
+                    review.cell(9+len(review_locations),1,after_summary[0])
+                    review.cell(9+len(review_locations),2,after_summary[1])
+                    review.cell(9+len(review_locations),7,"원문 미확정")
         if extra: w.create_sheet(extra)
         s["A1"]="카드사"; s["L1"]="당월 결제원금"; s["M1"]="당월 수수료"; s["N1"]="당월 결제금액"
         s["A2"]="농협"; s["L2"]=monetary; s["M2"]=0
@@ -56,6 +60,13 @@ class AdapterTests(unittest.TestCase):
         for kind, summary in (("거래 ", True), ("unknown", True), ("거래", False)):
             b,m=self.fixture(REVIEW,review_locations=("L2",),review_kind=kind,summary=summary)
             with self.subTest(kind=kind,summary=summary), self.assertRaises(ValueError):
+                extract(b,m)
+
+    def test_malformed_issue_after_summary_rejected(self):
+        for kind, location in (("거래 ", "L2"), ("unknown", "L2"),
+                               ("거래", REVIEW+"!L2")):
+            b,m=self.fixture(REVIEW,after_summary=(kind,location))
+            with self.subTest(kind=kind,location=location), self.assertRaises(ValueError):
                 extract(b,m)
 
     def test_review_after_empty_line_is_not_ignored(self):
