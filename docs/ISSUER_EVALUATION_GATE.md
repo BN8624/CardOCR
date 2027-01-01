@@ -46,3 +46,51 @@ py -3 -m unittest discover -s tools -p test_issuer_xlsx_adapter.py -v
 ```
 
 입력 truth.json에는 독립 원본 truth와 documents만 포함합니다(candidate 제외). 어댑터는 실제 Excel의 L/M/N 금액만 읽고 원본 정답을 생성하지 않습니다. 빈 셀은 확정 빈칸과 OCR 누락을 구분할 수 없으므로 항상 review로 처리합니다. 검토본의 검토필요 시트에 명시된 셀은 숫자가 채워져 있어도 review로 처리하고, 행만 지정된 경우 해당 행의 금액 세 칸 모두 보수적으로 review 처리합니다. 모호하거나 범위를 벗어난 위치는 거부합니다. 이는 필드별 평가이며 문서 전체의 정상 저장 여부는 별도로 확인해야 합니다. 해시가 다르거나 물리행 대응이 불완전·중복되거나 수식·잘못된 열·별도조정 시트가 있으면 실패합니다. 별도조정은 다른 금액 의미를 가지므로 추후 별도 스키마 없이는 통과시킬 수 없습니다. 이 도구는 원본 대응의 진위를 입증할 수 없고 CI의 필수 의존성도 추가하지 않습니다.
+
+
+## Independent physical inventory (schemas 1 and 2)
+
+The existing `pass` remains the selected-issuer financial test, and legacy
+manifests without the optional `physical_inventory` remain readable.
+To claim a full four-issuer financial inventory pass, require
+`all_four_financial_inventory_pass=true`, or use the CLI flag
+`--require-full-inventory` (exit 0 only for that stricter result).
+
+Add a top-level `physical_inventory` object keyed by exactly the SHA-256
+document keys declared in `documents`. Example for one document:
+
+```json
+{
+  "physical_inventory": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "kind": "independent_source_visual_inventory",
+      "page_count": 2,
+      "pages": [
+        {"page": 1, "physical_rows": [1, 2]},
+        {"page": 2, "physical_rows": []}
+      ]
+    }
+  }
+}
+```
+
+Enumerate every original page, including pages without transactions. Record
+each transaction's independently observed physical row ID, not a row list
+copied from truth or produced by OCR. Page IDs must cover 1..page_count
+exactly once; physical row IDs within a page must be positive and unique.
+The evaluator checks consistency against the supplied inventory, not the
+PDF itself: completeness of the independent annotation and page count
+still requires source verification.
+
+When inventory is present, expected physical keys determine each issuer's
+denominator. Missing truth rows are unknown (cannot earn credit), missing
+output rows and duplicate outputs remain failures, and unexpected truth
+or output keys fail the indicated issuer. In particular, dropping the same
+row from both truth and output no longer passes. A scoped issuer can still
+pass even if another issuer has incomplete truth; it cannot pass the stricter
+four-issuer criterion.
+
+This is still **financial field evaluation**, not full transaction accuracy:
+merchant names, dates/years, adjustments outside the mapped transaction
+table and document-level verification remain additional independent checks.
+A true financial-inventory pass must not be reported as end-to-end 96%.

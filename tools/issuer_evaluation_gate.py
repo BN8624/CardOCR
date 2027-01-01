@@ -33,6 +33,36 @@ def valid_money(v):
     return type(v) is int  # whole KRW; bool and floating-point are not amounts
 
 
+def physical_inventory(manifest, docs):
+    """Optional independently enumerated source pages/rows, not derived from truth."""
+    if "physical_inventory" not in manifest:
+        return None
+    inventory = manifest["physical_inventory"]
+    if not isinstance(inventory, dict) or set(inventory) != set(docs):
+        raise ValueError("physical inventory must cover exactly the declared documents")
+    expected = set()
+    for sha, spec in inventory.items():
+        if (not isinstance(spec, dict) or spec.get("kind") != "independent_source_visual_inventory"
+                or type(spec.get("page_count")) is not int or spec["page_count"] < 1
+                or not isinstance(spec.get("pages"), list)):
+            raise ValueError("invalid independent physical inventory")
+        seen = set()
+        for page in spec["pages"]:
+            if not isinstance(page, dict):
+                raise ValueError("invalid inventory page")
+            number, rows = page.get("page"), page.get("physical_rows")
+            if (type(number) is not int or not 1 <= number <= spec["page_count"]
+                    or number in seen or not isinstance(rows, list)
+                    or any(type(r) is not int or r < 1 for r in rows)
+                    or len(set(rows)) != len(rows)):
+                raise ValueError("invalid or duplicate inventory page/physical row")
+            seen.add(number)
+            expected.update((docs[sha]["issuer"], sha, number, row) for row in rows)
+        if seen != set(range(1, spec["page_count"] + 1)):
+            raise ValueError("inventory must enumerate every source page, including empty pages")
+    return expected
+
+
 def evaluate(manifest, selected=None):
     schema = manifest.get("schema")
     if type(schema) is not int or schema not in (1, 2):
@@ -48,6 +78,7 @@ def evaluate(manifest, selected=None):
         if (not re.fullmatch(r"[0-9a-f]{64}", doc_sha) or not isinstance(spec, dict)
             or spec.get("issuer") not in ISSUERS or spec.get("kind") != "source_visual"):
             raise ValueError("invalid expected source document")
+    inventory = physical_inventory(manifest, docs)
     truth, predictions = {}, collections.defaultdict(list)
     for row in manifest["truth"]:
         k = key(row)
@@ -80,15 +111,18 @@ def evaluate(manifest, selected=None):
 
     result = {}
     for issuer in selected:
-        keys = {k for k in truth if k[0] == issuer}
+        truth_keys = {k for k in truth if k[0] == issuer}
+        keys = truth_keys if inventory is None else {k for k in inventory if k[0] == issuer}
         expected_documents = {sha for sha, spec in docs.items() if spec["issuer"] == issuer}
-        missing_documents = expected_documents - {k[1] for k in keys}
+        missing_documents = expected_documents - {k[1] for k in truth_keys}
         if not keys:
             result[issuer] = {"pass": False, "reason": "no independently annotated rows",
                               "missing_truth_documents": len(missing_documents)}
             continue
         counts = collections.Counter()
         counts["missing_truth_documents"] = len(missing_documents)
+        counts["missing_truth_rows"] = len(keys - truth_keys)
+        counts["unexpected_truth_rows"] = len(truth_keys - keys)
         fields = {f: collections.Counter() for f in financial_fields}
         for k in sorted(keys):
             candidates = predictions.get(k, [])
@@ -99,7 +133,7 @@ def evaluate(manifest, selected=None):
                 counts["extra_copies"] += len(candidates) - 1
             row_ok = len(candidates) == 1
             for f in financial_fields:
-                truth_spec = truth[k][f]
+                truth_spec = truth.get(k, {}).get(f, {"state": "unknown"})
                 state = truth_spec["state"]
                 c = fields[f]
                 c["source_" + state] += 1
@@ -153,18 +187,25 @@ def evaluate(manifest, selected=None):
                   v["value_accuracy"] is not None and v["value_accuracy"] >= TARGET
                   for v in field_out.values())
                   and not any(counts[x] for x in ("missing_rows", "duplicate_rows", "unexpected_rows",
-                                                   "missing_truth_documents", "unsafe_approved_cells")))
+                                                   "missing_truth_documents", "missing_truth_rows",
+                                                   "unexpected_truth_rows", "unsafe_approved_cells")))
         result[issuer] = {**dict(counts), "source_rows": n, "row_accuracy": row_accuracy,
                           "fields": field_out, "pass": passed}
+    all_four = set(selected) == set(ISSUERS)
+    scoped_pass = all(r["pass"] for r in result.values())
     return {"target": TARGET, "schema": schema, "includes_printed_usage": schema == 2,
-            "scope": list(selected), "all_four_issuers": set(selected) == set(ISSUERS),
-            "pass": all(r["pass"] for r in result.values()), "issuers": result}
+            "scope": list(selected), "all_four_issuers": all_four,
+            "has_independent_physical_inventory": inventory is not None,
+            "all_four_financial_inventory_pass": all_four and inventory is not None and scoped_pass,
+            "pass": scoped_pass, "issuers": result}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--issuer", choices=ISSUERS, action="append")
+    parser.add_argument("--require-full-inventory", action="store_true",
+                        help="require four-issuer financial pass with explicit physical inventory")
     args = parser.parse_args()
     try:
         report = evaluate(json.loads(args.manifest.read_text(encoding="utf-8-sig")), args.issuer)
@@ -172,7 +213,8 @@ def main():
         print("Invalid evaluation input: " + str(exc), file=sys.stderr)
         return 2
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["pass"] else 1
+    criterion = "all_four_financial_inventory_pass" if args.require_full_inventory else "pass"
+    return 0 if report[criterion] else 1
 
 
 if __name__ == "__main__":
