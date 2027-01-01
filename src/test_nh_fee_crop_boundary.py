@@ -136,5 +136,15 @@ class NHReviewFeeCandidate(unittest.TestCase):
                 rr=measure(pg,rows,B,.1,.9,object())['readings']
             self.assertNotIn('fee',rr[0]);self.assertEqual(rr[0]['fee_review_candidate'],('0',.99))
             self.assertNotIn('fee_review_candidate',rr[1])
+            from pipeline_errors import OCRFatalError
+            def fail_candidate(engine,crops):
+                if crops:raise OCRFatalError('candidate recognition protocol failure')
+                return []
+            with patch('ocr_worker.recognize_crops',side_effect=fail_candidate):
+                with self.assertRaises(OCRFatalError):
+                    measure(pg,rows,B,.1,.9,object())
+            with patch('ocr_worker.recognize_crops',side_effect=lambda e,c:[('0',.5)]*len(c)):
+                rr=measure(pg,rows,B,.1,.9,object())['readings']
+            self.assertNotIn('fee_review_candidate',rr[0])
 
 if __name__=='__main__':unittest.main()

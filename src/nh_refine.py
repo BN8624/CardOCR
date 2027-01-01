@@ -238,12 +238,10 @@ def measure(pg, line_info, bounds, top, end, engine):
         if crop is None:continue
         crop=cv2.copyMakeBorder(crop,3,3,3,3,cv2.BORDER_CONSTANT,value=255)
         review_crops.append(cv2.cvtColor(crop,cv2.COLOR_GRAY2BGR));review_indices.append(j)
-    from pipeline_errors import OCRFatalError
     for start in range(0,len(review_crops),32):
-        try: values=recognize_crops(engine,review_crops[start:start+32])
-        except OCRFatalError:
-            # Optional review hint failure must not discard proven rows.
-            break
+        # Model/protocol failure is fatal even on optional review crops.
+        # An ordinary low-confidence/empty reading simply has no candidate.
+        values=recognize_crops(engine,review_crops[start:start+32])
         for j,(st,score) in zip(review_indices[start:start+32],values):
             if score>=.85 and amount(st) is not None:
                 result[j]['fee_review_candidate']=(st,score)

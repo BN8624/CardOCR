@@ -325,6 +325,13 @@ class NHTest(unittest.TestCase):
         for row in r['rows']:
             self.assertEqual(set(row['field_issues']),{'fee','billed_amount'})
 
+    def test_optional_fee_candidate_model_failure_propagates(self):
+        from unittest.mock import patch
+        from pipeline_errors import OCRFatalError
+        d=fixture();d['pages'][1]['image_path']='synthetic.png'
+        with patch('ocr_worker.make_engine',return_value=object()),patch('nh_refine.measure',side_effect=OCRFatalError('optional candidate failure')):
+            with self.assertRaises(OCRFatalError):parse(d)
+
     def test_review_fee_candidate_never_promotes_value(self):
         from unittest.mock import patch
         d=fixture();d['pages'][1]['image_path']='synthetic.png'
