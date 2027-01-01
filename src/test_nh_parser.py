@@ -325,6 +325,47 @@ class NHTest(unittest.TestCase):
         for row in r['rows']:
             self.assertEqual(set(row['field_issues']),{'fee','billed_amount'})
 
+    def test_review_fee_candidate_never_promotes_value(self):
+        from unittest.mock import patch
+        d=fixture();d['pages'][1]['image_path']='synthetic.png'
+        merchant=[r['merchant'] for r in parse(fixture())['rows']]
+        readings=[dict(merchant=(merchant[0],.99),day=('2032-02-01',.99),
+                       original=('360',.99),principal=('90',.99),fee=('9',.99)),
+                  dict(merchant=(merchant[1],.99),day=('03/03',.99),
+                       original=('-5',.99),principal=('-5',.99),fee=('O',.99))]
+        extra=dict(printed_rows=2,centers=[.12,.16],readings=readings)
+        with patch('ocr_worker.make_engine',return_value=object()),patch('nh_refine.measure',return_value=extra):
+            before=parse(d)
+            readings[1]['fee_review_candidate']=('0',.99)
+            after=parse(d)
+        self.assertEqual(before['errors'],after['errors'])
+        self.assertEqual(before['checks'],after['checks'])
+        self.assertEqual(before['rows'][0],after['rows'][0])
+        self.assertEqual(before['rows'][1]['fee'],after['rows'][1]['fee'])
+        self.assertIn('fee',after['rows'][1]['field_issues'])
+        self.assertTrue(any('0' in x and '미확정' in x for x in after['rows'][1]['field_issues']['fee']))
+        # Real Rust review workbook keeps accepted row values and blanks the disputed fee.
+        import tempfile
+        from pathlib import Path
+        from test_audit7_core_entry import CORE,run_core
+        from test_audit6_core_entry import cells
+        self.assertTrue(CORE.is_file())
+        for x in (before,after):
+            x.update(schema=1,source_page_count=2,physical_required_pages=[2],
+                     physical_pages=[{'page':2,'row_ids':['p2r1','p2r2']}])
+            for i,row in enumerate(x['rows'],1):row['physical_row_id']='p2r'+str(i)
+        with tempfile.TemporaryDirectory() as td:
+            for i,x in enumerate((before,after)):
+                rc,info,o=run_core(CORE,x,Path(td),f'review_{i}',review=True)
+                self.assertEqual(rc,2);self.assertTrue(info['review_saved'])
+                c=cells(Path(info['output']))
+                self.assertEqual([c[k][0] for k in ('L2','M2','N2')],['90','9','99'])
+                self.assertIsNone(c.get('M3',(None,))[0]);self.assertIsNone(c.get('N3',(None,))[0])
+                import zipfile
+                with zipfile.ZipFile(info['output']) as z:
+                    shared=z.read('xl/sharedStrings.xml').decode('utf8')
+                    self.assertEqual('원본 수수료 재판독 참고 후보 0원' in shared,bool(i))
+
     def test_changed_masked_account_stops(self):
         d=fixture();more=fixture(4)['pages'];more[0]['page']=3;more[1]['page']=4
         d['pages'][0]['tokens'].append(token('결제계좌 00*****31',.2,.27))
