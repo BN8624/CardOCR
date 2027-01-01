@@ -82,6 +82,19 @@ class Regression(unittest.TestCase):
         for t in d['pages'][0]['tokens']:
             if t['text']=='305원':t['text']='306원'
         self.assertTrue(any('물리행 증거를 확인하지 못했습니다' not in e for e in sh(d)['errors']))
+    def test_shinhan_upper_payment_preserves_raw_money_validation(self):
+        w, suffix = chr(0x20a9), chr(0xc6d0)
+        for raw in (w+'305'+suffix,'3 05'+suffix):
+            with self.subTest(raw=raw):
+                d=synthetic_sh()
+                next(t for t in d['pages'][0]['tokens'] if t['text']=='305'+suffix)['text']=raw
+                r=sh(d)
+                self.assertTrue(any('\uc0c1\ub2e8 \uacb0\uc81c\uae08\uc561' in e for e in r['errors']))
+                self.assertFalse(any(c.get('metric')=='billed_amount' for c in r['checks']))
+                self.assertEqual(r['rows'][0]['billed_amount'],205)
+        d=synthetic_sh()
+        next(t for t in d['pages'][0]['tokens'] if t['text']=='305'+suffix)['text']='305 '+suffix
+        self.assert_sh_token_only(sh(d))
     def test_kb_month(self):
         r=kb(synthetic_kb());self.assertEqual(r['errors'],[]);self.assertEqual(len(r['rows']),2)
         self.assertEqual(r['rows'][1]['date'],'2032-05-01')
@@ -106,6 +119,20 @@ class Regression(unittest.TestCase):
     def test_missing_period_date_blocks(self):
         d=synthetic_kb();d['pages'][0]['tokens'][0]['text']='기간 없음'
         r=kb(d);self.assertTrue(r['errors']);self.assertIsNone(r['rows'][0]['date'])
+    def test_currency_marker_only_money_not_points_or_counts(self):
+        w=chr(0x20a9)
+        d=synthetic_kb()
+        for t in d['pages'][0]['tokens']:
+            if t['text'] in ('400','300','800','700'):
+                t['text']=w+t['text']
+        valid=kb(d)
+        self.assertEqual([x['original_amount'] for x in valid['rows']],[400,400])
+        self.assertFalse(valid['errors'])
+        d['pages'][0]['tokens'].extend(row([(.92,w+'1200')],.17))
+        invalid=kb(d)
+        self.assertIsNone(invalid['rows'][0]['points'])
+        self.assertTrue(invalid['errors'])
+        self.assertEqual(invalid['rows'][0]['original_amount'],400)
     def test_kb_duplicate_purchases_retained(self):
         r=kb(synthetic_kb());self.assertEqual([v['original_amount'] for v in r['rows']],[400,400])
 if __name__=='__main__':unittest.main()

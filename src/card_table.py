@@ -9,15 +9,29 @@ def clean(v):
 def tight(v):
     return re.sub(r'\s+', '',clean(v))
 
-def amount(s):
+def amount(s,allow_currency=False):
     # Do not concatenate adjacent OCR numeric boxes into a new amount.
     if re.search(r'\d\s+\d',clean(s)):return None
     s=tight(s).replace('−','-').replace('–','-')
+    # Explicit KRW markers in a won-only column are notation, not digits.
+    # Accept one marker at an edge only; never join separated numeric boxes.
+    won=chr(0x20a9)
+    suffix=chr(0xc6d0)
+    if won in s or suffix in s:
+        if not allow_currency:return None
+        if s.count(won)+s.count(suffix)!=1:return None
+        if s.startswith(won):s=s[1:]
+        elif len(s)>1 and s[0] in '+-' and s[1]==won:s=s[0]+s[2:]
+        elif s.endswith(suffix):s=s[:-1]
+        else:return None
     # In a won-only integer column the period is also used/read as a thousands separator.
     # With two fractional digits this rule cannot fire (foreign money remains distinct).
     if re.fullmatch(r'[-+]?\d{1,3}(?:[.]\d{3})+',s):s=s.replace('.',',')
     if not re.fullmatch(r'[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)',s):return None
     return int(s.replace(',',''))
+
+def won_amount(s):
+    return amount(s,allow_currency=True)
 
 def iso(y,m,d):
     try:return date(int(y),int(m),int(d)).isoformat()

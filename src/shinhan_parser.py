@@ -422,7 +422,7 @@ def _recover_faint_missing(tab,ys,cols,cells,keys=('merchant','principal')):
         if not retry:continue
         reread=_faint_cells(tab,[y],retry)[0]
         for k,c in reread.items():
-            norm=tight if k=='merchant' else amount
+            norm=tight if k=='merchant' else won_amount
             if c[0]==row[k][0] and _pair_matches(c,norm):row[k]=c
     return cells
 
@@ -433,9 +433,9 @@ def _principal_retry_candidate(cell):
     first,second=cell[0],cell[2]
     if not first or not second or not all(math.isfinite(q) and 0<=q<=1 for q in (cell[1],cell[3])) or cell[3]<.73:
         return None
-    v=amount(second)
-    if v is None or _pair_matches(cell,amount):return None
-    a=amount(first)
+    v=won_amount(second)
+    if v is None or _pair_matches(cell,won_amount):return None
+    a=won_amount(first)
     if a is not None:return v if a==v else None
     # A primary groups digits incorrectly when a single glyph is missed.
     # Do not strip other characters/signs or repair a valid different number.
@@ -519,10 +519,10 @@ def _recover_principal_native(doc,p,tab,y,col,cell,neighbors,reader=None):
         import math
         if len(reads)!=6:return None
         # Strong agreement from each distinct raster, and no valid competing read.
-        if any(amount(t) is not None and amount(t)!=candidate and math.isfinite(q) and q>=.73 for t,q in reads):return None
+        if any(won_amount(t) is not None and won_amount(t)!=candidate and math.isfinite(q) and q>=.73 for t,q in reads):return None
         proof=[]
         for group in (reads[:3],reads[3:]):
-            strong=[(t,q) for t,q in group if amount(t)==candidate and math.isfinite(q) and .9<=q<=1]
+            strong=[(t,q) for t,q in group if won_amount(t)==candidate and math.isfinite(q) and .9<=q<=1]
             if not strong:return None
             t,q=max(strong,key=lambda x:x[1]);proof.extend([t,float(q)])
         return proof
@@ -717,9 +717,9 @@ def parse(doc):
             if retry is not None:
                 c['principal']=retry
                 error(r,label+' '+ '\uc6d0\ubcf8 \uc6d0\uae08 \uc7ac\ud310\ub3c5 \uac80\ud1a0 \필\uc694')
-            principal=field(r,c['principal'],loc+' 원금',required=True)
-            fee=field(r,c['fee'],loc+' 수수료');adj=field(r,c['adj'],loc+' 혜택 금액')
-            remaining=field(r,c['remaining'],loc+' 잔액')
+            principal=field(r,c['principal'],loc+' 원금',won_amount,required=True)
+            fee=field(r,c['fee'],loc+' 수수료',won_amount);adj=field(r,c['adj'],loc+' 혜택 금액',won_amount)
+            remaining=field(r,c['remaining'],loc+' 잔액',won_amount)
             orig_text=best(c['orig'],tight) or ''
             fx=bool(re.fullmatch(r'[+-]?\d+(?:,\d{3})*\.\d{1,2}',orig_text))
             if fx:
@@ -728,7 +728,7 @@ def parse(doc):
                     return s if re.fullmatch(r'[+-]?\d+(?:,\d{3})*\.\d{1,2}',s) else None
                 orig_text=field(r,c['orig'],loc+' 외화 이용금액',fx_amount,True)
                 orig=None
-            else:orig=field(r,c['orig'],loc+' 이용금액')
+            else:orig=field(r,c['orig'],loc+' 이용금액',won_amount)
             inst=field(r,c['inst'],loc+' 할부 기간/회차',_inst)
             kind=field(r,c['benefit'],loc+' 혜택 구분',tight) or None
             cancel=bool((orig is not None and orig<0) or (principal is not None and principal<0) or kind=='취소')
@@ -743,11 +743,11 @@ def parse(doc):
             # that source amount; do not require it to be structurally absent.
             # Both numeric reads must agree; date/card/installment blankness
             # still requires the unmodified raster and both reads absent.
-            printed_original=orig is not None and not fx and _pair_matches(c['orig'],amount)
+            printed_original=orig is not None and not fx and _pair_matches(c['orig'],won_amount)
             original_proven=printed_original or _verified_raw_cell_blank(tab,y,cols['orig'],c['orig'])
             strict_blank_failures=[k for k in ('date','card','inst')
                                    if not _strict_printed_fee_blank(tab,y,cols[k],c[k])] if annual_fee and printed_original else []
-            fee_row_verified=bool(visible_blank and principal is not None and _pair_matches(c['principal'],amount)
+            fee_row_verified=bool(visible_blank and principal is not None and _pair_matches(c['principal'],won_amount)
                                   and len(r['errors'])==financial_errors and original_proven and not strict_blank_failures
                                   and all(_verified_raw_cell_blank(tab,y,cols[k],c[k]) for k in ('card','inst')))
             if card and not re.fullmatch(r'(?:본인|가족|법인)[0-9*]{1,5}',card):
@@ -780,10 +780,10 @@ def parse(doc):
                 if not merchant_confident or not _pair_matches(c['merchant'],tight) or tight(merchant)!=retained_label:
                     issue_add(issues,'merchant','연회비 후보 이름 복수 판독 미확증')
                     issue_add(issues,'type','연회비 후보 거래 구분 복수 판독 미확증')
-                reads=[('billed_principal','principal',amount),('fee','fee',amount),
-                       ('benefit_amount','adj',amount),('remaining','remaining',amount),
+                reads=[('billed_principal','principal',won_amount),('fee','fee',won_amount),
+                       ('benefit_amount','adj',won_amount),('remaining','remaining',won_amount),
                        ('card','card',tight),('installment','inst',_inst),('benefit_type','benefit',tight)]
-                reads.append(('foreign_amount','orig',fx_amount) if fx else ('original_amount','orig',amount))
+                reads.append(('foreign_amount','orig',fx_amount) if fx else ('original_amount','orig',won_amount))
                 for name,col,norm in reads:
                     if row.get(name) not in (None,'') and not _pair_matches(c[col],norm):
                         issue_add(issues,name,'연회비 후보 원본 복수 판독 미확증')
@@ -849,8 +849,8 @@ def parse(doc):
             before_errors=len(r['errors']);kind=subtotals[sy]
             printed=name_field(r,sc['merchant'],label+' 표준 소계 이름')
             if tight(printed)!=kind:error(r,label+' 표준 소계 재확인 실패')
-            expected=field(r,sc['principal'],label+' 구간 소계 원금',required=True)
-            if tab.img is not None and not _pair_matches(sc['principal'],amount):
+            expected=field(r,sc['principal'],label+' 구간 소계 원금',won_amount,required=True)
+            if tab.img is not None and not _pair_matches(sc['principal'],won_amount):
                 error(r,label+' 구간 소계 원금 복수 판독 미확증');expected=None
             # Nested single-payment subtotals use their preceding subgroup.
             # A major single-payment total spans all of those subgroups; it
@@ -865,14 +865,14 @@ def parse(doc):
         n=field(r,tc['orig'],label+' 건수',_count,True)
         sums={}
         for key,col in [('billed_principal','principal'),('fee','fee'),('benefit_amount','adj'),('remaining','remaining')]:
-            ex=field(r,tc[col],label+' 총합계',required=key=='billed_principal')
+            ex=field(r,tc[col],label+' 총합계',won_amount,required=key=='billed_principal')
             ac=verified_sum(page_rows,key,strict=tab.img is not None)
             if ex is not None or ac is None or ac or key=='billed_principal':check(r,label+' '+{'billed_principal':'원금','fee':'수수료','benefit_amount':'혜택','remaining':'잔액'}[key],ex,ac,key,pn)
             sums[key]=ex
         check(r,label+' 이용건수',n,len(page_rows),'rows',pn)
         # Verify the independent cardholder summary (the printed payment includes fee).
         upper=[z for z in ts if z['y']<head['y']-.007]
-        hpay=[amount(tight(z['t'])[:-1]) for z in upper if z['x']>.75 and tight(z['t']).endswith('원')]
+        hpay=[won_amount(z['t']) for z in upper if z['x']>.75 and tight(z['t']).endswith('원')]
         hcount=[_count(z['t']) for z in upper if .60<z['x']<.88 and _count(z['t']) is not None]
         if len(hpay)==len(hcount)==1:
             check(r,label+' 상단 결제금액',hpay[0],verified_sum(page_rows,'billed_amount',strict=tab.img is not None),'billed_amount',pn)
