@@ -263,7 +263,7 @@ def _unaltered_roi(tab,y,col,dy):
     return raw[y0:y1,x0:x1]
 
 def raw_blank(tab, y, col, dy=.0065):
-    if source_val(tab.ts,y,*col,dy)[0]:return False
+    if source_val(tab.ts,y,*col,dy)[0] or clipped_token_overlap(tab.ts,y,*col,dy):return False
     if tab.img is None:return True # synthetic tokens only
     patch=_unaltered_roi(tab,y,col,dy)
     return bool(patch is not None and patch.size and int(patch.min())>=240 and int(patch.max())-int(patch.min())<=15)
