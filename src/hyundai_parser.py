@@ -213,7 +213,7 @@ def verified_periods(doc,r):
         if not isinstance(entry,dict):r['errors'].append('사용자 확인 구간 형식 오류');continue
         start=entry.get('start_page');month=entry.get('statement_month');year=entry.get('transaction_year')
         if not (type(start) is int and 1<=start<=len(doc.get('pages',[])) and isinstance(month,str)
-            and re.fullmatch(r'20\d{2}-(?:0[1-9]|1[0-2])',month) and type(year) is int and 1900<=year<=2100
+            and re.fullmatch(r'(?:19\d{2}|20\d{2}|2100)-(?:0[1-9]|1[0-2])',month) and type(year) is int and 1900<=year<=2100
             and entry.get('attestation') is True):
             r['errors'].append('사용자 확인 구간의 월·연도·직접 확인 표시가 유효하지 않습니다.');continue
         if start in verified:r['errors'].append('사용자 확인 구간의 시작 쪽이 중복됩니다.');continue
@@ -271,6 +271,17 @@ def parse(doc):
     def closed(pg,entry):
         nonlocal seg
         n=seg['n'];subset=rows[seg['start']:]
+        # Attested year cannot resolve mixed-year rows or a year-boundary span.
+        printed_years={z['date'][:4] for z in subset if z.get('date_source')=='printed' and z.get('date')}
+        months={z.get('source_date','')[:2] if len(z.get('source_date') or '')==5 else
+                (z.get('source_date') or '')[5:7] for z in subset}
+        if (seg.get('year') and (printed_years-{str(seg['year'])} or {'12','01'}<=months)):
+            for z in subset:
+                if z.get('date_source')=='user':
+                    z['date']=None;z['date_source']=None
+                    z['note']=' / '.join(x for x in (z.get('note') or '').split(' / ') if x!='거래연도: 사용자 직접 확인')
+                    z.setdefault('field_issues',{}).setdefault('date',[]).append('혼합 연도 또는 연말 경계: 일괄 이용연도 사용 금지')
+                    errs.append(f"{z['page']}: 혼합 연도 거래일의 원문 확인 필요")
         if not subset:errs.append(f'구간 {n}: 상세 거래행 없음')
         label,ct,bill,fee=entry
         segment_totals.append((bill,fee,seg['top']))
@@ -359,7 +370,9 @@ def parse(doc):
             # Summary rows have no date/card cell. A merchant containing 합계
             # or 소계 in a dated row is still a transaction.
             raw_dt_primary,raw_dt_secondary,_=_cells(c[0])
-            original_date=_date(raw_dt_primary) or _date(raw_dt_secondary)
+            primary_date,secondary_date=_date(raw_dt_primary),_date(raw_dt_secondary)
+            original_date=primary_date or secondary_date
+            date_shape_conflict=bool(primary_date and secondary_date and primary_date!=secondary_date)
             year=seg.get('year')
             # Explicitly attested year applies only to dates lacking a printed year.
             # Never infer a year from the billing month.
@@ -378,6 +391,9 @@ def parse(doc):
             confirmed_blank_fields=[]
             def mark(field,reason):
                 field_issues.setdefault(field,[]).append(reason)
+            if date_shape_conflict:
+                dt=None
+                mark('date','원문 이용일 재판독 형식 불일치: 연도 입력으로 확정 금지')
             if dprob:bad(pp,'거래일 '+dprob);mark('date',dprob)
             if not dt or len(dt)!=10:mark('date','원문 거래연도 또는 이용일 미확정')
             if seg.get('period_error'):mark('statement_month',seg['period_error'])
@@ -391,6 +407,12 @@ def parse(doc):
                 val,prob=_v(c[idx],'number');vals[name]=val
                 if prob:bad(pp,ko+' '+prob);mark(name,prob)
             if not merchant:mark('merchant','가맹점명 미확정')
+            if date_source=='user':
+                term,step=vals.get('installment_months'),vals.get('installment_round')
+                if (any(k in field_issues for k in ('installment_months','installment_round'))
+                        or not (term==0 and step==0 or type(term) is int and 1<=term<=99 and step==1)):
+                    dt=None;date_source=None
+                    mark('date','과거 할부 또는 회차 불명: 일괄 이용연도 사용 금지')
             for name in ('original_amount','billed_principal','fee'):
                 if vals[name] is None and name not in field_issues:mark(name,'필수 금액 미확정')
             if any(k in field_issues for k in ('billed_principal','fee')):mark('billed_amount','원금 또는 수수료 미확정')

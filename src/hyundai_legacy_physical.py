@@ -3,7 +3,7 @@ Never extracts or repairs text. Geometry is not evidence of numeric correctness.
 """
 import re
 from pathlib import Path
-def witness(pg):
+def witness(pg, role=None):
  import cv2,numpy as np
  from hyundai_grid import grid,_runs
  if not pg.get('image_path'): return None
@@ -21,7 +21,16 @@ def witness(pg):
  ts=pg.get('tokens',[])
  heads=[xpos(t)[1] for t in ts if t['text'].strip()=='이용일']
  totals=[xpos(t)[1] for t in ts if re.search(r'총합계\s*\d+\s*건',t['text'].replace(' ',''))]
- if len(heads)!=1 or len(totals)!=1 or heads[0]>=totals[0]:return None
+ if role is None:
+  if len(heads)!=1 or len(totals)!=1 or heads[0]>=totals[0]:return None
+ else:
+  if role not in ("start","middle","end","single") or len(heads)>1 or len(totals)>1:return None
+  if role in ("start","single") and len(heads)!=1:return None
+  if role in ("end","single") and len(totals)!=1:return None
+  if role in ("start","middle") and totals:return None
+  if heads and totals and heads[0]>=totals[0]:return None
+ lower=heads[0] if heads else 0
+ upper=totals[0] if totals else 1
  mask=(img<195).astype('uint8')
  rule_mask=(img<235).astype("uint8")
  hor=cv2.morphologyEx(rule_mask,cv2.MORPH_OPEN,np.ones((1,24),np.uint8))
@@ -33,10 +42,33 @@ def witness(pg):
  rules=[]
  for a,b in _runs(votes>=8,3):
   y=(a+b-1)/2
-  if heads[0]*h<y<totals[0]*h:rules.append(y)
+  if lower*h<y<upper*h:rules.append(y)
  if len(rules)<2:return None
  # Last physical rule must begin the terminal summary, not a guessed pitch.
- if not 0<totals[0]*h-rules[-1]<h*.115:return None
+ if totals and not 0<totals[0]*h-rules[-1]<h*.115:return None
+ if role is not None:
+  # Without a printed header or terminal total, require enclosed ruled rows.
+  # A transaction-like ink lane outside the first/last horizontal rule is
+  # counterevidence even if the OCR missed every token of the clipped row.
+  low_gap=lower+.012 if heads else lower
+  high_gap=upper-.012 if totals else upper
+  for top,bottom in ((round(low_gap*h),round(rules[0]-.003*h)),
+                     (round(rules[-1]+.003*h),round(high_gap*h))):
+   if bottom<=top:continue
+   lane_hits=0
+   for j in (0,2,3,8):
+    l,r=xs[j];m=mask[top:bottom,l:r]
+    if any(.003*h<=b-a<=.04*h for a,b in _runs(m.sum(1)>=max(2,round((r-l)*.025)),3)):
+     lane_hits+=1
+   if lane_hits:return None
+  # Every exact printed date token inside the transaction date lane must
+  # occupy a directly enclosed source band (never infer a missing boundary).
+  from hyundai_parser import _date
+  l,r=bands[0]
+  for token in ts:
+   a,b,c,d=token['box']; x=(a+c)/2; y=(b+d)/2/h0*h
+   if l<=x<=r and lower*h<y<upper*h and _date(token['text']) and not rules[0]<y<rules[-1]:
+    return None
  rows=[]
  for a,b in zip(rules,rules[1:]):
   if not .018*h<=b-a<=.115*h:return None
