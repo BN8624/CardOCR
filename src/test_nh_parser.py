@@ -79,6 +79,22 @@ class NHTest(unittest.TestCase):
             self.assertIn('date',r['rows'][1]['field_issues'])
             self.assertTrue(r['errors'])
 
+    def test_period_label_not_advisory_prose(self):
+        from nh_parser import normalize,period_claim_conflict,period_on_page,direct_period_end_month
+        for text in ('결제일별 이용기간에 사용하신 내역이라도 청구됩니다.',
+                     '이용기간에 사용하신 내역 2032.02.07~2032.03.06 안내',
+                     '다음 이용기간은 별도 안내'):
+            pg={'width':1000,'height':1000,'tokens':[token(text,.55,.025)]}
+            ts=normalize(pg);self.assertFalse(period_claim_conflict(ts),text)
+            self.assertIsNone(period_on_page(ts));self.assertIsNone(direct_period_end_month(ts))
+        for text in ('이용기간: 오류','이용기간','이용기간 [일시불/할부] 잘림',
+                     '이용기간 2032.03.06~2032.02.01', '이용기간 2032.02.30~2032.03.06'):
+            pg={'width':1000,'height':1000,'tokens':[token(text,.55,.025)]}
+            self.assertTrue(period_claim_conflict(normalize(pg)),text)
+        d=fixture();pg=d['pages'][1];pg['tokens'].append(token('결제일별 이용기간에 사용하신 내역이라도 청구됩니다.',.55,.09))
+        clean=fixture();a=parse(clean);b=parse(d)
+        self.assertEqual([r['date'] for r in a['rows']],[r['date'] for r in b['rows']]);self.assertEqual(a['errors'],b['errors'])
+
     def test_coverless_without_period_keeps_full_date_not_guessed_year(self):
         from dispatch import identify,parse_document
         d=self.coverless()

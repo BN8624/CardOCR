@@ -279,9 +279,25 @@ def _period_header_token(t,tok):
     return t['y']<.2
 
 
+def _period_claim_token(t,tok):
+    """An explicit printed range label, not a sentence mentioning the period.
+
+    Separators, date starts and a standalone label remain claims even if the
+    following date is malformed. Korean grammatical continuations are prose,
+    not alternate claim labels unless an explicit label appears separately.
+    """
+    text=folded(t['s'])
+    if '이용기간' not in text or not _period_header_token(t,tok):return False
+    if re.search(r'이용기간(?:$|[:\[\(]|[0-9])',text):return True
+    if text.startswith('이용기간'):
+        suffix=text[len('이용기간'):]
+        return not suffix.startswith(('에','은','는','을','를','이','의','별','동안','내에','내의'))
+    return False
+
+
 def direct_period_end_month(tok):
     """Only this physical page's explicit date range, independent of active period inheritance."""
-    labels=[t for t in tok if '이용기간' in folded(t['s']) and _period_header_token(t,tok)]
+    labels=[t for t in tok if _period_claim_token(t,tok)]
     if len(labels)!=1 or labels[0]['score']<.80:return None
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     matches=list(re.finditer(rg,_main_period_text(labels[0]['s'])))
@@ -297,7 +313,7 @@ def direct_period_end_month(tok):
 def period_on_page(tok):
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     for t in tok:
-        if '이용기간' in folded(t['s']) and _period_header_token(t,tok):
+        if _period_claim_token(t,tok):
             m=re.search(rg,_main_period_text(t['s']))
             if m:
                 try:return [Date(*map(int,m.groups()[:3])).isoformat(), Date(*map(int,m.groups()[3:])).isoformat()]
@@ -311,7 +327,7 @@ def period_claim_conflict(tok):
     range and agree with other main claims. A separately labelled cash-advance
     range is another role, not an alternate main period.
     """
-    labels=[t for t in tok if '이용기간' in folded(t['s']) and _period_header_token(t,tok)]
+    labels=[t for t in tok if _period_claim_token(t,tok)]
     if not labels:return False
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     known=set()
