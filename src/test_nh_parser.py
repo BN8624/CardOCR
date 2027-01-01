@@ -81,6 +81,54 @@ class NHTest(unittest.TestCase):
                 self.assertNotEqual(identify(d)[0],'NH')
                 self.assertNotIn(len(p['tokens'])-1,coverless_merchant_indices(p)[1])
 
+
+    def test_coverless_explicit_other_card_notice_after_total(self):
+        from dispatch import identify,parse_document
+        from nh_parser import coverless_notice_indices
+        for label in ('타 카드사 이용 안내: 신한카드 삼성카드',
+                      '타 카드사 이용 안내: 현대카드'):
+            d=self.coverless();p=d['pages'][0]
+            p['tokens'].append(token(label,.5,.95,.4))
+            self.assertEqual(coverless_notice_indices(p),{len(p['tokens'])-1})
+            self.assertEqual(identify(d)[0],'NH')
+            r=parse_document(d)
+            self.assertEqual([v['billed_principal'] for v in r['rows']],[90,-5])
+            self.assertTrue(r['errors'])
+            self.assertEqual(p['tokens'][-1]['text'],label)
+
+    def test_coverless_notice_not_a_blanket_brand_exception(self):
+        from dispatch import identify
+        from nh_parser import coverless_notice_indices
+        notice='타 카드사 이용 안내: 신한카드 삼성카드'
+        for text,y,extra in (
+            (notice,.01,None),(notice,.18,None),
+            ('현대카드',.95,None),('현대카드 결제 상세내역',.95,None),
+            ('타 카드사 이용 안내: 신한카드 결제 상세내역',.95,None),
+            (notice,.95,token('결제 상세내역',.25,.98)),
+            (notice,.95,token('100',.7,.98)),
+            (notice,.95,token('총합계',.13,.98)),
+        ):
+            d=self.coverless();p=d['pages'][0]
+            p['tokens'].append(token(text,.5,y,.4))
+            if extra:p['tokens'].append(extra)
+            self.assertFalse(coverless_notice_indices(p))
+            self.assertNotEqual(identify(d)[0],'NH')
+        d=self.coverless();p=d['pages'][0]
+        p['tokens'].append(token(notice,.5,.95,.4))
+        p['tokens'][-1]['score']=.5
+        self.assertFalse(coverless_notice_indices(p))
+
+    def test_coverless_notice_does_not_mask_foreign_document(self):
+        from dispatch import identify,parse_document
+        from test_hyundai_compact import sample
+        d=self.coverless()
+        d['pages'][0]['tokens'].append(token('타 카드사 이용 안내: 현대카드',.5,.95,.4))
+        p=sample()['pages'][0];p['page']=2;d['pages'].append(p)
+        self.assertNotEqual(identify(d)[0],'NH')
+        r=parse_document(d,'HYUNDAI')
+        self.assertTrue(r['errors'])
+        self.assertTrue(any('NH 상세표 구조' in e for e in r['errors']))
+
     def test_coverless_unproved_merchant_box_is_not_suppressed(self):
         from dispatch import identify
         from nh_parser import coverless_merchant_indices

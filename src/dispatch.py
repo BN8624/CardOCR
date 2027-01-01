@@ -21,7 +21,7 @@ def compact(text: Any)->str:
     return re.sub(r"[^0-9A-Za-z가-힣]", "",str(text)).upper()
 def identify(doc: dict)->tuple[str|None,dict]:
     texts=[]; head=[]; nonmerchant=[]; nonmerchant_head=[]; strict_nh=False
-    from nh_parser import coverless_merchant_indices
+    from nh_parser import coverless_merchant_indices,coverless_notice_indices
     for page in doc.get("pages",[]):
         tokens=page.get("tokens",[])
         ignored=set()
@@ -30,6 +30,7 @@ def identify(doc: dict)->tuple[str|None,dict]:
             try:
                 strict,ignored=coverless_merchant_indices(page)
                 strict_nh |= strict
+                if strict:ignored |= coverless_notice_indices(page)
             except (KeyError,TypeError,ValueError,IndexError,OverflowError):
                 # Optional routing evidence must not promote malformed OCR.
                 ignored=set()

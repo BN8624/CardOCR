@@ -407,6 +407,37 @@ def coverless_merchant_indices(pg):
     return True,ignored
 
 
+def coverless_notice_indices(pg):
+    """Strict, routing-only exception for explicitly labelled post-total prose."""
+    if not coverless_detail_signature(pg):return set()
+    tok=normalize(pg)
+    _,pts,lines,_,_,_=table_scope(tok)
+    totals=[line for line in lines if summary(line)=='total']
+    if len(totals)!=1:return set()
+    bottom=max(t['bottom'] for t in totals[0])
+    suffix=[]
+    for i,t in enumerate(pg.get('tokens',[])):
+        n=normalize(dict(width=pg['width'],height=pg['height'],tokens=[t]))
+        if not n:continue
+        t=n[0]
+        if t['bottom']>bottom:
+            # A crossing box, additional footer line, or later table is not proof.
+            if t['top']<=bottom:return set()
+            suffix.append((i,t))
+    if len(suffix)!=1:return set()
+    i,t=suffix[0]
+    if not (math.isfinite(t['score']) and .80<=t['score']<=1 and
+            0<=t['left']<t['right']<=1 and bottom<t['top']<t['bottom']<=1):
+        return set()
+    # Explicitly says "other card issuers"; allow only a list of names,
+    # not a statement heading, transaction, or other free-form content.
+    label=r'타\s*카드사\s*이용\s*안내\s*[:：]\s*'
+    brand=r'(?:현대카드|신한카드|삼성카드|KB국민카드|국민카드)'
+    if not re.fullmatch(label+brand+r'(?:[\s,·/]+'+brand+r')*',t['s']):
+        return set()
+    return {i}
+
+
 def parse(doc):
     out=dict(issuer='NH',layout='농협 이용대금명세서·당월 결제하실 금액 상세표',rows=[],checks=[],errors=[],
              warnings=[],covered_pages=[],excluded_pages=[])
