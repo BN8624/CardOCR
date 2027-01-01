@@ -56,6 +56,61 @@ class ReviewEvidence(unittest.TestCase):
                     field(r,[text,score,"VirtualShop",.99],"merchant",clean,True)
                     self.assertEqual(bool(r["errors"]),not bool(expected))
 
+    def test_clipped_rotated_source_is_not_confirmed_by_crop(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"clip.png"
+            rules=np.array([[[100,90,600,100]],[[100,130,600,140]],[[100,170,600,180]]],dtype=np.int32)
+            for coords,lo,hi,expected in [([6,90,29,110],0.,.04,False),
+                                         ([452,90,475,110],.40,.50,True)]:
+                with self.subTest(coords=coords):
+                    im=np.full((1400,1000),255,np.uint8)
+                    for x in range(coords[0],coords[2]-3,6):
+                        cv2.rectangle(im,(x,92),(x+3,108),0,-1)
+                    cv2.imwrite(str(path),im)
+                    p=dict(width=1000,height=1400,image_path=str(path),
+                           tokens=[dict(text="1200",score=.99,box=coords)])
+                    with patch("cv2.HoughLinesP",return_value=rules):tab=Table(p)
+                    z=tab.ts[0];y=z["y"]
+                    if not expected:
+                        self.assertLess(z["x0"],0)
+                        self.assertTrue((tab.img[:,0]<128).any())
+                    with patch("ocr_worker.make_engine",return_value=object()),patch(
+                            "ocr_worker.recognize_crops",side_effect=lambda _,xs:[("1200",.99)]*len(xs)) as rec:
+                        cell=tab.cells([y],{"principal":(lo,hi)},.01)[0]["principal"]
+                    r=start("SHINHAN","synthetic")
+                    val=field(r,cell,"money",required=True)
+                    if expected:self.assertEqual(val,1200);self.assertFalse(r["errors"])
+                    else:
+                        self.assertFalse(cell[0]);self.assertFalse(cell[2]);self.assertEqual(rec.call_count,0)
+                        self.assertTrue(r["errors"]);self.assertIsNone(val)
+
+    def test_crop_aperture_outside_original_raster_never_reread(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"border.png"
+            im=np.full((1400,1000),255,np.uint8)
+            for x in (970,976,982,988):cv2.rectangle(im,(x,92),(x+3,108),0,-1)
+            cv2.imwrite(str(path),im)
+            p=dict(width=1000,height=1400,image_path=str(path),
+                   tokens=[dict(text="1200",score=.99,box=[969,90,992,110])])
+            rules=np.array([[[100,90,600,100]],[[100,130,600,140]],[[100,170,600,180]]],dtype=np.int32)
+            with patch("cv2.HoughLinesP",return_value=rules):tab=Table(p)
+            z=tab.ts[0];self.assertGreaterEqual(z["x0"],0);self.assertLessEqual(z["x1"],1)
+            # This aperture is entirely inside the deskewed output canvas
+            # but intersects synthetic white border after inverse mapping.
+            with patch("ocr_worker.make_engine",return_value=object()),patch(
+                    "ocr_worker.recognize_crops",side_effect=lambda _,xs:[("1200",.99)]*len(xs)) as rec:
+                c=tab.cells([z["y"]],{"money":(.94,1.)},.01)[0]["money"]
+            self.assertEqual(c[0],"1200");self.assertFalse(c[2]);self.assertEqual(rec.call_count,0)
+            r=start("SHINHAN","synthetic");self.assertIsNone(field(r,c,"money",required=True));self.assertTrue(r["errors"])
+
+    def test_clipped_tokens_never_become_confirmed_optional_blank(self):
+        from shinhan_parser import raw_blank
+        t=dict(t="1200",s=.99,x=.01,y=.1,x0=-.005,x1=.025,y0=.095,y1=.105)
+        tab=SimpleNamespace(img=np.full((1000,1000),255,dtype=np.uint8),h=1000,w=1000,ts=[t],deskew_angle=0)
+        self.assertFalse(source_val(tab.ts,.1,0.,.04,.01)[0])
+        self.assertFalse(raw_cell_blank(tab,.1,(0.,.04),["",0,"",-1],.01))
+        self.assertFalse(raw_blank(tab,.1,(0.,.04),.01))
+
     def test_raw_blank_rejects_ocr_presence(self):
         tab=SimpleNamespace(img=np.full((1000,1000),255,dtype=np.uint8),h=1000,w=1000,ts=[],deskew_angle=0)
         self.assertFalse(raw_cell_blank(tab,.1,(.1,.2),['0',.9,'',-1.],.01))

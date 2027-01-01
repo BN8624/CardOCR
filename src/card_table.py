@@ -52,8 +52,17 @@ def tjoin(ts):
 def nearby(ts,y,dy):
     return sorted((z for z in ts if abs(z['y']-y)<dy), key=lambda z:z['x'])
 
+def token_on_canvas(z):
+    return 0<=z['x0']<=z['x1']<=1 and 0<=z['y0']<=z['y1']<=1
+
+
+def clipped_token_overlap(ts,y,lo,hi,dy):
+    return any(not token_on_canvas(z) and z['x0']<hi and z['x1']>lo
+               and z['y0']<y+dy and z['y1']>y-dy for z in ts)
+
+
 def source_val(ts,y,lo,hi,dy):
-    zs=[z for z in nearby(ts,y,dy) if lo<=z['x']<hi and z['x0']>=lo-.008 and z['x1']<=hi+.008]
+    zs=[z for z in nearby(ts,y,dy) if token_on_canvas(z) and lo<=z['x']<hi and z['x0']>=lo-.008 and z['x1']<=hi+.008]
     return ' '.join(z['t'] for z in zs), (min(z['s'] for z in zs) if zs else 0.)
 
 def cluster(v,tol):
@@ -82,6 +91,7 @@ class Table:
                 self.deskew_angle=theta
                 mat=cv.getRotationMatrix2D((self.w/2,self.h/2),theta,1.)
                 self.img=cv.warpAffine(self.img,mat,(self.w,self.h),flags=cv.INTER_LINEAR,borderValue=255)
+                self._deskew_inverse=cv.invertAffineTransform(mat)
                 for z in self.ts:
                     # Keep the full-page OCR box in the same coordinate
                     # system as its rotated center and all crop apertures.
@@ -114,7 +124,16 @@ class Table:
                 row[key]=[src,score,'',-1. if self.img is not None else 0.]
                 if self.img is None:continue
                 cv,np,h,w=self.cv,self.np,self.h,self.w
-                a,b,c,d=max(0,int((y-dy)*h)),min(h,int((y+dy)*h)),max(0,int(lo*w)),min(w,int(hi*w))
+                # A clipped crop or deskew-generated border is not a
+                # complete reread. Do not hide clipped source token ink.
+                if not (0<=y-dy<y+dy<=1 and 0<=lo<hi<=1):continue
+                if clipped_token_overlap(self.ts,y,lo,hi,dy):continue
+                if self.deskew_angle:
+                    corners=np.array([[x*w,v*h,1] for x in (lo,hi) for v in (y-dy,y+dy)])
+                    raw=corners@self._deskew_inverse.T
+                    if (raw[:,0].min()<0 or raw[:,0].max()>w or
+                        raw[:,1].min()<0 or raw[:,1].max()>h):continue
+                a,b,c,d=int((y-dy)*h),int((y+dy)*h),int(lo*w),int(hi*w)
                 im=self.img[a:b,c:d];ink=self.ink[a:b,c:d].copy()
                 if not ink.size:continue
                 # Remove horizontal grid/separator lines, including short dotted fragments at margins.
@@ -196,7 +215,8 @@ def collect_row_issues(r,start,loc,labels):
 def raw_cell_blank(tab,y,col,cell,dy):
     """Unmodified raster ROI plus absent page/cell readings; no grid removal."""
     if (getattr(tab,'img',None) is None or getattr(tab,'deskew_angle',None)!=0
-        or cell[0] or cell[2] or source_val(tab.ts,y,*col,dy)[0]):return False
+        or cell[0] or cell[2] or source_val(tab.ts,y,*col,dy)[0]
+        or clipped_token_overlap(tab.ts,y,*col,dy)):return False
     lo,hi=col
     crop=tab.img[max(0,int((y-dy)*tab.h)):min(tab.h,int((y+dy)*tab.h)),
                  max(0,int(lo*tab.w)):min(tab.w,int(hi*tab.w))]
