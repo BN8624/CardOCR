@@ -33,7 +33,84 @@ def sample_v2(n=25):
     return d
 
 
+def with_inventory(d):
+    d["physical_inventory"] = {
+        sha: {"kind": "independent_source_visual_inventory", "page_count": 2,
+              "pages": [{"page": 1, "physical_rows": [r["physical_row"] for r in d["truth"]
+                                                      if r["document"] == sha]},
+                        {"page": 2, "physical_rows": []}]}
+        for sha in d["documents"]
+    }
+    return d
+
+
 class GateTests(unittest.TestCase):
+    def test_independent_inventory_full_and_scoped(self):
+        d = with_inventory(sample_v2())
+        self.assertTrue(evaluate(d)["all_four_financial_inventory_pass"])
+        self.assertFalse(evaluate(sample_v2())["all_four_financial_inventory_pass"])
+        legacy = evaluate(with_inventory(sample()))
+        self.assertTrue(legacy["pass"])
+        self.assertFalse(legacy["all_four_financial_inventory_pass"])
+        r = evaluate(d, ["NH"])
+        self.assertTrue(r["pass"])
+        self.assertFalse(r["all_four_financial_inventory_pass"])
+
+    def test_shared_truth_candidate_omission_uses_inventory_denominator(self):
+        d = with_inventory(sample_v2(100))
+        d["truth"].pop(0)
+        d["candidate"].pop(0)
+        r = evaluate(d)
+        self.assertFalse(r["all_four_financial_inventory_pass"])
+        nh = r["issuers"]["NH"]
+        self.assertEqual(nh["missing_truth_rows"], 1)
+        self.assertEqual(nh["missing_rows"], 1)
+        self.assertEqual(nh["source_rows"], 100)
+        self.assertEqual(nh["row_accuracy"], .99)
+        self.assertEqual(nh["fields"]["principal"]["denominator"], 100)
+        self.assertTrue(evaluate(d, ["SHINHAN"])["pass"])
+
+    def test_shared_invented_row_not_in_inventory(self):
+        d = with_inventory(sample_v2())
+        d["truth"][0]["physical_row"] = 500
+        d["candidate"][0]["physical_row"] = 500
+        r = evaluate(d)["issuers"]["NH"]
+        self.assertEqual(r["unexpected_truth_rows"], 1)
+        self.assertEqual(r["unexpected_rows"], 1)
+        self.assertEqual(r["missing_truth_rows"], 1)
+        self.assertFalse(r["pass"])
+
+    def test_inventory_requires_empty_pages_and_unique_keys(self):
+        for edit in ("page_missing", "duplicate_page", "duplicate_row", "missing_doc", "bad_kind"):
+            d = with_inventory(sample())
+            spec = d["physical_inventory"][DOCS["NH"]]
+            if edit == "page_missing":
+                spec["pages"].pop()
+            elif edit == "duplicate_page":
+                spec["pages"].append(copy.deepcopy(spec["pages"][0]))
+            elif edit == "duplicate_row":
+                spec["pages"][0]["physical_rows"].append(1)
+            elif edit == "missing_doc":
+                del d["physical_inventory"][DOCS["NH"]]
+            else:
+                spec["kind"] = "ocr_output"
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                evaluate(d)
+
+    def test_full_inventory_cli_exit_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            cmd = [sys.executable, str(Path(__file__).with_name("issuer_evaluation_gate.py")),
+                   str(path), "--require-full-inventory"]
+            path.write_text(json.dumps(sample()), encoding="utf-8")
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
+            path.write_text(json.dumps(with_inventory(sample())), encoding="utf-8")
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
+            path.write_text(json.dumps(with_inventory(sample_v2())), encoding="utf-8")
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(subprocess.run(cmd + ["--issuer", "NH"], capture_output=True).returncode, 1)
+
+
     def test_v2_printed_usage_signed_and_legacy_scope(self):
         self.assertFalse(evaluate(sample())["includes_printed_usage"])
         d=sample_v2()
