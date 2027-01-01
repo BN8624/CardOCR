@@ -82,6 +82,19 @@ class Regression(unittest.TestCase):
         for t in d['pages'][0]['tokens']:
             if t['text']=='305원':t['text']='306원'
         self.assertTrue(any('물리행 증거를 확인하지 못했습니다' not in e for e in sh(d)['errors']))
+    def test_shinhan_upper_payment_preserves_raw_money_validation(self):
+        w, suffix = chr(0x20a9), chr(0xc6d0)
+        for raw in (w+'305'+suffix,'3 05'+suffix):
+            with self.subTest(raw=raw):
+                d=synthetic_sh()
+                next(t for t in d['pages'][0]['tokens'] if t['text']=='305'+suffix)['text']=raw
+                r=sh(d)
+                self.assertTrue(any('\uc0c1\ub2e8 \uacb0\uc81c\uae08\uc561' in e for e in r['errors']))
+                self.assertFalse(any(c.get('metric')=='billed_amount' for c in r['checks']))
+                self.assertEqual(r['rows'][0]['billed_amount'],205)
+        d=synthetic_sh()
+        next(t for t in d['pages'][0]['tokens'] if t['text']=='305'+suffix)['text']='305 '+suffix
+        self.assert_sh_token_only(sh(d))
     def test_kb_month(self):
         r=kb(synthetic_kb());self.assertEqual(r['errors'],[]);self.assertEqual(len(r['rows']),2)
         self.assertEqual(r['rows'][1]['date'],'2032-05-01')

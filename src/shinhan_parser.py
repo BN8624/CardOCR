@@ -844,7 +844,7 @@ def parse(doc):
         check(r,label+' 이용건수',n,len(page_rows),'rows',pn)
         # Verify the independent cardholder summary (the printed payment includes fee).
         upper=[z for z in ts if z['y']<head['y']-.007]
-        hpay=[won_amount(tight(z['t'])[:-1]) for z in upper if z['x']>.75 and tight(z['t']).endswith('원')]
+        hpay=[won_amount(z['t']) for z in upper if z['x']>.75 and tight(z['t']).endswith('원')]
         hcount=[_count(z['t']) for z in upper if .60<z['x']<.88 and _count(z['t']) is not None]
         if len(hpay)==len(hcount)==1:
             check(r,label+' 상단 결제금액',hpay[0],verified_sum(page_rows,'billed_amount',strict=tab.img is not None),'billed_amount',pn)
