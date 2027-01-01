@@ -136,10 +136,44 @@ def validated_output(rc, summary, normal):
     return expected, review
 
 
+def bounded_output_stem(source, folder):
+    """Reserve component space for either export kind and every retry index."""
+    import hashlib
+    if sys.platform == "win32":
+        limit = 255
+        size = lambda s: len(s.encode("utf-16-le", errors="surrogatepass")) // 2
+    else:
+        try:
+            limit = os.pathconf(folder, "PC_NAME_MAX")
+        except (OSError, ValueError):
+            limit = 255
+        if limit < 1:
+            limit = 255
+        size = lambda s: len(os.fsencode(s))
+    budget = limit - size("_변환 (10000)" + REVIEW_SUFFIX)
+    stem = source.stem
+    if size(stem) <= budget:
+        return stem
+    tag = "_" + hashlib.sha256(os.fsencode(stem)).hexdigest()[:10]
+    if size(tag) >= budget:
+        raise OSError("Output filesystem filename limit is too small")
+    # Truncate only at Python character boundaries; never split UTF-16 or UTF-8.
+    n = 0
+    used = 0
+    for ch in stem:
+        width = size(ch)
+        if used + width + size(tag) > budget:
+            break
+        used += width
+        n += 1
+    return stem[:n] + tag
+
+
 def publish_unique(produced, source, folder, review):
     """Same-volume atomic no-clobber publication, including symlink collisions."""
+    base_stem = bounded_output_stem(source, folder)
     for index in range(1, 10001):
-        stem = source.stem + "_변환" + ("" if index == 1 else f" ({index})")
+        stem = base_stem + "_변환" + ("" if index == 1 else f" ({index})")
         normal = folder / (stem + ".xlsx")
         incomplete = expected_review(normal)
         # Reserve a number if either the normal or review sibling exists.

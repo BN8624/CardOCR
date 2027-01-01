@@ -156,6 +156,26 @@ class DropTests(unittest.TestCase):
         self.assertEqual(review.read_bytes(), b"existing-review")
         self.assertFalse((self.dir / (self.pdf.stem + "_변환 (3).xlsx")).exists())
 
+    def test_long_unicode_source_name_normal_review_repeat(self):
+        # A legal source basename whose longer output suffix would overflow
+        # NTFS's UTF-16 component limit (or the POSIX byte limit).
+        stem = "가" * (251 if sys.platform == "win32" else 83)
+        source = self.dir / (stem + ".pdf")
+        shutil.copyfile(self.pdf, source)
+        original = source.read_bytes()
+        with patch.object(app, "run_cli", side_effect=actual_core_adapter):
+            normal = app.convert_selected(source)[0]
+        prior = normal.read_bytes()
+        with patch.object(app, "run_cli",
+                         side_effect=lambda a,n: actual_core_adapter(a,n,bad=True)):
+            review = app.convert_selected(source)[0]
+        self.assertTrue(review.name.endswith("(2)" + app.REVIEW_SUFFIX))
+        self.assertNotEqual(normal, review)
+        self.assertEqual(normal.read_bytes(),prior)
+        self.assertEqual(source.read_bytes(),original)
+        assert_schema(self, normal)
+        assert_schema(self, review, True)
+
     def test_separate_output_folder_and_review_name_reservation(self):
         dest = self.dir / "out"
         dest.mkdir()
@@ -183,6 +203,23 @@ class DropTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.convert_selected(self.pdf)
         self.assertFalse(list(self.dir.glob("*.xlsx")))
+
+    def test_failed_or_interrupted_cli_never_publishes_staged_workbook(self):
+        existing = self.dir / (self.pdf.stem + "_변환.xlsx")
+        existing.write_bytes(b"existing")
+        def interrupted(args, notify):
+            actual_core_adapter(args, notify)
+            raise RuntimeError("Synthetic interruption after workbook write")
+        def failed(args, notify):
+            rc, summary = actual_core_adapter(args, notify)
+            return 1, summary
+        for runner in (interrupted, failed):
+            with patch.object(app, "run_cli", side_effect=runner):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    app.convert_selected(self.pdf)
+            self.assertEqual(existing.read_bytes(), b"existing")
+            self.assertEqual(list(self.dir.glob("*.xlsx")), [existing])
+            self.assertFalse(list(self.dir.glob(".cardocr-*")))
 
     def test_atomic_collision_race_never_replaces(self):
         stage = self.dir / "stage.xlsx"
