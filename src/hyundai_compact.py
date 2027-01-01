@@ -97,7 +97,9 @@ def _printed_mmdd_candidate(text):
     numeric suffix (including O/0 confusion) is not a candidate; the only
     tolerated trailing content is the separately grouped printed card role.
     """
-    m=re.fullmatch(r'\s*([0-9]{2}[./-][0-9]{2})\s*(?:(?:본인|가족).*)?',str(text))
+    raw=str(text)
+    if len(raw)>64 or any(ord(c)<32 for c in raw):return None
+    m=re.fullmatch(r'\s*([0-9]{2}[./-][0-9]{2})\s*(?:(?:본인|가족)(?:\s*현대카드(?:M|\(구\)하이패(?:스)?)?)?)?\s*',raw)
     if not m or not _date(m[1]):return None
     return m[1]
 
