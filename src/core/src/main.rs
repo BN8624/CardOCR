@@ -62,6 +62,7 @@ struct Row {
     period_end_source: Option<String>,
     date_role: Option<String>,
     original_date: Option<String>,
+    source_date: Option<String>,
     policy_evidence_date: Option<String>,
     ancillary_nonbilling_verified: Option<bool>,
     linked_source: Option<String>,
@@ -246,6 +247,46 @@ fn partial_date(s: &str) -> bool {
         .zip(d.ok())
         .is_some_and(|(m, d)| ExcelDateTime::from_ymd(2000, m, d).is_ok())
 }
+// A segment attestation is not a license to apply one year across a
+// statement-month boundary. Inspect original partial dates, and independently
+// recover the month from an already-expanded user date when necessary.
+fn hyundai_mixed_user_segments(p: &Parsed) -> BTreeSet<u32> {
+    let mut mixed = BTreeSet::new();
+    if p.issuer != "HYUNDAI" { return mixed; }
+    let mut sides = std::collections::BTreeMap::<u32, (u8, bool, bool)>::new();
+    for c in &p.verified_segments {
+        if c.attestation && is_month(&c.statement_month) {
+            if let Ok(month) = c.statement_month[5..].parse::<u8>() {
+                sides.insert(c.start_page, (month, false, false));
+            }
+        }
+    }
+    let partial_month = |v: &str| -> Option<u8> {
+        if !partial_date(v) { return None; }
+        let canonical = v.trim().replace(['.', '/'], "-");
+        canonical.split_once('-')?.0.parse().ok()
+    };
+    for r in &p.rows {
+        let Some((month, after, through)) = r.segment_start_page.and_then(|s| sides.get_mut(&s)) else {
+            continue;
+        };
+        for m in [
+            r.source_date.as_deref().and_then(partial_month),
+            r.date.as_deref().and_then(|v| {
+                if r.date_source.as_deref() == Some("user") {
+                    date_parts(v).map(|(_, m, _)| m).or_else(|| partial_month(v))
+                } else { partial_month(v) }
+            }),
+        ].into_iter().flatten() {
+            if m > *month { *after = true; } else { *through = true; }
+        }
+    }
+    for (start, (_, after, through)) in sides {
+        if after && through { mixed.insert(start); }
+    }
+    mixed
+}
+
 fn is_month(s: &str) -> bool {
     let p: Vec<_> = s.split('-').collect();
     p.len() == 2
