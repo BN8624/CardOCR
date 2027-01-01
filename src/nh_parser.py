@@ -86,8 +86,41 @@ _BOUNDS=[.047,.104,.364,.463,.547,.584,.685,.746,.802,.850,.95]
 _KEYS=['day','merchant','original','benefit','install','principal','fee','kind','points','remaining']
 
 
+def _header_tokens(tok):
+    early=[t for t in tok if t['y']<.16 and folded(t['s']) in _HEADERS]
+    if len({folded(t['s']) for t in early})>=3:return early
+    # Displaced tables require a single complete ordered header, plus a
+    # dated transaction and terminal amount total in that same table.
+    roles={k:[t for t in tok if folded(t['s'])==k] for k in _HEADERS}
+    if any(len(v)!=1 for v in roles.values()):return []
+    head=[roles[k][0] for k in _HEADERS]
+    if (any(not math.isfinite(t['score']) or not .80<=t['score']<=1 for t in head)
+        or max(t['y'] for t in head)-min(t['y'] for t in head)>.04
+        or any(a['right']>b['left'] for a,b in zip(head,head[1:]))):return []
+    bounds=_fit_alignment(head)
+    if not bounds:return []
+    top=min(t['top'] for t in head);bottom=max(t['bottom'] for t in head)
+    seen=0;totals=0
+    for line in baseline_lines(tok):
+        y=median(t['y'] for t in line); cells=generic(line,bounds); kind=summary(line)
+        dated=bool(printed_date_parts(cells['day']) and cells['merchant'] and amount(cells['principal']) is not None)
+        if y<top and (dated or kind or any(amount(cells[k]) is not None for k in ('original','principal','fee'))):return []
+        if y<=bottom:continue
+        if kind=='total':
+            if not seen or any(amount(cells[k]) is None for k in ('principal','fee')):return []
+            totals+=1
+        elif dated:
+            if totals:return []
+            seen+=1
+    return head if seen and totals==1 else []
+
+
 def alignment(tok):
-    pts=[(_HEADERS[folded(t['s'])], t['x']) for t in tok if t['y']<.16 and folded(t['s']) in _HEADERS]
+    return _fit_alignment(_header_tokens(tok))
+
+
+def _fit_alignment(head):
+    pts=[(_HEADERS[folded(t['s'])],t['x']) for t in head]
     if len({p[0] for p in pts})<3:return None
     slopes=[(y-v)/(x-u) for x,y in pts for u,v in pts if x-u>.12]
     if not slopes:return None
@@ -238,9 +271,17 @@ def _main_period_text(text):
     return text[:cash.start()] if cash else text
 
 
+def _period_header_token(t,tok):
+    head=_header_tokens(tok)
+    if head and any(h['y']>=.16 for h in head):
+        top=min(h['top'] for h in head)
+        return max(0,top-.12)<=t['bottom']<=top
+    return t['y']<.2
+
+
 def direct_period_end_month(tok):
     """Only this physical page's explicit date range, independent of active period inheritance."""
-    labels=[t for t in tok if t['y']<.2 and '이용기간' in folded(t['s'])]
+    labels=[t for t in tok if '이용기간' in folded(t['s']) and _period_header_token(t,tok)]
     if len(labels)!=1 or labels[0]['score']<.80:return None
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     matches=list(re.finditer(rg,_main_period_text(labels[0]['s'])))
@@ -256,7 +297,7 @@ def direct_period_end_month(tok):
 def period_on_page(tok):
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     for t in tok:
-        if t['y']<.2 and '이용기간' in folded(t['s']):
+        if '이용기간' in folded(t['s']) and _period_header_token(t,tok):
             m=re.search(rg,_main_period_text(t['s']))
             if m:
                 try:return [Date(*map(int,m.groups()[:3])).isoformat(), Date(*map(int,m.groups()[3:])).isoformat()]
@@ -270,7 +311,7 @@ def period_claim_conflict(tok):
     range and agree with other main claims. A separately labelled cash-advance
     range is another role, not an alternate main period.
     """
-    labels=[t for t in tok if t['y']<.2 and '이용기간' in folded(t['s'])]
+    labels=[t for t in tok if '이용기간' in folded(t['s']) and _period_header_token(t,tok)]
     if not labels:return False
     rg=r'(20\d\d)[./-](\d{1,2})[./-](\d{1,2})\.?[~∼～~-]+(20\d\d)[./-](\d{1,2})[./-](\d{1,2})'
     known=set()
@@ -338,7 +379,7 @@ def table_scope(tok, lines=None):
 def _coverless_table(tok, lines, bounds):
     """Strict detailed layout evidence, not a billing-scope or issuer proof."""
     if not bounds:return False
-    headers={k:[t for t in tok if t['y']<.16 and folded(t['s'])==k]
+    headers={k:[t for t in _header_tokens(tok) if folded(t['s'])==k]
              for k in _HEADERS}
     if any(len(v)!=1 for v in headers.values()):return False
     ordered=[headers[k][0] for k in _HEADERS]
@@ -374,7 +415,7 @@ def coverless_merchant_indices(pg):
     if not coverless_detail_signature(pg):return False,set()
     tok=normalize(pg)
     _,pts,lines,bounds,_,_=table_scope(tok)
-    header_bottom=max(t['bottom'] for t in pts if t['y']<.16 and folded(t['s']) in _HEADERS)
+    header_bottom=max(t['bottom'] for t in _header_tokens(pts))
     def reliable(t):
         return math.isfinite(t['score']) and .80<=t['score']<=1
     def within(t,lo,hi):
@@ -565,11 +606,13 @@ def parse(doc):
                 if active['month_hint'] not in (endmonth,endmonth%12+1):
                     errors.append(f'{n}쪽: 표지 인쇄 월과 상세 이용기간이 상충합니다.')
                     active['month_evidence_contiguous']=False
-        hdr=max(t['bottom'] for t in primary_tokens if folded(t['s']) in _HEADERS and t['y']<.16)
+        heads=_header_tokens(primary_tokens)
+        hdr=max(t['bottom'] for t in heads)
+        if any(t['y']>=.16 for t in heads):errors.append(f'{n}쪽: 상단에서 이동한 상세 표 머리글 검토 필요')
         found=0;done=False;info=[];end_table=appendix.start if appendix.present else .947
         for line in primary_lines:
             y=median(t['y'] for t in line)
-            if y<hdr-.001 or done or (appendix.present and y>=appendix.start):continue
+            if y<=hdr or done or (appendix.present and y>=appendix.start):continue
             typ=summary(line);cells=generic(line,bounds)
             if typ:
                 end_table=min(end_table,y-.006)

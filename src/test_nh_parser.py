@@ -40,6 +40,30 @@ class NHTest(unittest.TestCase):
         self.assertFalse(r['excluded_pages'])
         self.assertTrue(all(v['statement_scope']=='NH:detail:1' for v in r['rows']))
 
+    def test_displaced_detail_and_tall_page(self):
+        from dispatch import identify,parse_document
+        for shift,padding in ((150,150),(350,350),(500,500),(0,3000)):
+            d=self.coverless();p=d['pages'][0];p['height']+=padding
+            for t in p['tokens']:
+                t['box'][1]+=shift;t['box'][3]+=shift
+            self.assertEqual(identify(d)[0],'NH')
+            r=parse_document(d,'auto');self.assertEqual([v['billed_principal'] for v in r['rows']],[90,-5]);self.assertTrue(r['errors'])
+
+    def test_displaced_header_rejects_missing_duplicate_earlier_row_and_footer(self):
+        from dispatch import identify
+        for mode in ('missing','duplicate','earlier','footer','missing_total'):
+            d=self.coverless();p=d['pages'][0];p['height']+=500
+            for t in p['tokens']:
+                t['box'][1]+=500;t['box'][3]+=500
+            if mode=='missing':p['tokens'].pop(0)
+            elif mode=='duplicate':p['tokens'].append(token('원금',.633,.52))
+            elif mode=='earlier':p['tokens'].append(token(123,.65,.3))
+            elif mode=='footer':
+                # A header at the end cannot claim transactions above it.
+                for t in p['tokens'][:6]:t['box'][1]+=500;t['box'][3]+=500
+            elif mode=='missing_total':p['tokens']=[t for t in p['tokens'] if t['box'][1]<755]
+            self.assertIsNone(identify(d)[0],mode)
+
     def test_coverless_without_period_keeps_full_date_not_guessed_year(self):
         from dispatch import identify,parse_document
         d=self.coverless()
