@@ -14,6 +14,7 @@ from pathlib import Path
 
 ISSUERS = ("NH", "SHINHAN", "HYUNDAI", "SAMSUNG")
 FIELDS = ("principal", "fee", "billed")
+FIELDS_V2 = FIELDS + ("original_amount",)
 TARGET = 0.96
 
 
@@ -33,8 +34,10 @@ def valid_money(v):
 
 
 def evaluate(manifest, selected=None):
-    if manifest.get("schema") != 1:
+    schema = manifest.get("schema")
+    if type(schema) is not int or schema not in (1, 2):
         raise ValueError("unsupported schema")
+    financial_fields = FIELDS_V2 if schema == 2 else FIELDS
     selected = tuple(selected or ISSUERS)
     if len(set(selected)) != len(selected) or any(i not in ISSUERS for i in selected):
         raise ValueError("invalid issuer selection")
@@ -54,10 +57,11 @@ def evaluate(manifest, selected=None):
         if k in truth:
             raise ValueError("duplicate truth physical row")
         fields = row.get("fields", {})
-        if set(fields) != set(FIELDS):
-            raise ValueError("truth requires exactly the three financial fields")
+        if not isinstance(fields, dict) or set(fields) != set(financial_fields):
+            raise ValueError("truth requires exactly the schema's financial fields")
         for f, spec in fields.items():
-            if not isinstance(spec, dict) or spec.get("state") not in ("value", "blank", "unknown"):
+            states = ("value", "blank", "unknown", "derived") if schema == 2 and f == "original_amount" else ("value", "blank", "unknown")
+            if not isinstance(spec, dict) or spec.get("state") not in states:
                 raise ValueError("invalid truth state")
             if spec["state"] == "value" and not valid_money(spec.get("value")):
                 raise ValueError("truth money must be integer KRW")
@@ -65,7 +69,7 @@ def evaluate(manifest, selected=None):
     for row in manifest["candidate"]:
         k = key(row)
         fields = row.get("fields", {})
-        if not isinstance(fields, dict) or set(fields) - set(FIELDS):
+        if not isinstance(fields, dict) or set(fields) - set(financial_fields):
             raise ValueError("invalid candidate fields")
         for spec in fields.values():
             if not isinstance(spec, dict) or spec.get("status") not in ("approved", "review"):
@@ -85,7 +89,7 @@ def evaluate(manifest, selected=None):
             continue
         counts = collections.Counter()
         counts["missing_truth_documents"] = len(missing_documents)
-        fields = {f: collections.Counter() for f in FIELDS}
+        fields = {f: collections.Counter() for f in financial_fields}
         for k in sorted(keys):
             candidates = predictions.get(k, [])
             if not candidates:
@@ -94,7 +98,7 @@ def evaluate(manifest, selected=None):
                 counts["duplicate_rows"] += 1  # physical keys, not number of copies
                 counts["extra_copies"] += len(candidates) - 1
             row_ok = len(candidates) == 1
-            for f in FIELDS:
+            for f in financial_fields:
                 truth_spec = truth[k][f]
                 state = truth_spec["state"]
                 c = fields[f]
@@ -120,7 +124,7 @@ def evaluate(manifest, selected=None):
                 if correct:
                     c["correct"] += 1
                     c["correct_" + state] += 1
-                elif state != "unknown":
+                elif state not in ("unknown", "derived"):
                     c["not_correct"] += 1
                 if not approved:
                     c["review_or_missing"] += 1
@@ -138,7 +142,7 @@ def evaluate(manifest, selected=None):
         n = len(keys)
         field_out = {}
         for f, c in fields.items():
-            # Unknowns remain in the denominator: no unverifiable approval earns credit.
+            # Unknowns and derived values remain in the denominator: no unverifiable approval earns credit.
             value_denominator = n - c["source_blank"]
             field_out[f] = {**dict(c), "denominator": n, "accuracy": c["correct"] / n,
                             "value_denominator": value_denominator,
@@ -152,7 +156,8 @@ def evaluate(manifest, selected=None):
                                                    "missing_truth_documents", "unsafe_approved_cells")))
         result[issuer] = {**dict(counts), "source_rows": n, "row_accuracy": row_accuracy,
                           "fields": field_out, "pass": passed}
-    return {"target": TARGET, "scope": list(selected), "all_four_issuers": set(selected) == set(ISSUERS),
+    return {"target": TARGET, "schema": schema, "includes_printed_usage": schema == 2,
+            "scope": list(selected), "all_four_issuers": set(selected) == set(ISSUERS),
             "pass": all(r["pass"] for r in result.values()), "issuers": result}
 
 

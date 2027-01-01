@@ -11,11 +11,13 @@ NORMAL = "거래내역"
 REVIEW = "검토필요_거래내역"
 HEADER = {"L1": "당월 결제원금", "M1": "당월 수수료", "N1": "당월 결제금액"}
 COLS = {"principal": "L", "fee": "M", "billed": "N"}
+COLS_V2 = COLS | {"original_amount": "F"}
+HEADER_V2 = HEADER | {"F1": "이용금액"}
 ISSUER_LABELS = {"NH": "농협", "SHINHAN": "신한", "HYUNDAI": "현대", "SAMSUNG": "삼성"}
 
 
 
-def review_flags(sheet, last_row):
+def review_flags(sheet, last_row, columns=COLS):
     """Read the writer's issue list; an explicit flag overrides a populated cell."""
     if sheet["B5"].value != "Excel 위치" or sheet["D5"].value != "미확정 항목":
         raise ValueError("unsupported review issue header")
@@ -63,7 +65,7 @@ def review_flags(sheet, last_row):
             col, row = match.group(1), int(match.group(2))
             if not 2 <= row <= last_row:
                 raise ValueError("review location outside transaction rows")
-            if col in COLS.values():
+            if col in columns.values():
                 flagged.add((row, col))
         else:
             match = row_ref.fullmatch(location)
@@ -73,14 +75,17 @@ def review_flags(sheet, last_row):
             if not 2 <= row <= last_row:
                 raise ValueError("review row outside transaction rows")
             # A row-only location cannot establish which amount is approved.
-            flagged.update((row, col) for col in COLS.values())
+            flagged.update((row, col) for col in columns.values())
     if not summary_seen:
         raise ValueError("review issue section has no recognized summary boundary")
     return flagged
 
 
-def extract(workbook_bytes, mapping):
+def extract(workbook_bytes, mapping, schema=1):
     from openpyxl import load_workbook
+    if type(schema) is not int or schema not in (1, 2):
+        raise ValueError("unsupported evaluation schema")
+    headers, columns = (HEADER_V2, COLS_V2) if schema == 2 else (HEADER, COLS)
     if mapping.get("schema") != 1 or mapping.get("workbook_sha256") != hashlib.sha256(workbook_bytes).hexdigest():
         raise ValueError("workbook hash or mapping schema mismatch")
     if mapping.get("kind") != "independent_source_row_mapping":
@@ -95,7 +100,7 @@ def extract(workbook_bytes, mapping):
         else:
             raise ValueError("unsupported/ambiguous workbook schema (including adjustment sheets)")
         s = w[sheet_name]
-        if s["A1"].value != "카드사" or any(s[c].value != h for c,h in HEADER.items()):
+        if s["A1"].value != "카드사" or any(s[c].value != h for c,h in headers.items()):
             raise ValueError("unexpected transaction columns")
         source = {}
         physical = set()
@@ -110,14 +115,14 @@ def extract(workbook_bytes, mapping):
             physical.add(k)
         if set(source) != set(range(2, s.max_row + 1)):
             raise ValueError("mapping does not cover all Excel transaction rows")
-        flagged = review_flags(w["검토필요"], s.max_row) if sheet_name == REVIEW else set()
+        flagged = review_flags(w["검토필요"], s.max_row, columns) if sheet_name == REVIEW else set()
         result = []
         for n, cells in enumerate(s.iter_rows(min_row=2, max_col=21), 2):
             row = source[n]
             if cells[0].value != ISSUER_LABELS[row["issuer"]]:
                 raise ValueError("issuer mismatch")
             fields = {}
-            for name, col in COLS.items():
+            for name, col in columns.items():
                 cell = cells[ord(col)-65]
                 if cell.value is None:
                     # The normal writer does not distinguish source blank and missing.
@@ -142,9 +147,9 @@ def main():
     args = p.parse_args()
     try:
         m = json.loads(args.truth_manifest.read_text(encoding="utf-8-sig"))
-        if "candidate" in m or "truth" not in m or m.get("schema") != 1:
+        if "candidate" in m or "truth" not in m or m.get("schema") not in (1, 2):
             raise ValueError("source truth manifest only required")
-        m["candidate"] = extract(args.xlsx.read_bytes(), json.loads(args.mapping.read_text(encoding="utf-8-sig")))
+        m["candidate"] = extract(args.xlsx.read_bytes(), json.loads(args.mapping.read_text(encoding="utf-8-sig")), m["schema"])
     except (ValueError, KeyError, TypeError, OSError) as e:
         p.exit(2, str(e)+"\n")
     print(json.dumps(m, ensure_ascii=True, indent=2))

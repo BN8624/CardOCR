@@ -6,7 +6,7 @@ from issuer_xlsx_adapter import extract, NORMAL, REVIEW
 from issuer_evaluation_gate import evaluate
 
 class AdapterTests(unittest.TestCase):
-    def fixture(self, sheet=NORMAL, extra=None, monetary=1000, review_locations=(), review_kind="거래", summary=True, after_summary=None):
+    def fixture(self, sheet=NORMAL, extra=None, monetary=1000, review_locations=(), review_kind="거래", summary=True, after_summary=None, usage_header="이용금액", usage=-1000):
         w=Workbook(); s=w.active; s.title=sheet
         if sheet==REVIEW:
             review=w.create_sheet("검토필요")
@@ -26,11 +26,25 @@ class AdapterTests(unittest.TestCase):
                     review.cell(9+len(review_locations),7,"원문 미확정")
         if extra: w.create_sheet(extra)
         s["A1"]="카드사"; s["L1"]="당월 결제원금"; s["M1"]="당월 수수료"; s["N1"]="당월 결제금액"
-        s["A2"]="농협"; s["L2"]=monetary; s["M2"]=0
+        s["A2"]="농협"; s["L2"]=monetary; s["M2"]=0; s["F1"]=usage_header; s["F2"]=usage
         b=io.BytesIO(); w.save(b); data=b.getvalue()
         mapping={"schema":1,"kind":"independent_source_row_mapping","workbook_sha256":hashlib.sha256(data).hexdigest(),
                  "rows":[{"sheet":sheet,"excel_row":2,"issuer":"NH","document":"a"*64,"page":3,"physical_row":7}]}
         return data,mapping
+
+    def test_v2_usage_signed_and_review_flag(self):
+        b,m=self.fixture()
+        self.assertNotIn("original_amount",extract(b,m)[0]["fields"])
+        self.assertEqual(extract(b,m,2)[0]["fields"]["original_amount"],{"status":"approved","value":-1000})
+        b,m=self.fixture(REVIEW,review_locations=(REVIEW+"!F2",))
+        self.assertEqual(extract(b,m,2)[0]["fields"]["original_amount"],{"status":"review"})
+        b,m=self.fixture(usage=None)
+        self.assertEqual(extract(b,m,2)[0]["fields"]["original_amount"],{"status":"review"})
+
+    def test_v2_requires_usage_label_and_rejects_adjustment_sheet(self):
+        for b,m in (self.fixture(usage_header=None),self.fixture(usage="=-1000"),
+                    self.fixture(extra="참고_별도조정")):
+            with self.assertRaises(ValueError):extract(b,m,2)
 
     def test_normal_and_review(self):
         for sheet in (NORMAL,REVIEW):
