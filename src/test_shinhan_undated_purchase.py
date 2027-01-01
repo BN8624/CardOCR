@@ -31,7 +31,8 @@ class UndatedPurchase(unittest.TestCase):
     def test_core_review_preserves_amount_but_not_date(self):
         import tempfile
         from pathlib import Path
-        from openpyxl import load_workbook
+        import zipfile
+        import xml.etree.ElementTree as ET
         from test_audit7_core_entry import CORE,run_core
         if not CORE.is_file():self.skipTest('Rust CLI not built')
         r=parse(missing());r.update(schema=1,source_page_count=1)
@@ -40,12 +41,16 @@ class UndatedPurchase(unittest.TestCase):
             self.assertEqual(rc,2);self.assertFalse(out.exists())
             rc,summary,out=run_core(CORE,r,Path(td),'review',review=True)
             self.assertEqual(rc,2);self.assertTrue(summary['review_saved'])
-            w=load_workbook(summary['output'])
-            sheet=w.worksheets[0]
-            self.assertIsNone(sheet['C2'].value)
-            self.assertEqual(sheet['L2'].value,200)
-            self.assertEqual(sheet['L3'].value,100)
-            w.close()
+            with zipfile.ZipFile(summary['output']) as workbook:
+                root=ET.fromstring(workbook.read('xl/worksheets/sheet1.xml'))
+                ns={'x':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+                c=root.find('.//x:c[@r="C2"]',ns)
+                self.assertTrue(c is None or (c.find('x:v',ns) is None and c.find('x:is',ns) is None))
+                for address,expected in [('L2','200'),('L3','100')]:
+                    cell=root.find(f'.//x:c[@r="{address}"]',ns)
+                    self.assertIsNotNone(cell)
+                    self.assertIn(cell.get('t'),(None,'n'))
+                    self.assertEqual(cell.findtext('x:v',None,ns),expected)
 
     def test_no_alias_or_tokens_only(self):
         self.assertEqual(len(parse(missing(False))['rows']),1)
