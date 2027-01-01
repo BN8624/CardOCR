@@ -994,6 +994,13 @@ pub(super) fn source_items(p: &Parsed, info: &ReviewInfo) -> Vec<ReviewSourceIte
     items
 }
 
+fn review_global_source_row(message: &str) -> Option<(u32, u32)> {
+    let mut words = message.split_whitespace();
+    let page: u32 = words.next()?.strip_suffix("쪽")?.parse().ok()?;
+    let row: u32 = words.next()?.trim_end_matches(':').strip_suffix("행")?.parse().ok()?;
+    (page > 0 && row > 0).then_some((page, row))
+}
+
 pub(super) fn write_review(
     p: &Parsed,
     path: &Path,
@@ -1222,7 +1229,20 @@ pub(super) fn write_review(
     }
     y += 1;
     let mut link_count = 0u32;
+    // Keep the first issue visible when a reviewer chooses to collapse a
+    // transaction group. The workbook opens fully expanded.
+    r.group_symbols_above(true);
+    let mut issue_group: Option<((bool, usize), u32)> = None;
     for (k, why) in &info.issues {
+        let id = (k.adj, k.index);
+        if issue_group.is_none_or(|(old, _)| old != id) {
+            if let Some((_, start)) = issue_group {
+                if y > start + 1 {
+                    r.group_rows(start + 1, y - 1)?;
+                }
+            }
+            issue_group = Some((id, y));
+        }
         let bank = if k.adj { &p.adjustments } else { &p.rows };
         let row = &bank[k.index];
         let loc = review_location(k);
@@ -1251,11 +1271,33 @@ pub(super) fn write_review(
         }
         y += 1;
     }
+    if let Some((_, start)) = issue_group {
+        if y > start + 1 {
+            r.group_rows(start + 1, y - 1)?;
+        }
+    }
+    // Global messages already have a deterministic order. Group only contiguous
+    // messages with an explicit page/row prefix; never infer a source position.
+    let mut global_group: Option<((u32, u32), u32)> = None;
     for msg in &info.globals {
+        let source = review_global_source_row(msg);
+        if global_group.map(|(id, _)| id) != source {
+            if let Some((_, start)) = global_group {
+                if y > start + 1 {
+                    r.group_rows(start + 1, y - 1)?;
+                }
+            }
+            global_group = source.map(|id| (id, y));
+        }
         r.write_string(y, 0, "문서 검토")?;
         r.write_string(y, 4, msg)?;
         r.write_string(y, 6, "정상 아님")?;
         y += 1;
+    }
+    if let Some((_, start)) = global_group {
+        if y > start + 1 {
+            r.group_rows(start + 1, y - 1)?;
+        }
     }
     y += 2;
     for (i, h) in [
@@ -1496,6 +1538,15 @@ mod review_tests {
         p.physical_pages.clear();
         assert!(!physical_evidence_errors(&p).is_empty());
     }
+    #[test]
+    fn review_outline_only_groups_explicit_source_rows() {
+        assert_eq!(review_global_source_row("2쪽 13행: issue"), Some((2, 13)));
+        assert_eq!(review_global_source_row("10쪽 1행 issue"), Some((10, 1)));
+        for bad in ["2쪽 issue", "0쪽 1행", "1쪽 0행", "1쪽 2행x", "issue"] {
+            assert_eq!(review_global_source_row(bad), None);
+        }
+    }
+
     #[test]
     fn review_preserves_existing_file() {
         let p = fixture();
