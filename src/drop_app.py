@@ -205,6 +205,7 @@ class DropApp:
         self.worker = None
         self.choosing = False
         self.drop_pending = False
+        self.busy_drop_notice = False
         self.last = None
         self.status = tk.StringVar(value=("동봉 가상 PDF를 넣으면 자동으로 변환합니다."
                                          if sys.platform == "win32" else "PDF를 넣으면 자동으로 변환합니다."))
@@ -254,10 +255,24 @@ class DropApp:
             self.path_label.configure(wraplength=max(150, event.width - 140))
             self.status_label.configure(wraplength=max(200, event.width - 36))
 
+    BUSY_DROP_NOTICE = "추가 PDF는 처리 중이라 접수되지 않았습니다. 완료 후 다시 넣어주세요."
+
+    def conversion_status(self,text):
+        if self.busy_drop_notice and self.BUSY_DROP_NOTICE not in text:
+            text += " | "+self.BUSY_DROP_NOTICE
+        self.status.set(text)
+
     def on_native_drop(self, files):
         # The WNDPROC runs on the Tk thread. Reject at event-arrival time,
         # not when a queued event is later processed after conversion ends.
-        if self.running or self.choosing or self.drop_pending:
+        if self.running:
+            # No queued paths or workers. Coalesce repeated notifications;
+            # the Tk polling loop displays it without calling UI in WNDPROC.
+            if not self.busy_drop_notice:
+                self.busy_drop_notice = True
+                self.q.put(("busy_drop", None))
+            return
+        if self.choosing or self.drop_pending:
             return
         self.drop_pending = True
         self.q.put(("drop", tuple(files)))
@@ -287,6 +302,7 @@ class DropApp:
             self.status.set(str(exc)[:300])
             return False
         self.running = True
+        self.busy_drop_notice = False
         self.last = None
         self.path.set("")
         self.open_button.configure(state="disabled")
@@ -314,8 +330,10 @@ class DropApp:
             if kind == "drop":
                 self.drop_pending = False
                 self.submit(value)
+            elif kind == "busy_drop":
+                self.conversion_status(self.status.get())
             elif kind == "page" and self.running:
-                self.status.set(f"페이지 OCR 진행: {value}쪽")
+                self.conversion_status(f"페이지 OCR 진행: {value}쪽")
             elif kind in ("done", "fail"):
                 if self.worker is not None:
                     self.worker.join()
@@ -323,14 +341,14 @@ class DropApp:
                 self.running = False
                 self.progress.stop()
                 if kind == "fail":
-                    self.status.set("변환 중단: " + value)
+                    self.conversion_status("변환 중단: " + value)
                     continue
                 path, review, rows, status = value
                 self.last = path
                 self.path.set(str(path))
                 self.open_button.configure(state="normal")
                 # Never display a review workbook as an ordinary success.
-                self.status.set(f"{status} · {rows}행")
+                self.conversion_status(f"{status} · {rows}행")
         self.poll_id = self.root.after(100, self.poll)
 
     def open_result(self):
