@@ -1,0 +1,302 @@
+import tempfile
+import types
+import unittest
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+import dispatch
+import lane_attach as A
+import lane_reader as L
+import ocr_worker as W
+
+WIDTH, HEIGHT = 2480, 3508
+SAMSUNG = L.PROFILES["SAMSUNG"]["detail"][1]
+ROWS = [("10.15", "본인001", "가상상점", "12,000", "11,940"), ("10.16", "본인001", "가상약국", "32,000", "31,840"),
+        ("10.17", "본인001", "가상식당", "20,000", "19,900"), ("10.18", "본인001", "가상마트", "42,000", "41,790"),
+        ("10.19", "본인001", "가상서점", "4,000", "4,000")]
+X = dict(date=("l", .055), card=("l", .096), merchant=("l", .157), original_amount=("r", .424), billed_principal=("r", .599))
+
+
+def token(text, edge, x, y, size=.006):
+    w = size * len(text)
+    x0 = x if edge == "l" else x - w
+    return dict(text=text, score=.99, box=[int(x0 * WIDTH), int((y - .003) * HEIGHT), int((x0 + w) * WIDTH), int((y + .003) * HEIGHT)])
+
+
+def samsung_page(rows=ROWS, total=None, shift=0., heading=True, start=.30):
+    tokens = []
+    if heading:
+        tokens += [token("[일시불/할부 이용기간]2026년 10월 14일-2026년 11월 13일", "l", .05, .10, .004),
+                   token("이용일", "l", .055, .28), token("가맹점", "l", .2, .28), token("이용금액", "l", .38, .28)]
+    for i, row in enumerate(rows):
+        for (edge, x), text in zip(X.values(), row):
+            tokens.append(token(text, edge, x + shift, start + i * .016))
+    if total:
+        y = start + len(rows) * .016
+        tokens += [token("총합계", "l", .2, y), token(total, "r", .599 + shift, y)]
+    return tokens
+
+
+def picture(tokens, folder, name="p001.png"):
+    import cv2
+    im = np.full((HEIGHT, WIDTH), 255, np.uint8)
+    for t in tokens:
+        x0, y0, x1, y1 = t["box"]
+        for x in range(x0, x1, 15):
+            im[y0 + 2:y1 - 2, x:min(x + 10, x1)] = 60
+    path = Path(folder) / name
+    path.write_bytes(cv2.imencode(".png", im)[1].tobytes())
+    return str(path)
+
+
+@contextmanager
+def engines(change=None, crops=None):
+    """Windows words copied from the printed tokens, with optional misreads."""
+    change = change or {}
+    source = {}
+
+    def page_init(self, page, real=L.Page.__init__):
+        real(self, page)
+        source[id(self)] = page
+
+    def page_read(self, rows, scale):
+        for row in rows:
+            im = self.strip(row)
+            words = []
+            for t in source[id(self)]["tokens"]:
+                x0, y0, x1, y1 = t["box"]
+                y = (y0 + y1) / 2 / HEIGHT
+                if row["top"] <= y < row["bottom"]:
+                    words.append(dict(text=change.get(t["text"], t["text"]), x=x0, y=y0 - int(row["top"] * HEIGHT),
+                                      w=x1 - x0, h=y1 - y0))
+            row.setdefault("views", []).append((im, words))
+        return True
+    mode = W._windows_local_mode.set(True)
+    try:
+        with patch.object(L.Page, "__init__", page_init), patch.object(L.Page, "read", page_read), \
+                patch.object(L, "recognise", lambda images: [crops or ("", 0.)] * len(images)):
+            yield
+    finally:
+        W._windows_local_mode.reset(mode)
+
+
+def base(issuer="SAMSUNG", **more):
+    return dict(dict(issuer=issuer, rows=[], checks=[], errors=[], covered_pages=[], excluded_pages=[],
+                     unread_pages=[dict(page=1, reason="x")]), **more)
+
+
+class ReadingTests(unittest.TestCase):
+    def supplement(self, pages, result, **kw):
+        with tempfile.TemporaryDirectory() as tmp, engines(**kw):
+            doc = dict(pages=[dict(page=i, width=WIDTH, height=HEIGHT, tokens=t, image_path=picture(t, tmp, f"p{i}.png"))
+                              for i, t in enumerate(pages, 1)])
+            return A.supplement(doc, result)
+
+    def test_a_lost_page_is_read_with_year_total_and_row_proof(self):
+        out = self.supplement([samsung_page(total="109,470")], base())
+        self.assertEqual([r["merchant"] for r in out["rows"]], [r[2] for r in ROWS])
+        self.assertEqual([r["date"] for r in out["rows"]], [f"2026-10-{d}" for d in range(15, 20)])
+        self.assertEqual(out["rows"][0]["billed_principal"], 11940)
+        self.assertFalse(any(r["field_issues"] for r in out["rows"]))
+        self.assertEqual((out["covered_pages"], out["unread_pages"]), ([1], []))
+        self.assertEqual(len(out["physical_pages"][0]["row_ids"]), 5)
+        self.assertTrue(all(c["ok"] for c in out["checks"]) and out["checks"])
+
+    def test_a_continued_page_without_heading_shares_the_total(self):
+        out = self.supplement([samsung_page(), samsung_page([("10.20", "본인001", "가상꽃집", "1,000", "1,000")] * 4,
+                                                            total="113,470", shift=.012, heading=False, start=.05)], base())
+        self.assertEqual(len(out["rows"]), 9)
+        self.assertEqual(out["rows"][-1]["date"], "2026-10-20")
+        self.assertEqual([(c["expected"], c["actual"], c["ok"]) for c in out["checks"]], [(113470, 113470, True)])
+
+    def test_a_name_only_one_engine_reads_stays_flagged(self):
+        out = self.supplement([samsung_page()], base(), change={"가상약국": "가상악국"})
+        self.assertIn("merchant", out["rows"][1]["field_issues"])
+        self.assertNotIn("merchant", out["rows"][0]["field_issues"])
+
+    def test_an_amount_contradicted_by_windows_stays_flagged(self):
+        out = self.supplement([samsung_page()], base(), change={"19,900": "19,500"})
+        self.assertIn("billed_principal", out["rows"][2]["field_issues"])
+
+    def test_wrong_printed_total_is_reported(self):
+        out = self.supplement([samsung_page(total="99,999")], base())
+        self.assertFalse(out["checks"][0]["ok"])
+        self.assertTrue(any("불일치" in e for e in out["errors"]))
+
+    def test_existing_rows_are_filled_or_contradicted_and_missed_rows_added(self):
+        def old(k, **more):
+            d, _, name, a, b = ROWS[k]
+            return dict(dict(page=1, date="2026-" + d.replace(".", "-"), merchant=name, original_amount=int(a.replace(",", "")),
+                             billed_principal=int(b.replace(",", "")), fee=None, field_issues={},
+                             confirmed_blank_fields=["fee"], statement_scope="s"), **more)
+        rows = [old(0, merchant="가상상접"), old(1, merchant=None, field_issues={"merchant": ["x"]}),
+                old(2, original_amount=20300), old(4, fee=1, confirmed_blank_fields=[])]
+        out = self.supplement([samsung_page()], base(rows=rows, covered_pages=[1], unread_pages=[]))
+        self.assertEqual(len(out["rows"]), 5)
+        self.assertTrue(out["rows"][0]["field_issues"]["merchant"])
+        self.assertEqual((out["rows"][1]["merchant"], out["rows"][1]["field_issues"]), ("가상약국", {}))
+        self.assertTrue(out["rows"][2]["field_issues"]["original_amount"])
+        self.assertEqual((out["rows"][3]["merchant"], out["rows"][3]["statement_scope"]), ("가상마트", "s"))
+        self.assertIsNone(out["rows"][4]["fee"])
+
+    def test_nothing_changes_without_windows_mode(self):
+        result = base()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = samsung_page()
+            doc = dict(pages=[dict(page=1, width=WIDTH, height=HEIGHT, tokens=t, image_path=picture(t, tmp))])
+            self.assertEqual(A.supplement(doc, result)["rows"], [])
+
+
+class CorporateTests(unittest.TestCase):
+    def test_three_line_rows_card_subtotal_and_a_row_cut_by_the_page_end(self):
+        t = [token("이용대금명세서|신한카드법인", "l", .5, .04, .004), token("가맹점명/", "l", .42, .08)]
+
+        def add(y, text, edge, x):
+            t.append(token(text, edge, x, y))
+        bills = [("가상식당", "41,000원", "0원", "41,000원"), ("가상서점", "12,340원", "0원", "12,340원"),
+                 ("GASANG AIR", "20,050원", "50원", "20,000원"), ("가상주유소", "50,000원", "0원", "50,000원")]
+        for i, (name, gross, fee, net) in enumerate(bills):
+            y = .12 + i * .037
+            for dy, text, edge, x in ((-.0105, "1234-56**-****-7890", "l", .115), (-.0105, name, "l", .40), (-.0105, "00/00", "l", .687),
+                                      (-.0105, fee, "r", .898), (0, f"2026.05.{11 + i}.", "l", .233), (0, f"9000001{i}", "l", .315),
+                                      (0, "1112223334", "l", .413), (0, gross, "r", .6615), (.0105, "0원", "r", .74), (.0105, net, "r", .898)):
+                add(y + dy, text, edge, x)
+        y = .12 + 4 * .037
+        for text, edge, x in (("1234-56**-****-7890", "l", .115), ("2026.05.30.", "l", .233), ("90000019", "l", .315),
+                              ("가상약국", "l", .40), ("9,000원", "r", .6615), ("00/00", "l", .687), ("0원", "r", .898)):
+            add(y, text, edge, x)
+        add(y + .03, "카드소계", "l", .328)
+        add(y + .03, "5건/132,390원", "r", .90)
+        with tempfile.TemporaryDirectory() as tmp, engines():
+            doc = dict(pages=[dict(page=1, width=WIDTH, height=HEIGHT, tokens=t, image_path=picture(t, tmp))])
+            out = A.supplement(doc, base("SHINHAN"))
+        self.assertEqual([r["merchant"] for r in out["rows"]], [b[0] for b in bills] + ["가상약국"])
+        self.assertEqual((out["rows"][2]["original_amount"], out["rows"][2]["fee"], out["rows"][2]["billed_principal"]), (20050, 50, 20000))
+        self.assertEqual(out["rows"][4]["date"], "2026-05-30")
+        self.assertEqual([(c["expected"], c["actual"]) for c in out["checks"]], [(132390, 132390), (5, 5)])
+
+
+class RuleTests(unittest.TestCase):
+    def test_year_follows_the_window_and_the_installment_round(self):
+        w = date(2026, 12, 14), date(2027, 1, 13)
+        self.assertEqual(L.dated("1230", w), date(2026, 12, 30))
+        self.assertEqual(L.dated("0105", w), date(2027, 1, 5))
+        self.assertEqual(L.dated("1020", w, 3), date(2026, 10, 20))
+        self.assertIsNone(L.dated("0610", w))
+        self.assertIsNone(L.dated("0105", None))
+
+    def test_cash_advance_window_is_not_the_purchase_window(self):
+        def tok(text):
+            return [dict(t=text, s=1., x0=.05, x1=.9, x=.4, y=.1, y0=.097, y1=.103)]
+        both = "이용기간:[일시불/할부]2026.07.14~2026.08.13[단기카드대출(현금서비스)]2026.06.29~2026.07.28"
+        self.assertEqual(L.period(tok(both)), (date(2026, 7, 14), date(2026, 8, 13)))
+        self.assertIsNone(L.period(tok("단기카드대출(현금서비스)이용기간:2026.06.29~2026.07.28")))
+
+    def test_hyundai_closing_date_bounds_the_window(self):
+        def tok(text, y):
+            return dict(t=text, s=1., x0=.05, x1=.3, x=.2, y=y, y0=y, y1=y)
+        found = A.window_of([tok("결제일:2027년01월15일", .1), tok("작성기준일:01월04일", .12)], "HYUNDAI")
+        self.assertEqual(found[1], date(2027, 1, 4))
+        self.assertEqual(L.dated("1220", found), date(2026, 12, 20))
+
+    def test_a_near_twin_of_a_common_name_is_not_confirmed(self):
+        def row(name):
+            return dict(cells=dict(merchant=dict(value=name, ok=True)))
+        rows = [row("가상팡"), row("가상팡"), row("가상광"), row("가상점1호"), row("가상점2호"), row("가상점2호")]
+        A._confusable(rows)
+        self.assertEqual([r["cells"]["merchant"]["ok"] for r in rows], [True, True, False, True, True, True])
+
+    def test_look_alike_vowels_need_undisputed_reads(self):
+        def judge(reads, views):
+            page = SimpleNamespace(windows=lambda row, field, whole=False: views)
+            row = dict(cells=dict(merchant=dict(reads=[(t, t, .99) for t in reads], ok=False, score=0.)))
+            L._settle(page, row, "merchant")
+            return row["cells"]["merchant"]["ok"]
+        self.assertFalse(judge(["가상엔상점"], ["가상엔상점"]))
+        self.assertTrue(judge(["가상엔상점", "가상엔상점"], ["가상엔상점"]))
+        self.assertFalse(judge(["가상엔상점", "가상앤상점"], ["가상엔상점"]))
+        self.assertTrue(judge(["가상상점"], ["가상상점"]))
+
+    def test_a_date_one_digit_out_of_order_is_distrusted(self):
+        def row(md):
+            return dict(cells=dict(date=dict(value=md, ok=True), installment=dict(blank=True)))
+        rows = [row(v) for v in ("0812", "0812", "0613", "0813", "0401", "0814")]
+        A._misplaced(rows)
+        self.assertEqual([r["cells"]["date"]["ok"] for r in rows], [True, True, False, True, True, True])
+
+    def test_the_same_statement_scanned_twice_keeps_two_totals(self):
+        def page(number, amounts):
+            one = lambda v: dict(value=v, ok=True, blank=False)
+            rows = [dict(y=.1 + i * .02, cells=dict(date=one("0701"), merchant=one("가상상점"), original_amount=one(a), billed_principal=one(a)))
+                    for i, a in enumerate(amounts)]
+            rows.append(dict(y=.5, total=True, summary=True, text="총합계 3건", cells=dict(billed_principal=one(6000))))
+            return number, (types.SimpleNamespace(tokens=[]), [dict(rows=rows, fit=(0, "compact"))])
+        scopes = lambda *p: [[r["scope"] for r in v["rows"] if "scope" in r] for _, found in p for v in found[1]]
+        twice = [page(1, (1000, 2000, 3500)), page(2, (1000, 2000, 3500))]
+        A._groups(dict(twice), "HYUNDAI", "HYUNDAI")
+        self.assertNotEqual(*[s[0] for s in scopes(*twice)])
+        footers = [page(1, (1000,)), page(2, (2000, 3000))]
+        A._groups(dict(footers), "NH", "NH")
+        self.assertEqual(*[s[0] for s in scopes(*footers)])
+        tail = [dict(t="총 합계1 건", x0=.27, x1=.39, y=.1), dict(t="0", x0=.45, x1=.46, y=.1), dict(t="4,000", x0=.68, x1=.77, y=.1)]
+        first, last = page(1, (4000,)), page(3, (6000,))
+        first[1][1][0]["rows"].pop()
+        A._groups({1: first[1], 2: (types.SimpleNamespace(tokens=tail), []), 3: last[1]}, "HYUNDAI", "HYUNDAI")
+        self.assertEqual(first[1][1][0]["rows"][0]["control"]["sum"], 4000)
+        self.assertNotEqual(*[s[0] for s in scopes(first, last)])
+
+    def test_hyundai_count_skips_refunds_and_zero_lines(self):
+        row = lambda used, paid, fee=0: dict(original_amount=used, billed_principal=paid, fee=fee)
+        rows = [row(5000, 5000), row(5800, 0), row(-5800, 0), row(0, 0), row(0, 0, 2000),
+                dict(original_amount=None, billed_principal=None, fee=None, merchant="가상 포인트 사용")]
+        got = lambda scope: [c["actual"] for c in A._checks(rows, dict(sum=5000, count=3), "합계", scope)]
+        self.assertEqual(got("HYUNDAI:lane:1"), [None, 3])
+        self.assertEqual(got("NH:lane:1"), [None, 6])
+
+    def test_worn_fax_digits_need_the_printed_sum(self):
+        def rows():
+            def row(md, name, amount):
+                one = lambda v: dict(value=v, ok=True, blank=False)
+                return dict(worn=True, cells=dict(date=one(md), merchant=one(name), original_amount=one(amount), billed_principal=one(amount)))
+            return [row("0701", "가상상점", 2100), row("0716", "가상병원", 2580), row("0718", "서을상점", 3000), row("0720", "가상약국", 4000)]
+        loose, summed = rows(), rows()
+        A._wear(loose, False)
+        A._wear(summed, True)
+        state = lambda rs, f: [r["cells"][f]["ok"] for r in rs]
+        self.assertEqual(state(loose, "billed_principal"), [True, False, True, True])
+        self.assertEqual(state(summed, "billed_principal"), [True] * 4)
+        self.assertEqual(state(loose, "merchant"), [True, True, False, True])
+        self.assertEqual(state(loose, "date"), [True, False, False, True])
+
+    def test_installment_arithmetic_exposes_a_misread(self):
+        def row(total, paid, n=3, k=3, fee=0):
+            return dict(original_amount=total, billed_principal=paid, installment_months=n, installment_round=k, fee=fee)
+        rows = [row(300300, 100100), row(300600, 100100), row(100000, 33400, k=1), row(5000, 5000, None, None, 1)]
+        A.audit(rows)
+        self.assertEqual([sorted(r["field_issues"]) for r in rows],
+                         [[], ["billed_principal", "original_amount"], [], ["fee"]])
+
+    def test_numbers_and_installments(self):
+        self.assertEqual(L.normalise("gross", "9,500원"), 9500)
+        self.assertEqual(L.normalise("installment", "3/2"), "3/2")
+        self.assertEqual(L.normalise("card", "1234-56**_*****7890"), L.normalise("card", "1234-56*****7890"))
+        self.assertIsNone(L.normalise("installment", "2/3"))
+        self.assertIsNone(L.normalise("installment", ":"))
+        self.assertEqual(L.normalise("installment", "00/00"), "0/0")
+        self.assertIsNone(L.digits("13.40"))
+
+    def test_corporate_statement_is_shinhan(self):
+        words = ["이용대금명세서|신한카드법인", "당월거래내역", "입금회차/", "현지사용액"]
+        page = dict(page=1, width=1000, height=1000, tokens=[dict(text=t, score=1., box=[10, 10 + i * 20, 200, 25 + i * 20])
+                                                             for i, t in enumerate(words)])
+        self.assertEqual(dispatch.identify(dict(pages=[page]))[0], "SHINHAN")
+        self.assertTrue(A.corporate(dict(pages=[page])))
+
+
+if __name__ == "__main__":
+    unittest.main()

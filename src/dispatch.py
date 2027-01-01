@@ -13,7 +13,7 @@ BRANDS = {"NH":("NH농협카드","농협카드","NHCARD"),
           "KB":("KB국민카드","국민카드","KBCARD")}
 # Layout fingerprints: combinations of printed headings, not names/amounts of sample transactions.
 LAYOUTS = {"NH":[("청구예정액",2),("당월원금",2),("당월결제원금",2),("당월수수료",2),("이용기간",1),("당월청구금액",2),("당월결제금액",1),("청구원금",2),("할부회차",1),("이번달입금하실금액",3),("당월결제하실금액",3),("혜택금액혜택",2)],
-           "SHINHAN":[("이번달내실금액",4),("결제후잔액",2),("이용혜택",1),("캐쉬백포인트상세내역",4),("캐시백포인트상세내역",4),("이용혜택구분",2)],
+           "SHINHAN":[("이번달내실금액",4),("결제후잔액",2),("이용혜택",1),("캐쉬백포인트상세내역",4),("캐시백포인트상세내역",4),("이용혜택구분",2),("당월거래내역",4),("현지사용액",2),("입금회차",2)],
            "HYUNDAI":[("예상적립할인",5),("결제상세",3),("총결제금액",2),("적립할인율",4),("결제후잔액",1)],
            "SAMSUNG":[("할부가격",4),("결제후남은금액",4),("포인트명",2),("이용혜택",1),("15888700",3),("삼성카드이용시유의사항",4)],
            "KB":[("카드별이용금액",4),("카드이용미포함내역",4),("적립예정포인트리",4),("포인트리",2),("가맹점소재지",2)]}
@@ -95,6 +95,8 @@ def parse_document(doc:dict, issuer:str="auto")->dict:
         raise ValueError("서식 처리 결과를 확인할 수 없습니다.")
     if result.get("issuer")!=issuer:
         raise ValueError("선택한 카드사와 파서가 반환한 카드사가 다릅니다.")
+    from lane_attach import supplement
+    result=supplement(doc,result)
     result["schema"]=1
     result["source_page_count"]=len(doc["pages"])
     result.setdefault("warnings",[])
