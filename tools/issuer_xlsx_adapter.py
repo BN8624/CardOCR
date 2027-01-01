@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import io
 import json
+import re
 from pathlib import Path
 from issuer_evaluation_gate import key, valid_money
 
@@ -11,6 +12,47 @@ REVIEW = "검토필요_거래내역"
 HEADER = {"L1": "당월 결제원금", "M1": "당월 수수료", "N1": "당월 결제금액"}
 COLS = {"principal": "L", "fee": "M", "billed": "N"}
 ISSUER_LABELS = {"NH": "농협", "SHINHAN": "신한", "HYUNDAI": "현대", "SAMSUNG": "삼성"}
+
+
+
+def review_flags(sheet, last_row):
+    """Read the writer's issue list; an explicit flag overrides a populated cell."""
+    if sheet["B5"].value != "Excel 위치" or sheet["D5"].value != "미확정 항목":
+        raise ValueError("unsupported review issue header")
+    flagged = set()
+    cell_ref = re.compile(re.escape(REVIEW) + r"!([A-Z]{1,3})([1-9][0-9]*)")
+    row_ref = re.compile(re.escape(REVIEW) + r" ([1-9][0-9]*)행")
+    for cells in sheet.iter_rows(min_row=6, max_col=7, values_only=True):
+        # A user may have inserted blank rows. Keep scanning for transaction
+        # issues, but do not treat the later validation summary as issue links.
+        if all(v is None or v == "" for v in cells):
+            continue
+        kind, location = cells[0], cells[1]
+        if kind != "거래" and not (isinstance(location, str) and location.startswith(REVIEW)):
+            continue
+        if location is None:
+            if kind == "거래":
+                raise ValueError("transaction review issue lacks an Excel location")
+            continue  # document-level or unread-page issue, not a cell approval
+        if not isinstance(location, str):
+            raise ValueError("invalid review location")
+        match = cell_ref.fullmatch(location)
+        if match:
+            col, row = match.group(1), int(match.group(2))
+            if not 2 <= row <= last_row:
+                raise ValueError("review location outside transaction rows")
+            if col in COLS.values():
+                flagged.add((row, col))
+        else:
+            match = row_ref.fullmatch(location)
+            if not match:
+                raise ValueError("ambiguous review location")
+            row = int(match.group(1))
+            if not 2 <= row <= last_row:
+                raise ValueError("review row outside transaction rows")
+            # A row-only location cannot establish which amount is approved.
+            flagged.update((row, col) for col in COLS.values())
+    return flagged
 
 
 def extract(workbook_bytes, mapping):
@@ -44,6 +86,7 @@ def extract(workbook_bytes, mapping):
             physical.add(k)
         if set(source) != set(range(2, s.max_row + 1)):
             raise ValueError("mapping does not cover all Excel transaction rows")
+        flagged = review_flags(w["검토필요"], s.max_row) if sheet_name == REVIEW else set()
         result = []
         for n, cells in enumerate(s.iter_rows(min_row=2, max_col=21), 2):
             row = source[n]
@@ -57,6 +100,8 @@ def extract(workbook_bytes, mapping):
                     fields[name] = {"status": "review"}
                 elif cell.data_type != "n" or not valid_money(cell.value):
                     raise ValueError("unexpected non-integer/formula monetary cell")
+                elif (n, col) in flagged:
+                    fields[name] = {"status": "review"}
                 else:
                     fields[name] = {"status": "approved", "value": cell.value}
             result.append({k: row[k] for k in ("issuer", "document", "page", "physical_row")} | {"fields":fields})
