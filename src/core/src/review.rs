@@ -347,7 +347,8 @@ fn collect_row(
         }
         let user_date = r.date_source.as_deref() == Some("user");
         let user_month = r.period_source.as_deref() == Some("user");
-        if user_date && r.segment_start_page.is_some_and(|page| mixed_user_segments.contains(&page)) {
+        if (user_date || r.source_date.as_deref().is_some_and(partial_date))
+            && r.segment_start_page.is_some_and(|page| mixed_user_segments.contains(&page)) {
             add(map, adj, i, "date", "혼합 연도 구간의 일괄 이용연도 사용 금지");
         }
         if user_date || user_month {

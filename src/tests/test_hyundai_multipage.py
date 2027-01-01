@@ -157,6 +157,12 @@ class Multi(unittest.TestCase):
                     for i in (2,3,4):self.assertIsNone(x.get(f"C{i}",(None,))[0])
                     # Missing supplemental parser source_date must not bypass
                     # the core veto when expanded user dates still span sides.
+                    forged=copy.deepcopy(obj)
+                    # A false "printed" provenance cannot make the original
+                    # yearless source dates pass the Rust mixed-segment veto.
+                    for row in forged["rows"]:row["date_source"]="printed"
+                    rc,s,out=run_core(CORE,forged,d,"forged_"+str(index),review=True)
+                    self.assertEqual(rc,2);self.assertFalse(out.is_file())
                     for row in obj["rows"]:row.pop("source_date",None)
                     rc,s,out=run_core(CORE,obj,d,"no_source_"+str(index),review=True)
                     self.assertEqual(rc,2);self.assertFalse(out.is_file())
