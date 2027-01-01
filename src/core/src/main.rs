@@ -292,12 +292,11 @@ fn hyundai_mixed_user_segments(p: &Parsed) -> BTreeSet<u32> {
 fn hyundai_user_date_is_most_recent(r: &Row, c: &VerifiedSegment) -> bool {
     if !is_month(&c.statement_month) { return false; }
     let Some(actual) = r.date.as_deref().and_then(date_parts) else { return false; };
-    if let Some(source) = r.source_date.as_deref() {
-        if !partial_date(source) { return false; }
-        let normalized = source.trim().replace(['.', '/'], "-");
-        let Some((m, d)) = normalized.split_once('-') else { return false; };
-        if m.parse::<u8>().ok() != Some(actual.1) || d.parse::<u8>().ok() != Some(actual.2) { return false; }
-    }
+    let Some(source) = r.source_date.as_deref() else { return false; };
+    if !partial_date(source) { return false; }
+    let normalized = source.trim().replace(['.', '/'], "-");
+    let Some((m, d)) = normalized.split_once('-') else { return false; };
+    if m.parse::<u8>().ok() != Some(actual.1) || d.parse::<u8>().ok() != Some(actual.2) { return false; }
     let Ok(year) = c.statement_month[..4].parse::<u16>() else { return false; };
     let Ok(month) = c.statement_month[5..].parse::<u8>() else { return false; };
     // In the billing month's own month, date_parts checks the actual day
@@ -1755,6 +1754,8 @@ mod tests {
             transaction_year: 2025,
             attestation: true,
         });
+        assert!(!validate(&p).errors.is_empty(), "missing source MM/DD must block");
+        p.rows[0].source_date = Some("12-31".into());
         let r = validate(&p);
         assert!(r.errors.is_empty());
         assert_eq!(r.user_supplied_period_rows, 1);

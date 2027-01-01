@@ -225,6 +225,27 @@ class Multi(unittest.TestCase):
         result=parse({"pages":[p]})
         self.assertTrue(all(r["date"]=="2030-01-05" and r["date_source"]=="printed" for r in result["rows"]))
 
+    def test_core_requires_partial_source_date_for_user_year(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);obj=parse_document(rendered_doc(d),"HYUNDAI")
+            self.assertFalse(obj["errors"])
+            obj["verified_segments"]=[dict(start_page=1,statement_month="2032-02",transaction_year=2032,attestation=True)]
+            for row in obj["rows"]:
+                row.update(date="2032-01-05",source_date="01-05",date_source="user",segment_start_page=1,
+                           statement_month="2032-02",printed_statement_month=None,statement_month_basis="user_attested",period_source="user")
+            rc,summary,out=run_core(CORE,obj,d,"valid_evidence",review=True)
+            self.assertEqual(rc,0,summary);self.assertTrue(out.is_file())
+            for i,replacement in enumerate((None,"","01-06","2032-01-05")):
+                malformed=copy.deepcopy(obj)
+                if replacement is None:malformed["rows"][0].pop("source_date")
+                else:malformed["rows"][0]["source_date"]=replacement
+                rc,summary,out=run_core(CORE,malformed,d,"invalid_evidence"+str(i),review=True)
+                self.assertEqual(rc,2,summary);self.assertFalse(out.is_file())
+                self.assertTrue(summary["review_saved"])
+                x=cells(Path(summary["output"]))
+                self.assertIsNone(x.get("C2",(None,))[0])
+                self.assertIsNotNone(x.get("C3",(None,))[0])
+
     def test_core_independent_latest_occurrence(self):
         with tempfile.TemporaryDirectory() as td:
             d=Path(td);base=parse_document(rendered_doc(d),"HYUNDAI")
