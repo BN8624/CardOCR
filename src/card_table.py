@@ -83,7 +83,16 @@ class Table:
                 mat=cv.getRotationMatrix2D((self.w/2,self.h/2),theta,1.)
                 self.img=cv.warpAffine(self.img,mat,(self.w,self.h),flags=cv.INTER_LINEAR,borderValue=255)
                 for z in self.ts:
-                    xy=mat @ np.array([z['x']*self.w,z['y']*self.h,1]);z['y']=xy[1]/self.h;z['x']=xy[0]/self.w
+                    # Keep the full-page OCR box in the same coordinate
+                    # system as its rotated center and all crop apertures.
+                    # Transform all corners of the original axis-aligned
+                    # box; the enclosing bounds are conservative at edges.
+                    corners=np.array([[x*self.w,y*self.h,1] for x in (z['x0'],z['x1'])
+                                      for y in (z['y0'],z['y1'])])
+                    rotated=corners @ mat.T
+                    z['x0'],z['x1']=rotated[:,0].min()/self.w,rotated[:,0].max()/self.w
+                    z['y0'],z['y1']=rotated[:,1].min()/self.h,rotated[:,1].max()/self.h
+                    z['x'],z['y']=(z['x0']+z['x1'])/2,(z['y0']+z['y1'])/2
             _,self.ink=cv.threshold(self.img,0,255,cv.THRESH_BINARY_INV|cv.THRESH_OTSU)
     def centers(self,lo,hi,top,bottom,dy):
         if self.img is None:

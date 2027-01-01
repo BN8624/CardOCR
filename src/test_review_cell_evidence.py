@@ -1,8 +1,12 @@
 """Synthetic review semantics: uncertainty is not a value or an authoritative zero."""
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+import cv2
 from types import SimpleNamespace
 import numpy as np
-from card_table import start,raw_cell_blank,optional_evidence,collect_row_issues,verified_sum
+from card_table import start,raw_cell_blank,optional_evidence,collect_row_issues,verified_sum,Table,source_val,field,clean
 class ReviewEvidence(unittest.TestCase):
     def test_blank_vs_unreadable(self):
         r=start('SHINHAN','synthetic')
@@ -25,6 +29,33 @@ class ReviewEvidence(unittest.TestCase):
         self.assertEqual(set(collect_row_issues(r,0,'1쪽 1행',{'가맹점':'merchant','원금':'billed_principal','이용일':'date'})),{'merchant','billed_principal'})
     def test_present_candidate_still_unverified(self):
         self.assertIsNone(verified_sum([{'fee':10,'field_issues':{'fee':['저신뢰']}}],'fee'))
+    def test_deskew_bounds_move_with_pixels_and_token_centers(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"virtual.png"
+            # A fixed 1.09 degree page-wide rule estimate, independently test
+            # the deskew coordinate transformation rather than OCR inference.
+            rules=np.array([[[100,90,600,100]],[[100,130,600,140]],[[100,170,600,180]]],dtype=np.int32)
+            for coords,expected in [([452,90,515,110],"VirtualShop"),
+                                    ([394,90,460,110],"")]:
+                with self.subTest(bounds=coords):
+                    box=coords
+                    im=np.full((1400,1000),255,np.uint8)
+                    cv2.rectangle(im,(box[0]+2,box[1]+2),(box[2]-2,box[3]-2),0,-1)
+                    cv2.imwrite(str(path),im)
+                    p=dict(width=1000,height=1400,image_path=str(path),
+                           tokens=[dict(text="VirtualShop",score=.99,box=box)])
+                    with patch("cv2.HoughLinesP",return_value=rules):
+                        tab=Table(p)
+                    self.assertGreater(tab.deskew_angle,0)
+                    tok=tab.ts[0]
+                    text,score=source_val(tab.ts,tok["y"],.4,.5,.005)
+                    self.assertEqual(text,expected)
+                    # The independently read crop must agree. A missing source
+                    # reading cannot become a verified merchant.
+                    r=start("SHINHAN","synthetic")
+                    field(r,[text,score,"VirtualShop",.99],"merchant",clean,True)
+                    self.assertEqual(bool(r["errors"]),not bool(expected))
+
     def test_raw_blank_rejects_ocr_presence(self):
         tab=SimpleNamespace(img=np.full((1000,1000),255,dtype=np.uint8),h=1000,w=1000,ts=[],deskew_angle=0)
         self.assertFalse(raw_cell_blank(tab,.1,(.1,.2),['0',.9,'',-1.],.01))
