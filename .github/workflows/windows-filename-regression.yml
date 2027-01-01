@@ -1,0 +1,42 @@
+name: windows-filename-regression
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: windows-filename-regression-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  windows-filename-regression:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Rust locked build for synthetic CLI
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --locked --manifest-path src/core/Cargo.toml
+      - name: Rust locked regression gate
+        run: python tools/run_rust_tests.py
+      - name: Headless Windows filename and publication tests (no OCR or desktop)
+        working-directory: src
+        env:
+          CARD_OCR_TEST_CORE: ${{ github.workspace }}\src\core\target\debug\cardocr-core.exe
+        run: >-
+          python -S -B -m unittest -v
+          test_drop_app.DropTests.test_real_core_full_output_and_review_no_clobber
+          test_drop_app.DropTests.test_long_unicode_source_name_normal_review_repeat
+          test_drop_app.DropTests.test_separate_output_folder_and_review_name_reservation
+          test_drop_app.DropTests.test_unexpected_result_path_or_status_never_published
+          test_drop_app.DropTests.test_failed_or_interrupted_cli_never_publishes_staged_workbook
+          test_drop_app.DropTests.test_atomic_collision_race_never_replaces
+          test_drop_app.DropTests.test_bad_paths_no_cli
