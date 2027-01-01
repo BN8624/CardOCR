@@ -111,6 +111,33 @@ class ReviewEvidence(unittest.TestCase):
         self.assertFalse(raw_cell_blank(tab,.1,(0.,.04),["",0,"",-1],.01))
         self.assertFalse(raw_blank(tab,.1,(0.,.04),.01))
 
+    def test_original_outside_tokens_cannot_gain_validity_after_rotation(self):
+        from shinhan_parser import raw_blank
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"sourceclip.png"
+            for sign,box,lo,hi in [(1,[-4,1100,26,1120],.01,.07),
+                                   (-1,[974,1100,1004,1120],.93,.99)]:
+                with self.subTest(sign=sign):
+                    im=np.full((1400,1000),255,np.uint8)
+                    for x in range(max(0,box[0]),min(1000,box[2])-3,6):
+                        cv2.rectangle(im,(x,1102),(x+3,1118),0,-1)
+                    cv2.imwrite(str(path),im)
+                    p=dict(width=1000,height=1400,image_path=str(path),
+                           tokens=[dict(text="1200",score=.99,box=box)])
+                    rules=np.array([[[100,90,600,90+sign*10]],[[100,130,600,130+sign*10]],[[100,170,600,170+sign*10]]],dtype=np.int32)
+                    with patch("cv2.HoughLinesP",return_value=rules):tab=Table(p)
+                    z=tab.ts[0];y=z["y"]
+                    self.assertGreaterEqual(z["x0"],0);self.assertLessEqual(z["x1"],1)
+                    with patch("ocr_worker.make_engine",return_value=object()),patch(
+                            "ocr_worker.recognize_crops",side_effect=lambda _,xs:[("1200",.99)]*len(xs)) as rec:
+                        c=tab.cells([y],{"money":(lo,hi)},.01)[0]["money"]
+                    self.assertFalse(c[0]);self.assertFalse(c[2]);self.assertEqual(rec.call_count,0)
+                    r=start("SHINHAN","synthetic");self.assertIsNone(field(r,c,"money",required=True));self.assertTrue(r["errors"])
+                    # Even with a white aperture, a clipped source box must
+                    # not disappear as counterevidence of a purported blank.
+                    with patch("shinhan_parser._unaltered_roi",return_value=np.full((20,60),255,np.uint8)):
+                        self.assertFalse(raw_blank(tab,y,(lo,hi),.01))
+
     def test_raw_blank_rejects_ocr_presence(self):
         tab=SimpleNamespace(img=np.full((1000,1000),255,dtype=np.uint8),h=1000,w=1000,ts=[],deskew_angle=0)
         self.assertFalse(raw_cell_blank(tab,.1,(.1,.2),['0',.9,'',-1.],.01))

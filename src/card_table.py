@@ -44,7 +44,9 @@ def check(r,n,e,a,metric=None,page=None):
 def page_tokens(p):
     w,h=p['width'],p['height']
     return [dict(t=clean(z['text']),s=float(z.get('score',0)),x=(z['box'][0]+z['box'][2])/2/w,y=(z['box'][1]+z['box'][3])/2/h,
-                 x0=z['box'][0]/w,x1=z['box'][2]/w,y0=z['box'][1]/h,y1=z['box'][3]/h) for z in p['tokens']]
+                 x0=z['box'][0]/w,x1=z['box'][2]/w,y0=z['box'][1]/h,y1=z['box'][3]/h,
+                 source_box_on_canvas=(0<=z['box'][0]<=z['box'][2]<=w and 0<=z['box'][1]<=z['box'][3]<=h))
+            for z in p['tokens']]
 
 def tjoin(ts):
     return ' '.join(z['t'] for z in sorted(ts,key=lambda z:(round(z['y']/.011),z['x'])))
@@ -53,7 +55,10 @@ def nearby(ts,y,dy):
     return sorted((z for z in ts if abs(z['y']-y)<dy), key=lambda z:z['x'])
 
 def token_on_canvas(z):
-    return 0<=z['x0']<=z['x1']<=1 and 0<=z['y0']<=z['y1']<=1
+    # A source box outside the original image remains incomplete even
+    # when rotation happens to move its bounding rectangle into view.
+    return (z.get('source_box_on_canvas',True) and
+            0<=z['x0']<=z['x1']<=1 and 0<=z['y0']<=z['y1']<=1)
 
 
 def clipped_token_overlap(ts,y,lo,hi,dy):
