@@ -303,14 +303,25 @@ class DropTests(unittest.TestCase):
                 self.assertTrue(ui.running)
                 ui.choose()
                 chooser.assert_called_once()
-                native_drop(ui,[second])
-                native_drop(ui,[second, self.pdf],zone=False)
+                if sys.platform=="win32":
+                    import win_file_drop
+                    with patch.object(win_file_drop,"Finish",wraps=win_file_drop.Finish) as finish:
+                        native_drop(ui,[second])
+                        native_drop(ui,[second, self.pdf],zone=False)
+                        self.assertEqual(finish.call_count,2)
+                else:
+                    native_drop(ui,[second])
+                    native_drop(ui,[second, self.pdf],zone=False)
+                pump(root,lambda:ui.BUSY_DROP_NOTICE in ui.status.get())
+                self.assertEqual(ui.status.get().count(ui.BUSY_DROP_NOTICE),1)
+                self.assertFalse(ui.drop_pending)
                 self.assertFalse(ui.submit((second,)))
                 self.assertEqual(len(calls),1)
                 release.set()
                 pump(root,lambda:not ui.running)
                 self.assertEqual(len(calls),1)
                 first_output=ui.last
+                self.assertIn(ui.BUSY_DROP_NOTICE,ui.status.get())
                 assert_schema(self,first_output)
                 self.assertEqual(str(ui.open_button["state"]),"normal")
                 # Invalid/multi drop: no conversion and no stale queued actions.
@@ -329,6 +340,7 @@ class DropTests(unittest.TestCase):
                 self.assertEqual(calls[0][4:],calls[1][4:])
                 self.assertTrue(ui.last.name.endswith("_검토필요.xlsx"))
                 self.assertIn("검토필요",ui.status.get())
+                self.assertNotIn(ui.BUSY_DROP_NOTICE,ui.status.get())
                 assert_schema(self,ui.last,True)
                 self.assertTrue(first_output.is_file())
                 self.assertEqual(second.read_bytes(),second_original)
@@ -343,6 +355,22 @@ class DropTests(unittest.TestCase):
             # thread before another synthetic worker is started.
             del ui, root
             gc.collect()
+
+    def test_initial_message_matches_local_or_strict_mode(self):
+        for strict in (False,True):
+            root=tk.Tk()
+            root.withdraw()
+            ui=app.DropApp(root,strict_trial=strict)
+            try:
+                if strict and sys.platform=="win32":
+                    self.assertIn("동봉 가상 PDF",ui.status.get())
+                else:
+                    self.assertIn("로컬 PDF",ui.status.get())
+                    self.assertNotIn("동봉 가상 PDF",ui.status.get())
+            finally:
+                ui.close()
+                del ui,root
+                gc.collect()
 
     def test_worker_failure_is_not_success(self):
         root = tk.Tk()
