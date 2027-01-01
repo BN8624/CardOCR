@@ -6,6 +6,7 @@ that the supplied source evidence was independently extracted or correct.
 No workbook is changed. Output requires independent human review.
 """
 from collections import Counter
+from datetime import date
 import re
 import unicodedata
 
@@ -19,6 +20,8 @@ def _key(v):
     if not isinstance(doc,str) or not re.fullmatch('[0-9a-f]{64}',doc):return None
     if type(page) is not int or page<1:return None
     if not isinstance(day,str) or not re.fullmatch(r'\d{2}-\d{2}',day):return None
+    try: date(2000,int(day[:2]),int(day[3:]))  # permit leap day
+    except ValueError:return None
     if not isinstance(merchant,str):return None
     merchant=''.join(unicodedata.normalize('NFKC',merchant).split()).casefold()
     if not merchant:return None
@@ -26,13 +29,19 @@ def _key(v):
 
 def candidate_links(rows, witnesses):
     """Return unverified candidates; input coordinates are ORIGINAL pixels."""
+    def frame(w):
+        # Frame metadata and position remain evidence of a possible collision
+        # even if a witness has incomplete labels or lane anchors.
+        doc,page=w.get('document'),w.get('page')
+        height,image_sha,y=w.get('height'),w.get('image_sha256'),w.get('center_y')
+        if not isinstance(doc,str) or not re.fullmatch('[0-9a-f]{64}',doc):return None
+        if type(page) is not int or page<1:return None
+        if type(height) is not int or height<=0 or type(y) is not int or not 0<=y<height:return None
+        if not isinstance(image_sha,str) or not re.fullmatch('[0-9a-f]{64}',image_sha):return None
+        return (doc,page,image_sha,height,y)
     def valid(w):
-        if _key(w) is None:return False
-        height=w.get('height')
-        image_sha=w.get('image_sha256')
-        y=w.get('center_y')
-        if type(height) is not int or height<=0 or type(y) is not int or not 0<=y<height:return False
-        if not isinstance(image_sha,str) or not re.fullmatch('[0-9a-f]{64}',image_sha):return False
+        if _key(w) is None or frame(w) is None:return False
+        height,y=w['height'],w['center_y']
         anchors=w.get('lane_centers')
         if not isinstance(anchors,dict) or set(anchors)!=set(LANES):return False
         for vals in anchors.values():
@@ -48,16 +57,18 @@ def candidate_links(rows, witnesses):
     def coord(w):
         return (w.get('document'),w.get('page'),w.get('image_sha256'),w.get('center_y'))
     ids=Counter(coord(w) for w in witnesses if valid(w))
-    page_images={}
+    page_frames={}
     for w in witnesses:
-        if valid(w):page_images.setdefault(coord(w)[:2],set()).add(w['image_sha256'])
+        f=frame(w)
+        if f is not None:page_frames.setdefault(f[:2],set()).add(f[2:4])
     candidates={}
     for w in witnesses:
         k=_key(w)
         if k is None or not valid(w) or rk[k]!=1 or wk[k]!=1 or ids[coord(w)]!=1:continue
-        if len(page_images[coord(w)[:2]])!=1:continue
+        if len(page_frames.get(coord(w)[:2],()))!=1:continue
         # Nearby source centers even with different labels are ambiguous.
-        if any(other is not w and valid(other) and coord(other)[:3]==coord(w)[:3]
+        if any(other is not w and frame(other) is not None
+               and frame(other)[:4]==frame(w)[:4]
                and abs(other['center_y']-w['center_y'])<=.0065*w['height'] for other in witnesses):continue
         candidates[k]=w
     links=[]

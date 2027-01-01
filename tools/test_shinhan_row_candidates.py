@@ -36,6 +36,16 @@ class Candidates(unittest.TestCase):
     def test_conflicting_image(self):
         v=dict(self.w[1],image_sha256='c'*64)
         self.assertFalse(candidate_links([self.a,self.b],[self.w[0],v])['links'])
+    def test_invalid_adjacent_witness_still_blocks(self):
+        other=witness(row('05-03'),102);other['lane_centers']={}
+        self.assertFalse(candidate_links([self.a],[self.w[0],other])['links'])
+    def test_inconsistent_height_blocks_page(self):
+        other=witness(self.b,200);other['height']=1001
+        self.assertFalse(candidate_links([self.a,self.b],[self.w[0],other])['links'])
+    def test_calendar_day(self):
+        invalid=row('99-99'); leap=row('02-29')
+        self.assertFalse(candidate_links([invalid],[witness(invalid,100)])['links'])
+        self.assertEqual(len(candidate_links([leap],[witness(leap,100)])['links']),1)
     def test_orphan(self):
         v=copy.deepcopy(self.w[0]);v['orphan_centers']=[103]
         self.assertFalse(candidate_links([self.a],[v])['links'])
