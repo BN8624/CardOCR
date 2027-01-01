@@ -63,7 +63,7 @@ def parse(doc):
             loc=f'{label} {ix}행';row_error_start=len(r['errors'])
             dt=field(r,c['date'],loc+' 이용일',lambda s:_rangedate(s,rg),True)
             merchant=name_field(r,c['merchant'],loc+' 가맹점')
-            orig=field(r,c['orig'],loc+' 이용금액',required=True);pay=field(r,c['pay'],loc+' 이번달 결제금액',required=True)
+            orig=field(r,c['orig'],loc+' 이용금액',won_amount,required=True);pay=field(r,c['pay'],loc+' 이번달 결제금액',won_amount,required=True)
             card=field(r,c['card'],loc+' 카드별칭',tight)
             if card and not re.fullmatch(r'[가-힣A-Za-z]+[0-9*]{1,4}',card):
                 error(r,loc+' 카드별칭 형식 미확인');card=None
@@ -93,7 +93,7 @@ def parse(doc):
         mc=re.search(r'합계([\d,]+)건',count_text)
         check(r,label+' 이용건수',amount(mc[1]) if mc else None,len(rows),'rows',pn)
         for key,col,nam in [('original_amount','orig','이용금액'),('billed_amount','pay','이번달 결제금액')]:
-            ex=field(r,xs[-1][col],label+' 합계 '+nam,required=True)
+            ex=field(r,xs[-1][col],label+' 합계 '+nam,won_amount,required=True)
             check(r,label+' '+nam,ex,verified_sum(rows,key,strict=tab.img is not None),key,pn)
         # Independently establish row IDs from source pixels in each lane.
         # Token-only diagnostic parses retain existing behavior; they never
@@ -128,7 +128,7 @@ def parse(doc):
                 for j,ce in enumerate(acell[:-1],1):
                     pre=f'{label} 별도조정 {j}행';row_error_start=len(r['errors'])
                     d=field(r,ce['date'],pre+' 이용일',adt,True); pd=field(r,ce['processed'],pre+' 처리일',adt,True)
-                    oa=field(r,ce['orig'],pre+' 이용금액',required=True); pa=field(r,ce['adj'],pre+' 처리금액',required=True)
+                    oa=field(r,ce['orig'],pre+' 이용금액',won_amount,required=True); pa=field(r,ce['adj'],pre+' 처리금액',won_amount,required=True)
                     card=field(r,ce['card'],pre+' 카드별칭',tight)
                     if card and not re.fullmatch(r'[가-힣A-Za-z]+[0-9*]{1,4}',card):
                         error(r,pre+' 카드별칭 형식 미확인');card=None
@@ -143,7 +143,7 @@ def parse(doc):
                 anum=re.search(r'합계([\d,]+)건',atxt)
                 check(r,label+' 별도조정 건수',amount(anum[1]) if anum else None,len(adjrows),'adjustment_rows',pn)
                 for key,col in [('original_amount','orig'),('process_amount','adj')]:
-                    ex=field(r,acell[-1][col],label+' 별도조정 합계',required=True)
+                    ex=field(r,acell[-1][col],label+' 별도조정 합계',won_amount,required=True)
                     check(r,label+' 별도조정 '+('이용금액' if col=='orig' else '처리금액'),ex,verified_sum(adjrows,key,strict=tab.img is not None),'adjustment_'+key,pn)
                 r.setdefault('adjustments',[]).extend(adjrows)
                 if tab.img is not None:
