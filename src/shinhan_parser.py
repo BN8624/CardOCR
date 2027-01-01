@@ -343,6 +343,68 @@ def _pair_matches(cell,norm):
     return a is not None and a!='' and a==b
 
 
+def _recover_joined_merchant(tab,y,cols,row,neighbors,dy=.0065):
+    """Restore only the merchant part of one complete card/merchant page token.
+
+    The card crop independently constrains the prefix; the merchant crop
+    independently confirms the entire suffix. Never alter the card evidence.
+    """
+    import math
+    def confident(score):
+        return type(score) in (int,float) and math.isfinite(score) and .73<=score<=1
+    if getattr(tab,'img',None) is None:return None
+    merchant,card=row['merchant'],row['card']
+    if merchant[0] or not merchant[2] or not confident(merchant[3]):return None
+    alias=tight(card[2])
+    alias_pattern=r'(?:본인|가족|법인)[0-9*]{1,5}'
+    if not re.fullmatch(alias_pattern,alias) or not confident(card[3]):return None
+    if card[0] and not _pair_matches(card,tight):return None
+    target=tight(merchant[2])
+    if not target or re.match(r'[0-9*]',target):return None
+    clo,chi=cols['card'];mlo,mhi=cols['merchant']
+    if not (0<=clo<chi<=mlo<mhi<=1 and 0<=y-dy<y+dy<=1):return None
+    # A crop may extend into the margins of a neighboring row. Bind
+    # the complete page box by its center to the independent row positions,
+    # then reject any ambiguity in actual box/row ownership.
+    positions=sorted(set(neighbors))
+    if y not in positions:return None
+    if any(other!=y and abs(other-y)<=dy for other in positions):return None
+    tokens=[z for z in tab.ts if z['x0']<mhi and z['x1']>clo
+            and z['y0']<y+dy and z['y1']>y-dy]
+    def owner(z):
+        distances=sorted((abs(z['y']-v),v) for v in positions)
+        if len(distances)>1 and distances[0][0]>=distances[1][0]:return None
+        return distances[0][1]
+    if any(not token_on_canvas(z) or owner(z) is None for z in tokens):return None
+    owned=[z for z in tokens if owner(z)==y and abs(z['y']-y)<dy]
+    if len(owned)!=1:return None
+    z=owned[0]
+    if not confident(z['s']):return None
+    if not (clo<=z['x0']<chi and mlo<z['x1']<=mhi and
+            z['y0']<=y<=z['y1'] and
+            abs(z['y']-(z['y0']+z['y1'])/2)<1e-9):return None
+    if any(v!=y and z['y0']<=v<=z['y1'] for v in positions):return None
+    # Do not ignore a second box touching this physical row, or
+    # overlapping the actual joined box, even if its center is elsewhere.
+    for other in tokens:
+        if other is z:continue
+        if other['y0']<=y<=other['y1']:return None
+        if (other['x0']<z['x1'] and other['x1']>z['x0'] and
+                other['y0']<z['y1'] and other['y1']>z['y0']):return None
+    # Preserve the page reading's suffix, with only existing whitespace
+    # normalization in the comparison. The alias may omit one ASCII
+    # digit or mask glyph, but cannot substitute a role or digit.
+    token=clean(z['t'])
+    match=re.fullmatch(r'((?:본인|가족|법인)(?:\s*[0-9*]){1,5})\s*([^0-9*\s].*)',token)
+    if not match:return None
+    prefix,suffix=tight(match[1]),clean(match[2])
+    if not re.fullmatch(alias_pattern,prefix) or tight(suffix)!=target:return None
+    allowed={alias}
+    allowed.update(alias[:i]+alias[i+1:] for i in range(2,len(alias)))
+    if prefix not in allowed:return None
+    return [suffix,z['s'],merchant[2],merchant[3]]
+
+
 def _faint_ink(tab):
     # The global Otsu mask can miss light-grey printed subtotal headings or
     # an actual zero in the principal lane. Add a second conservative mask,
@@ -701,6 +763,13 @@ def parse(doc):
         cells=_recover_faint_missing(tab,row_positions,cols,tab.cells(row_positions,cols,.0065))
         page_rows=[]
         for ix,(y,c) in enumerate(zip(ys,cells),1):
+            # This exception is only for independently located dated
+            # purchases, not a subtotal, retained fee or undated row.
+            if (linked[ix-1] is not None and _pair_matches(c['date'],short_date)
+                    and y not in getattr(tab,'_sh_retained_fee_rows',{})
+                    and y not in getattr(tab,'_sh_undated_purchase_rows',set())):
+                recovered=_recover_joined_merchant(tab,y,cols,c,sorted(set(row_positions)|set(subtotals)))
+                if recovered is not None:c['merchant']=recovered
             loc=f'{label} {ix}행';row_error_start=len(r['errors']);merchant_errors=len(r['errors']);merchant=name_field(r,c['merchant'],loc+' 가맹점')
             merchant_confident=len(r['errors'])==merchant_errors
             retained_label=getattr(tab,'_sh_retained_fee_rows',{}).get(y)
