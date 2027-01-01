@@ -6,16 +6,19 @@ from issuer_xlsx_adapter import extract, NORMAL, REVIEW
 from issuer_evaluation_gate import evaluate
 
 class AdapterTests(unittest.TestCase):
-    def fixture(self, sheet=NORMAL, extra=None, monetary=1000, review_locations=()):
+    def fixture(self, sheet=NORMAL, extra=None, monetary=1000, review_locations=(), review_kind="거래", summary=True):
         w=Workbook(); s=w.active; s.title=sheet
         if sheet==REVIEW:
             review=w.create_sheet("검토필요")
             review["B5"]="Excel 위치"; review["D5"]="미확정 항목"
             for i, location in enumerate(review_locations, 6):
                 if location == "": continue
-                review.cell(i,1,"거래")
+                review.cell(i,1,review_kind)
                 if location is not None: review.cell(i,2,location)
                 review.cell(i,4,"당월 결제원금")
+            if summary:
+                review.cell(8+len(review_locations),1,"원문 검산 항목")
+                review.cell(8+len(review_locations),2,"인쇄값 판독 후보")
         if extra: w.create_sheet(extra)
         s["A1"]="카드사"; s["L1"]="당월 결제원금"; s["M1"]="당월 수수료"; s["N1"]="당월 결제금액"
         s["A2"]="농협"; s["L2"]=monetary; s["M2"]=0
@@ -44,9 +47,15 @@ class AdapterTests(unittest.TestCase):
     def test_row_only_review_and_bad_locations_fail_closed(self):
         b,m=self.fixture(REVIEW,review_locations=(REVIEW+" 2행",))
         self.assertTrue(all(f["status"]=="review" for f in extract(b,m)[0]["fields"].values()))
-        for location in (None, REVIEW+"!L9", REVIEW+"!L0", "other!L2"):
+        for location in (None, REVIEW+"!L9", REVIEW+"!L0", REVIEW+"!ZZZ2", REVIEW+"!V2", "L2", "other!L2"):
             b,m=self.fixture(REVIEW,review_locations=(location,))
             with self.subTest(location=location), self.assertRaises(ValueError):
+                extract(b,m)
+
+    def test_unknown_kind_and_missing_boundary_rejected(self):
+        for kind, summary in (("거래 ", True), ("unknown", True), ("거래", False)):
+            b,m=self.fixture(REVIEW,review_locations=("L2",),review_kind=kind,summary=summary)
+            with self.subTest(kind=kind,summary=summary), self.assertRaises(ValueError):
                 extract(b,m)
 
     def test_review_after_empty_line_is_not_ignored(self):

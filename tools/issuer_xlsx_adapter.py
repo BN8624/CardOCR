@@ -20,22 +20,34 @@ def review_flags(sheet, last_row):
     if sheet["B5"].value != "Excel 위치" or sheet["D5"].value != "미확정 항목":
         raise ValueError("unsupported review issue header")
     flagged = set()
-    cell_ref = re.compile(re.escape(REVIEW) + r"!([A-Z]{1,3})([1-9][0-9]*)")
+    # The writer's transaction columns are A:U. Unknown locations are not
+    # ignorable, even when they do not happen to name a monetary column.
+    cell_ref = re.compile(re.escape(REVIEW) + r"!([A-U])([1-9][0-9]*)")
     row_ref = re.compile(re.escape(REVIEW) + r" ([1-9][0-9]*)행")
+    summary_seen = False
     for cells in sheet.iter_rows(min_row=6, max_col=7, values_only=True):
-        # A user may have inserted blank rows. Keep scanning for transaction
-        # issues, but do not treat the later validation summary as issue links.
         if all(v is None or v == "" for v in cells):
-            continue
+            continue  # tolerate inserted blank lines without losing later flags
         kind, location = cells[0], cells[1]
-        if kind != "거래" and not (isinstance(location, str) and location.startswith(REVIEW)):
+        if (kind, location) == ("원문 검산 항목", "인쇄값 판독 후보"):
+            if summary_seen:
+                raise ValueError("duplicate review summary header")
+            summary_seen = True
             continue
-        if location is None:
-            if kind == "거래":
-                raise ValueError("transaction review issue lacks an Excel location")
-            continue  # document-level or unread-page issue, not a cell approval
+        if summary_seen:
+            if kind in ("거래", "별도조정", "문서 검토") or (
+                isinstance(location, str) and location.startswith(REVIEW)
+            ):
+                raise ValueError("review issue after summary header")
+            continue  # validation summary, not an issue
+        if kind == "문서 검토":
+            if location is not None:
+                raise ValueError("document review unexpectedly references a cell")
+            continue
+        if kind != "거래":
+            raise ValueError("unknown review issue kind")
         if not isinstance(location, str):
-            raise ValueError("invalid review location")
+            raise ValueError("transaction review issue lacks a valid Excel location")
         match = cell_ref.fullmatch(location)
         if match:
             col, row = match.group(1), int(match.group(2))
@@ -52,6 +64,8 @@ def review_flags(sheet, last_row):
                 raise ValueError("review row outside transaction rows")
             # A row-only location cannot establish which amount is approved.
             flagged.update((row, col) for col in COLS.values())
+    if not summary_seen:
+        raise ValueError("review issue section has no recognized summary boundary")
     return flagged
 
 
