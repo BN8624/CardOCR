@@ -61,8 +61,10 @@ class AttachTests(unittest.TestCase):
                     patch("hyundai_compact_money.row_window", return_value=(490, 510)), \
                     patch("hyundai_compact_money.lanes", return_value={"merchant": (.15, .65)}), \
                     patch("hyundai_compact_money._read_crops", return_value=[("가상상정", .9)]):
-                M.attach({"_source_pdf_bytes": b"x"}, dict(page=1, image_path=str(Path(tmp) / "p.png")),
-                         {"merchant": dict(y=.1)}, [row], {})
+                header = {"merchant": dict(y=.1)}
+                found = M.windows_rows({"_source_pdf_bytes": b"x"},
+                                       dict(page=1, image_path=str(Path(tmp) / "p.png")), header, [row])
+                M.attach(header, [row], {}, found)
         finally:
             _windows_local_mode.reset(token)
         return row

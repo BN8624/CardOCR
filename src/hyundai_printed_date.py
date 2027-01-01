@@ -1,11 +1,30 @@
 """Review-only Hyundai compact MM/DD evidence from the original PDF pixels.
 
-A second, full-lane source crop must agree with the uniquely bound printed
-OCR token. Agreement is not proof of a year and never approves a date.
+A second source read must agree with the uniquely bound printed OCR token: a
+confident full-lane crop, or the separate Windows OCR. The crop score covers
+the card name printed after the date, so a low score alone is not a date
+conflict. Any read of another month/day vetoes. Agreement is not proof of a
+year and never approves a date.
 """
 from __future__ import annotations
+import re
 
-def attach(doc, pg, header, rows, reader):
+
+def windows_monthdays(views, lane):
+    """Month/day values that Windows OCR read at the start of the date lane."""
+    from hyundai_compact import _printed_mmdd_candidate
+    from hyundai_merchant import compact, lane_text
+    values = set()
+    for strip, words in views.values():
+        text = compact(lane_text(words, lane[0] * strip.shape[1], lane[1] * strip.shape[1]))
+        found = re.match(r"[0-9]{2}[./-][0-9]{2}(?![0-9])", text)
+        value = _printed_mmdd_candidate(found[0]) if found else None
+        if value:
+            values.add(value.replace(".", "/").replace("-", "/"))
+    return values
+
+
+def attach(doc, pg, header, rows, reader, windows=None):
     from hyundai_compact import _printed_mmdd_candidate
     from hyundai_compact_money import lanes, row_window, _read_crops
     from card_table import page_tokens
@@ -86,9 +105,18 @@ def attach(doc, pg, header, rows, reader):
         crops.append(cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR))
         pending.append((i, candidate))
     for (i, candidate), (raw, score) in zip(pending, _read_crops(crops, reader)):
+        # The card name after the date may be cut by the lane edge; only the
+        # leading month/day matters for a conflict.
+        lead = re.match(r"\s*([0-9]{2})[./-]([0-9]{2})(?![0-9])", raw)
+        if lead and f"{lead[1]}/{lead[2]}" != candidate:
+            continue
+        seen = windows_monthdays((windows or {}).get(i, {}), lane)
+        if seen - {candidate}:
+            continue
         other = _printed_mmdd_candidate(raw)
-        if (other and other.replace(".", "/").replace("-", "/") == candidate
-                and .90 <= score <= 1):
+        crop_agrees = (other and other.replace(".", "/").replace("-", "/") == candidate
+                       and .90 <= score <= 1)
+        if crop_agrees or seen:
             rows[i]["printed_month_day"] = candidate
             rows[i]["field_issues"]["date"].append(
                 "원문 월일 대조 후보만 표시: 연도 미확정, 검토 필요"

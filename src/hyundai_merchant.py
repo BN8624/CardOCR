@@ -105,59 +105,73 @@ def _render(source, page):
             pdf_page.close()
 
 
-def attach(doc, pg, header, rows, reader):
+def windows_rows(doc, pg, header, rows):
+    """Read each physical row once with Windows OCR for every optional check.
+
+    Returns {row index: {dpi: (strip, words)}}, or {} when unavailable.
+    """
     from statistics import median
     from card_table import page_tokens
-    from hyundai_compact_money import _DIAGNOSTIC, _read_crops, lanes, row_window, summary_rows
+    from hyundai_compact_money import lanes, row_window, summary_rows
     from ocr_worker import _windows_local_mode
     if sys.platform != "win32" or not _windows_local_mode.get():
-        return
+        return {}
     page, cols = pg.get("page"), lanes(header)
     source = doc.get("_source_pdf_bytes") or doc.get("_source_pdf")
     if not source or not cols or not pg.get("image_path"):
-        return
+        return {}
     ids = [r.get("physical_row_id") for r in rows]
     if (any(not isinstance(v, str) or not v.startswith(f"{page}:compact:") for v in ids)
             or len(set(ids)) != len(ids)):
-        return
+        return {}
     images = _render(source, page)
     if images is None:
-        return
-    import cv2
+        return {}
     ys = [r["source_y"] for r in rows]
     marks = summary_rows(page_tokens(pg), cols, median(z["y"] for z in header.values()), 1)
-    lo, hi = cols["merchant"]
-    strips, crops, pending = {}, [], []
-    for i, row in enumerate(rows):
-        if row["field_issues"].get("merchant") != [_DIAGNOSTIC]:
-            continue
+    strips = {}
+    for i, y in enumerate(ys):
         cut = {}
         for dpi, im in images.items():
-            bounds = row_window(ys[i], ys + marks, im.shape[0])
-            if bounds:
-                cut[dpi] = im[bounds[0]:bounds[1]]
-        if len(cut) != len(images) or any(not v.size for v in cut.values()):
+            bounds = row_window(y, ys + marks, im.shape[0])
+            if bounds and bounds[0] < bounds[1]:
+                cut[f"{i:04}_{dpi}.png"] = im[bounds[0]:bounds[1]]
+        if len(cut) == len(images):
+            strips.update(cut)
+    words = read_windows((str(Path(pg["image_path"]).parent), strips))
+    found = {}
+    for name, strip in strips.items():
+        if name in words:
+            i, dpi = name[:-4].split("_")
+            found.setdefault(int(i), {})[int(dpi)] = (strip, words[name])
+    return found
+
+
+def attach(header, rows, reader, evidence):
+    import cv2
+    from hyundai_compact_money import _DIAGNOSTIC, _read_crops, lanes
+    cols = lanes(header)
+    if not cols:
+        return
+    lo, hi = cols["merchant"]
+    pending, crops = [], []
+    for i, views in sorted(evidence.items()):
+        fine = views.get(max(_DPIS))
+        if fine is None or rows[i]["field_issues"].get("merchant") != [_DIAGNOSTIC]:
             continue
-        for dpi, im in cut.items():
-            strips[f"{i:04}_{dpi}.png"] = im
-        fine = cut[max(_DPIS)]
-        crops.append(cv2.cvtColor(fine[:, round(lo * fine.shape[1]):round(hi * fine.shape[1])],
+        width = fine[0].shape[1]
+        crops.append(cv2.cvtColor(fine[0][:, round(lo * width):round(hi * width)],
                                   cv2.COLOR_GRAY2BGR))
         pending.append(i)
     if not pending:
         return
-    words = read_windows((str(Path(pg["image_path"]).parent), strips))
-    if not words:
-        return
     accepted = {}
     for i, (crop, _) in zip(pending, _read_crops(crops, reader)):
         seen = []
-        for dpi in _DPIS:
-            name = f"{i:04}_{dpi}.png"
-            strip, found = strips[name], words.get(name, [])
+        for strip, words in evidence[i].values():
             left, right = lo * strip.shape[1], hi * strip.shape[1]
-            if not uncovered_ink(strip, left, right, found):
-                seen.append(lane_text(found, left, right))
+            if not uncovered_ink(strip, left, right, words):
+                seen.append(lane_text(words, left, right))
         value = agreed((rows[i].get("merchant"), crop), seen)
         if value:
             accepted[i] = value

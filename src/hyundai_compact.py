@@ -195,16 +195,20 @@ def parse(doc):
         # review only. It never supplies a year or clears the date issue.
         if any(v.get('physical_row_id') for v in page_rows):
             from hyundai_printed_date import attach
+            from hyundai_merchant import attach as attach_merchant, windows_rows
             from pipeline_errors import OCRFatalError
             try:
-                attach(doc, pg, g, page_rows, money_reader)
+                windows = windows_rows(doc, pg, g, page_rows)
+            except Exception:
+                windows = {}  # Windows OCR evidence unavailable: retain blanks.
+            try:
+                attach(doc, pg, g, page_rows, money_reader, windows)
             except OCRFatalError:
                 raise
             except Exception:
                 pass  # Optional evidence unavailable: retain original blank.
-            from hyundai_merchant import attach as attach_merchant
             try:
-                attach_merchant(doc, pg, g, page_rows, money_reader)
+                attach_merchant(g, page_rows, money_reader, windows)
             except OCRFatalError:
                 raise
             except Exception:
