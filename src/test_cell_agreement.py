@@ -30,6 +30,28 @@ class Agreement(unittest.TestCase):
         r=start('SHINHAN','synthetic')
         self.assertIsNone(field(r,['1200 5',.99,'1200 5',.99],'money',required=True))
         self.assertTrue(r['errors'])
+    def test_explicit_krw_markers_preserve_amount_and_sign(self):
+        won=chr(0x20a9)
+        suffix=chr(0xc6d0)
+        self.assertEqual(amount(won+' 1,200'),1200)
+        self.assertEqual(amount('1,200 '+suffix),1200)
+        self.assertEqual(amount('-'+won+'1,200'),-1200)
+        self.assertEqual(amount(won+'-1,200'),-1200)
+        r=start('SHINHAN','synthetic')
+        self.assertEqual(field(r,[won+'1,200',.99,'1,200'+suffix,.95],'money',required=True),1200)
+        self.assertFalse(r['errors'])
+    def test_krw_marker_never_repairs_bad_digits_or_other_currency(self):
+        won=chr(0x20a9)
+        suffix=chr(0xc6d0)
+        for raw in (won+'1 200',won+'1O0',won+'1,20',won+'1200'+suffix,
+                    '12'+won+'00',won+won+'1200','$1200',won+'--1200'):
+            self.assertIsNone(amount(raw),raw)
+        r=start('KB','synthetic')
+        field(r,[won+'1,200',.99,'-1,200'+suffix,.95],'money',required=True)
+        self.assertTrue(r['errors'])
+        r=start('KB','synthetic')
+        field(r,[won+'1,200',.99,'',-1.],'money',required=True)
+        self.assertTrue(r['errors'])
     def test_optional_blank(self):
         r=start('KB','synthetic')
         self.assertIsNone(field(r,['',0.,'',-1.],'수수료'))
