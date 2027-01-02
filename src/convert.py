@@ -76,17 +76,17 @@ def unreadable_report(page_count,errors,issuer="UNKNOWN"):
             "rows":[],"adjustments":[],"checks":[],"errors":list(errors),"warnings":[],
             "covered_pages":[],"excluded_pages":[]}
 
-def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verified_segments=None,review=False,local_pdf=False,verified_segments_source_sha256=None):
+def convert(input_pdf,output,issuer="auto",draft=False,threads=2,core=None,verified_segments=None,review=False,local_pdf=False,verified_segments_source_sha256=None,ask_year=None):
     from ocr_worker import _windows_local_mode
     if local_pdf and sys.platform!="win32":raise ValueError("Windows local selection only")
     token=_windows_local_mode.set(bool(local_pdf))
     try:
         if verified_segments_source_sha256 is None:
-            return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf)
-        return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf,verified_segments_source_sha256)
+            return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf,**({"ask_year":ask_year} if ask_year else {}))
+        return _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf,verified_segments_source_sha256,**({"ask_year":ask_year} if ask_year else {}))
     finally:_windows_local_mode.reset(token)
 
-def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf,verified_segments_source_sha256=None):
+def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review,local_pdf,verified_segments_source_sha256=None,ask_year=None):
     if draft and review:raise ValueError("미검증 출력과 검토필요 출력은 함께 사용할 수 없습니다.")
     from ocr_worker import run, isolate_worker
     isolate_worker()  # Fail before reading input or importing parsers.
@@ -145,6 +145,8 @@ def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review
         if trial_bytes is None:doc["_source_pdf"]=str(source)
         else:doc["_source_pdf_bytes"]=trial_bytes
         has_gap=any(pg.get("page_error") for pg in doc["pages"])
+        # A document with unread pages is parsed page by page, which would ask again each time.
+        if ask_year and not has_gap:doc["_ask_year"]=ask_year
         if verified_segments and not has_gap:
             if issuer=="auto" and identify(doc)[0]!="HYUNDAI":
                 raise ValueError("현대카드 서식으로 확인되지 않아 입력한 연월을 적용하지 않았습니다.")
@@ -177,6 +179,11 @@ def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review
         summary["ocr_seconds"]=round(ocr_elapsed,1)
         summary["total_seconds"]=round(time.monotonic()-start,1)
     return code,summary
+def ask_year(questions):
+    """Ask the calling window through its pipes; silence or a broken pipe is no answer."""
+    print("ask="+json.dumps(questions),file=sys.stderr,flush=True)
+    try:return json.loads(sys.stdin.readline())
+    except (ValueError,OSError,AttributeError):return []
 def main():
     p=argparse.ArgumentParser(description="카드 명세서 OCR · 로컬 변환기(시험판)")
     p.add_argument("pdf");p.add_argument("xlsx")
@@ -189,11 +196,12 @@ def main():
     p.add_argument("--local-pdf",action="store_true",help="Convert an explicitly user-selected local Windows PDF; trial remains the default CLI mode")
     p.add_argument("--verified-segments-json", help="현대카드의 확인한 연월 JSON 목록(원문에 없는 값만)")
     p.add_argument("--verified-segments-source-sha256",help="Bind local period attestation to exact source PDF snapshot")
+    p.add_argument("--ask-year",action="store_true",help="연도가 없는 명세서의 연도를 호출한 창에 묻습니다(stderr 질문, stdin 답)")
     a=p.parse_args()
     try:
         from period_context import load_segments
         ctx=load_segments(a.verified_segments_json)
-        code,result=convert(a.pdf,a.xlsx,a.issuer,a.draft,a.threads,a.core,ctx,a.review,a.local_pdf,a.verified_segments_source_sha256)
+        code,result=convert(a.pdf,a.xlsx,a.issuer,a.draft,a.threads,a.core,ctx,a.review,a.local_pdf,a.verified_segments_source_sha256,ask_year=ask_year if a.ask_year else None)
         print(json.dumps(result,ensure_ascii=False))
         return code
     except (ValueError,RuntimeError) as ex:

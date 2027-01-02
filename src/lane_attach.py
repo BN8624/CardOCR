@@ -512,7 +512,9 @@ def supplement(doc, result):
     _groups(pages, key, issuer)
     if issuer == "HYUNDAI":
         _attested(pages, result.get("verified_segments") or [])
-    if doc.get("_scan_date") and _scanned(pages, doc["_scan_date"]):
+    # Only the Hyundai core rules accept a year the user gives.
+    told = result.setdefault("verified_segments", []) if issuer == "HYUNDAI" else []
+    if _scanned(pages, doc.get("_scan_date"), doc.get("_ask_year") if issuer == "HYUNDAI" else None, told):
         result["scan_date"] = doc["_scan_date"].isoformat()
     if key == "SHINHAN_CORPORATE":
         # The personal-layout parser could only report its own missing headings.
@@ -615,14 +617,16 @@ def _attested(pages, segments):
                 r["attested"] = own[0]
 
 
-def _scanned(pages, scan):
-    """Date statements printing no year by the day they were scanned.
+def _scanned(pages, scan, ask=None, told=()):
+    """Date statements printing no year: by the user, else by the scan day.
 
     One statement spans weeks, so its rows are placed together: the widest
     empty stretch of the calendar marks its start, and its last day is the
     latest one before the scan. Row by row, a late scan breaks January papers.
+    ask(questions) returns the year of each last day, None to leave it here;
+    an answer joins told as the month the user attested for that statement.
     """
-    groups, used = {}, False
+    groups, used, open_ = {}, False, []
     for _, found in pages.values():
         for v in found:
             for r in v["rows"]:
@@ -652,8 +656,26 @@ def _scanned(pages, scan):
                 return date(year, int(v[:2]), int(v[2:]))
             except ValueError:
                 return None
-        ends = (on(y, days[last][0]) for y in range(scan.year, scan.year - 5, -1))
-        end = next((d for d in ends if d and d <= scan), None)
+        today = scan or date.today()
+        ends = [d for d in (on(y, days[last][0]) for y in range(today.year, today.year - 9, -1)) if d and d <= today]
+        end = ends[0] if scan and ends else None
+        first = order[(order.index(last) + 1) % len(order)]
+        name = lambda d: (date(2024, 1, 1) + timedelta(days=d)).isoformat()[5:]
+        numbers = sorted({r["page"] for r in items})
+        open_.append((items, days, last, end, on, dict(pages=[numbers[0], numbers[-1]], first=name(first), last=name(last),
+                                                       auto=end and end.year, years=[d.year for d in ends[:6]])))
+    answers = ask([q[-1] for q in open_]) if ask and open_ else []
+    for k, (items, days, last, end, on, question) in enumerate(open_):
+        year = answers[k] if isinstance(answers, list) and len(answers) == len(open_) else None
+        if year in question["years"] and year != question["auto"]:
+            taken = {s["start_page"] for s in told}
+            page = next((n for n in sorted({r["page"] for r in items}) if n not in taken), None)
+            if page is not None:
+                told.append(dict(start_page=page, statement_month=f"{year}-{question['last'][:2]}", transaction_year=None, attestation=True))
+                for r in items:
+                    r["attested"] = told[-1]
+            # An answer that cannot be recorded must not fall back to another year.
+            continue
         for d, rows in days.items():
             for r in rows:
                 own = on(end.year - (d > last), r) if end else None

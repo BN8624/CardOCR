@@ -39,7 +39,7 @@ def actual_core_adapter(args, notify, *, bad=False):
     """A real core invocation; only the OCR input is a synthetic JSON fixture."""
     assert CORE.is_file(), "Build the current Rust core first"
     assert args == app.conversion_args(Path(args[2]), Path(args[3]))
-    assert Path(args[1]).name == "convert.py" and args[4:] == ["--issuer", "auto", "--review"] + (["--local-pdf"] if sys.platform=="win32" else [])
+    assert Path(args[1]).name == "convert.py" and args[4:] == ["--issuer", "auto", "--review"] + (["--local-pdf", "--ask-year"] if sys.platform=="win32" else [])
     out = Path(args[3])
     data = fixture("NH")
     # Main's optional month and physical evidence gates remain authoritative.
@@ -353,6 +353,74 @@ class DropTests(unittest.TestCase):
                 root.destroy()
             # Release the test-only, destroyed Tcl interpreter on its owner
             # thread before another synthetic worker is started.
+            del ui, root
+            gc.collect()
+
+    QUESTIONS = [dict(pages=[1, 8], first="12-03", last="01-05", auto=2027, years=[2027, 2026, 2025]),
+                 dict(pages=[10, 10], first="01-06", last="01-30", auto=None, years=[2027, 2026])]
+
+    def test_year_question_choices_and_every_way_to_answer(self):
+        import year_dialog
+        self.assertEqual([year_dialog.choices(q) for q in self.QUESTIONS], [
+            [("자동 (2026년 12월~2027년 1월)", None), ("2025년 12월~2026년 1월", 2026), ("2024년 12월~2025년 1월", 2025)],
+            [("빈칸으로 두기", None), ("2027년 1월", 2027), ("2026년 1월", 2026)]])
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            def opened(seconds=60, questions=self.QUESTIONS):
+                got = []
+                return got, year_dialog.YearDialog(root, "가상.pdf", questions, got.append, seconds)
+            got, ui = opened()
+            ui.boxes[0].current(1)
+            ui.button.invoke()
+            ui.finish()
+            self.assertEqual(got, [[2026, None]])
+            got, ui = opened()
+            ui.boxes[0].current(1)
+            ui.dismiss()
+            self.assertEqual(got, [[None, None]])
+            got, ui = opened(1)
+            pump(root, lambda: got)
+            self.assertEqual(got, [[None, None]])
+            got, ui = opened()
+            self.assertIn("60초 동안 답이 없으면 자동으로 정합니다", ui.note["text"])
+            ui.tick()
+            self.assertIn("59초", ui.note["text"])
+            ui.restart()
+            self.assertIn("60초", ui.note["text"])
+            ui.dismiss()
+            got, ui = opened(questions=self.QUESTIONS[1:] * 12)
+            self.assertIn("빈칸으로 둡니다", ui.note["text"])
+            ui.finish()
+            self.assertEqual(got, [[None] * 12])
+        finally:
+            root.destroy()
+            gc.collect()
+
+    def test_converter_question_is_answered_through_the_window(self):
+        code = ("import sys,json;sys.path.insert(0,sys.argv[1]);import convert;"
+                "print(json.dumps(dict(got=convert.ask_year(json.loads(sys.argv[2])))))")
+        args = [sys.executable, "-c", code, str(Path(app.__file__).parent), json.dumps(self.QUESTIONS)]
+        root = tk.Tk()
+        root.withdraw()
+        ui = app.DropApp(root)
+        seen = []
+        try:
+            def convert(src, notify, **_):
+                seen.append(app.run_cli(args, notify)[1]["got"])
+                raise ValueError("Synthetic stop")
+            with patch.object(app, "convert_selected", side_effect=convert):
+                self.assertTrue(ui.submit((self.pdf,)))
+                pump(root, lambda: ui.question)
+                ui.close()
+                self.assertTrue(ui.running)
+                ui.question.boxes[0].current(2)
+                ui.question.button.invoke()
+                pump(root, lambda: not ui.running)
+            self.assertEqual(seen, [[2025, None]])
+            self.assertIsNone(ui.question)
+        finally:
+            ui.close()
             del ui, root
             gc.collect()
 
