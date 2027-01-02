@@ -243,6 +243,10 @@ def to_row(item, number, issuer, key, window, scope):
             issues.pop("date")
             row.update(date=own, source_date=f"{v[:2]}-{v[2:]}", date_source="user", date_role="usage",
                        segment_start_page=item["attested"]["start_page"])
+        elif item.get("by_scan") and not full:
+            row.pop("printed_month_day", None)
+            issues.pop("date")
+            row.update(date=item["by_scan"], source_date=f"{v[:2]}-{v[2:]}", date_source="scan", date_role="usage")
     if window and issuer in ("SAMSUNG", "SHINHAN"):
         end = window[1].isoformat()[:7]
         row.update(statement_month=end, statement_month_basis="usage_period_end", usage_period_end_month=end)
@@ -508,11 +512,15 @@ def supplement(doc, result):
     _groups(pages, key, issuer)
     if issuer == "HYUNDAI":
         _attested(pages, result.get("verified_segments") or [])
+    if doc.get("_scan_date") and _scanned(pages, doc["_scan_date"]):
+        result["scan_date"] = doc["_scan_date"].isoformat()
     if key == "SHINHAN_CORPORATE":
         # The personal-layout parser could only report its own missing headings.
         result["errors"] = []
         result["layout"] = "신한카드 법인 이용대금명세서"
     _merge(doc, result, pages, key, issuer, covered)
+    if all(len(r.get("date") or "") == 10 for r in result["rows"]):
+        result["errors"] = [e for e in result["errors"] if not e.startswith("거래일 연도 미표기")]
     if issuer not in TRUSTED:
         audit(result["rows"])
     recheck(result)
@@ -607,12 +615,65 @@ def _attested(pages, segments):
                 r["attested"] = own[0]
 
 
+def _scanned(pages, scan):
+    """Date statements printing no year by the day they were scanned.
+
+    One statement spans weeks, so its rows are placed together: the widest
+    empty stretch of the calendar marks its start, and its last day is the
+    latest one before the scan. Row by row, a late scan breaks January papers.
+    """
+    groups, used = {}, False
+    for _, found in pages.values():
+        for v in found:
+            for r in v["rows"]:
+                if not r.get("summary"):
+                    groups.setdefault(r["scope"], []).append(r)
+    for items in groups.values():
+        if any(r["window"] or r.get("attested") for r in items):
+            continue
+        days = {}
+        for r in items:
+            c = r["cells"]["date"]
+            if _yearless(r["cells"]):
+                try:
+                    days.setdefault((date(2024, int(c["value"][:2]), int(c["value"][2:])) - date(2024, 1, 1)).days, []).append(r)
+                except ValueError:
+                    continue
+        order = sorted(days)
+        if sum(map(len, days.values())) < 3:
+            continue
+        gap, last = max(((order[(i + 1) % len(order)] - d) % 366 or 366, d) for i, d in enumerate(order))
+        if 366 - gap > 75:
+            continue
+
+        def on(year, r):
+            v = r["cells"]["date"]["value"]
+            try:
+                return date(year, int(v[:2]), int(v[2:]))
+            except ValueError:
+                return None
+        ends = (on(y, days[last][0]) for y in range(scan.year, scan.year - 5, -1))
+        end = next((d for d in ends if d and d <= scan), None)
+        for d, rows in days.items():
+            for r in rows:
+                own = on(end.year - (d > last), r) if end else None
+                if own:
+                    r["by_scan"], used = own.isoformat(), True
+    return used
+
+
+def _yearless(cells):
+    """A sure month/day of a purchase this statement is the first to bill."""
+    c = cells["date"]
+    state, _, round_ = _installment(cells)
+    return c["ok"] and len(c["value"] or "") == 4 and state != "doubt" and (round_ or 1) < 2
+
+
 def _user_date(cells, segment):
     """Full date of one printed month/day under an attested statement month."""
     c = cells["date"]
-    state, _, round_ = _installment(cells)
     # An older installment keeps its purchase date, which this month cannot prove.
-    if not c["ok"] or len(c["value"] or "") != 4 or state == "doubt" or (round_ or 1) > 1:
+    if not _yearless(cells):
         return None
     y, m = map(int, segment["statement_month"].split("-"))
     end = date(y, m, monthrange(y, m)[1])
@@ -719,7 +780,7 @@ def _merge(doc, result, pages, key, issuer, covered):
                     r.pop("physical_row_id", None)
                 errors.append(f"{number}쪽: 날짜 칸의 인쇄 줄 수와 읽은 거래 {len(whole)}행이 일치하는지 확인이 필요합니다.")
         if all(not r["field_issues"].get(k) for r in whole for k in ("date", "merchant", "original_amount", "billed_principal")):
-            errors[:] = [e for e in errors if not re.match(rf"{number}쪽 거래 ?(연도|필수)", e)]
+            errors[:] = [e for e in errors if not re.match(rf"{number}쪽 (원문 )?거래 ?(연도|필수)", e)]
     result["rows"] = [r for n in sorted(merged, key=lambda v: v or 0) for r in merged[n]]
     result["covered_pages"] = sorted(covered)
     result["unread_pages"] = [x for x in result.get("unread_pages") or [] if x["page"] not in covered]

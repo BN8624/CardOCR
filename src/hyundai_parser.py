@@ -487,7 +487,7 @@ def parse(doc):
         if seq!=list(range(1,(total or 0)+1)):errs.append('인쇄 쪽번호 누락 또는 순서 오류')
         if len(printed)!=len(doc.get('pages',[])):errs.append('인쇄 쪽번호가 없는 상세 페이지가 있습니다.')
     if seg:errs.append(f"구간 {seg['n']}: 종결 총합계 미확인")
-    if any(z['date'] and len(z['date'])==5 for z in rows):errs.append('거래일 연도 미표기: MM-DD 유지. 현재연도·파일명으로 추정하지 않았습니다.')
+    if any(z['date'] and len(z['date'])==5 for z in rows):errs.append('거래일 연도 미표기: MM-DD 유지. 연도 근거가 부족한 거래입니다.')
     for (p,why),n in sorted(issues.items()):errs.append(f'{p}쪽 {why}: {n}행')
     if not rows:errs.append('추출된 상세 행 없음')
     elif len(segment_totals)==noseg and noseg:

@@ -5,6 +5,13 @@ then takes its latest occurrence on or before the attested statement month end.
 """
 from __future__ import annotations
 import re,json
+def scan_date(name):
+    """Scan day in an office scanner's file name, SKM_<model>YYMMDDhhmm<n>."""
+    from datetime import datetime
+    m=re.match(r"SKM_C?\d{3}i?(\d{10})\d(?!\d)",str(name))
+    try:day=datetime.strptime(m[1],"%y%m%d%H%M") if m else None
+    except ValueError:return None
+    return day.date() if day and datetime(2000,1,1)<=day<=datetime.now() else None
 def validate_segments(items):
     if not isinstance(items,list) or not items or len(items)>200:
         raise ValueError("현대 연월 입력은 1~200개 구간 목록이어야 합니다.")

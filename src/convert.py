@@ -91,7 +91,7 @@ def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review
     from ocr_worker import run, isolate_worker
     isolate_worker()  # Fail before reading input or importing parsers.
     from dispatch import parse_document, identify
-    from period_context import validate_segments
+    from period_context import validate_segments,scan_date
     if verified_segments:
         verified_segments=validate_segments(verified_segments)
         if issuer not in ("auto","HYUNDAI"):
@@ -141,6 +141,7 @@ def _convert(input_pdf,output,issuer,draft,threads,core,verified_segments,review
         ocr_elapsed=time.monotonic()-start
         doc=json.loads(ocr.read_text(encoding="utf-8"))
         physical_count=len(doc["pages"])
+        doc["_scan_date"]=scan_date(pdf.name)
         if trial_bytes is None:doc["_source_pdf"]=str(source)
         else:doc["_source_pdf_bytes"]=trial_bytes
         has_gap=any(pg.get("page_error") for pg in doc["pages"])

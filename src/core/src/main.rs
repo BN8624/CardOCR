@@ -147,6 +147,7 @@ struct Parsed {
     physical_pages: Vec<PhysicalPage>,
     physical_required_pages: Vec<u32>,
     verified_segments: Vec<VerifiedSegment>,
+    scan_date: Option<String>,
 }
 #[derive(Serialize)]
 struct Summary {
@@ -314,6 +315,24 @@ fn hyundai_user_date_is_most_recent(r: &Row, c: &VerifiedSegment) -> bool {
         }
     }
     false
+}
+
+// A year taken from the scan day must keep its statement together within
+// weeks and place it in the last year before the scan. 31-day months suffice.
+fn scan_date_holds(p: &Parsed, r: &Row) -> bool {
+    let days = |v: (u16, u8, u8)| (v.0 as i32 * 12 + v.1 as i32) * 31 + v.2 as i32;
+    let full = |v: &Option<String>| v.as_deref().and_then(date_parts).map(days);
+    let (Some(scan), Some(own), Some(source)) = (full(&p.scan_date), full(&r.date), r.source_date.as_deref()) else {
+        return false;
+    };
+    if !partial_date(source) || !r.date.as_deref().is_some_and(|d| d[5..] == source.replace(['.', '/'], "-")) {
+        return false;
+    }
+    let peers = p.rows.iter()
+        .filter(|x| x.date_source.as_deref() == Some("scan") && x.statement_scope == r.statement_scope)
+        .filter_map(|x| full(&x.date));
+    let (low, high) = peers.fold((own, own), |(a, b), v| (a.min(v), b.max(v)));
+    high <= scan && scan - high < 372 + 80 && high - low <= 80
 }
 
 fn is_month(s: &str) -> bool {
@@ -902,6 +921,7 @@ fn validate(p: &Parsed) -> Summary {
     let mut row_sources = BTreeSet::new();
     let mut user_supplied_period_rows = 0usize;
     let mut policy_date_rows = 0usize;
+    let mut scan_year_rows = 0usize;
     let mut used_context = BTreeSet::new();
     let mut context = std::collections::BTreeMap::new();
     for c in &p.verified_segments {
@@ -943,6 +963,12 @@ fn validate(p: &Parsed) -> Summary {
             }
         } else if r.date_blank_eligible == Some(true) {
             errors.push(format!("{n}행 원문 무일자 부수항목 날짜 업무규칙 미확정"));
+        }
+        if r.date_source.as_deref() == Some("scan") {
+            scan_year_rows += 1;
+            if !scan_date_holds(p, r) {
+                errors.push(format!("{n}행 스캔 날짜로 정한 이용일 연도의 근거가 맞지 않습니다."));
+            }
         }
         let user_date = r.date_source.as_deref() == Some("user");
         let user_period = r.period_source.as_deref() == Some("user");
@@ -1081,6 +1107,9 @@ fn validate(p: &Parsed) -> Summary {
     }
     if missing_month_count > 0 {
         warnings.push(format!("{missing_month_count}행 청구월이 원문에 없어 공란으로 유지합니다."))
+    }
+    if scan_year_rows > 0 {
+        warnings.push(format!("명세서에 연도가 없어 {scan_year_rows}개 행의 이용일 연도를 스캔 날짜({})로 정했습니다. 1년 넘게 지나 스캔한 명세서라면 연도를 고쳐야 합니다.", text(&p.scan_date)));
     }
     if policy_date_rows > 0 {
         warnings.push(format!("총 {policy_date_rows}개 행은 원문 무일자 부수항목에 대한 사용자 업무규칙으로 이용일을 보완했습니다. 원문 인쇄일이 아닌 근거는 적요에 표시합니다."));
@@ -1278,6 +1307,7 @@ fn write_xlsx(p: &Parsed, path: &Path) -> AnyResult<()> {
                 r.date_source.as_deref() == Some("user"),
                 "이용일 연도: 사용자 제공",
             ),
+            (r.date_source.as_deref() == Some("scan"), "연도: 스캔 날짜 기준"),
             (
                 r.period_source.as_deref() == Some("user"),
                 "검산기준월: 사용자 제공 (원문 청구월 아님)",
@@ -1771,6 +1801,27 @@ mod tests {
         assert_ne!(r.status, "검산통과");
         p.rows[0].date = Some("2024-12-31".into());
         assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn scan_day_year_must_keep_the_statement_together() {
+        let mut p = sample();
+        let mut other = sample().rows.pop().unwrap();
+        p.issuer = "HYUNDAI".into();
+        p.scan_date = Some("2026-02-10".into());
+        for (r, source, date) in [(&mut p.rows[0], "12-31", "2025-12-31"), (&mut other, "01-05", "2026-01-05")] {
+            r.source_date = Some(source.into());
+            r.date = Some(date.into());
+            r.date_source = Some("scan".into());
+        }
+        p.rows.push(other);
+        let s = validate(&p);
+        assert!(!s.errors.iter().any(|e| e.contains("스캔") || e.contains("이용일")), "{:?}", s.errors);
+        assert!(s.warnings.iter().any(|w| w.contains("2개 행의 이용일 연도를 스캔")));
+        for (source, date) in [("12-31", "2024-12-31"), ("12-31", "2026-12-31"), ("12-30", "2025-12-31")] {
+            p.rows[0].source_date = Some(source.into());
+            p.rows[0].date = Some(date.into());
+            assert!(validate(&p).errors.iter().any(|e| e.contains("스캔")), "{source} {date}");
+        }
     }
     #[test]
     fn january_statement_gives_each_row_its_own_year() {

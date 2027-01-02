@@ -345,6 +345,28 @@ class RuleTests(unittest.TestCase):
         rows = dates([item(1, "1203", "a", window=printed)], attest(1, "2027-01"))
         self.assertEqual((rows[0]["date"], rows[0]["date_source"]), ("2025-12-03", "printed"))
 
+    def test_a_yearless_statement_is_dated_by_its_scan_day(self):
+        c = lambda v: dict(value=v, text=v, ok=v is not None, blank=v is None, seen=set())
+
+        def dates(days, scan, **more):
+            items = [dict(dict(page=1, y=.1, scope="a", window=None, cells=dict(
+                date=c(v[:4]), installment=c(v[5:] or None), merchant=c("가상상점"), billed_principal=c(1000))), **more) for v in days]
+            A._scanned({1: (None, [dict(rows=items)])}, scan)
+            return [A.to_row(r, 1, "HYUNDAI", "HYUNDAI", r["window"], "a") for r in items]
+        january = ["1203", "1231", "0105", "1105 3/2"]
+        for scan, year in ((date(2027, 1, 20), 2027), (date(2027, 12, 20), 2027), (date(2028, 1, 4), 2027)):
+            rows = dates(january, scan)
+            self.assertEqual([r["date"] for r in rows], [f"{year - 1}-12-03", f"{year - 1}-12-31", f"{year}-01-05", "11-05"])
+            self.assertEqual([r.get("date_source") for r in rows], ["scan"] * 3 + [None])
+            self.assertEqual(rows[1]["source_date"], "12-31")
+        self.assertEqual([r["date"] for r in dates(["0227", "0229", "0301"], date(2028, 3, 9))], ["2028-02-27", "2028-02-29", "2028-03-01"])
+        answered = dates(january, date(2028, 1, 20), attested=dict(start_page=1, statement_month="2026-01", transaction_year=None))
+        self.assertEqual([(r["date"], r.get("date_source")) for r in answered[1:3]], [("2025-12-31", "user"), ("2026-01-05", "user")])
+        for days in (["1203", "1231"], ["0105", "0610", "1203"]):
+            self.assertTrue(all(r["field_issues"]["date"] for r in dates(days, date(2027, 1, 20))))
+        printed = dates(["1203"] * 3, date(2027, 1, 20), window=(date(2024, 12, 1), date(2024, 12, 31)))
+        self.assertEqual({(r["date"], r["date_source"]) for r in printed}, {("2024-12-03", "printed")})
+
     def test_hyundai_count_skips_refunds_and_zero_lines(self):
         row = lambda used, paid, fee=0: dict(original_amount=used, billed_principal=paid, fee=fee)
         rows = [row(5000, 5000), row(5800, 0), row(-5800, 0), row(0, 0), row(0, 0, 2000),

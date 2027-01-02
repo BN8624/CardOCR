@@ -351,7 +351,11 @@ fn collect_row(
             && r.segment_start_page.is_some_and(|page| mixed_user_segments.contains(&page)) {
             add(map, adj, i, "date", "혼합 연도 구간의 일괄 이용연도 사용 금지");
         }
-        if p.issuer == "HYUNDAI" && !user_date
+        let by_scan = r.date_source.as_deref() == Some("scan");
+        if by_scan && !scan_date_holds(p, r) {
+            add(map, adj, i, "date", "스캔 날짜로 정한 연도의 근거 불일치");
+        }
+        if p.issuer == "HYUNDAI" && !user_date && !by_scan
             && r.source_date.as_deref().is_some_and(partial_date)
             && r.date.as_deref().and_then(date_parts).is_some() {
             add(map, adj, i, "date", "연도 없는 원문 이용일의 확장 근거 미확인");
@@ -906,6 +910,7 @@ fn with_provenance(r: &Row, date_bad: bool, period_bad: bool) -> String {
             r.date_source.as_deref() == Some("user"),
             "이용일 연도: 사용자 제공",
         ),
+        (r.date_source.as_deref() == Some("scan"), "연도: 스캔 날짜 기준"),
         (
             r.period_source.as_deref() == Some("user"),
             "검산기준월: 사용자 제공 (원문 청구월 아님)",
