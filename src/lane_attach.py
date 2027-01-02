@@ -130,7 +130,7 @@ def _names(pages):
                 cells.append(c)
                 images.append(page.crops(r, "merchant"))
     try:
-        evidence = name_evidence.read_names(images)
+        evidence = name_evidence.read_names(images, [c["windows"] for c in cells])
     except Exception:
         # Without this evidence two equal misreads cannot be told from a name.
         evidence = [None] * len(cells)

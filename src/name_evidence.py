@@ -22,7 +22,10 @@ RENDERINGS = 6
 LATIN_SHA256 = "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
 # rival: strongest other character; near: median strongest one-letter variant;
 # vowel: strongest look-alike vowel; sure: third-lowest minimum probability.
-Evidence = namedtuple("Evidence", "text count printed rival near vowel sure votes latin")
+# lead: (median, least) log-likelihood lead over the best other candidate name;
+# won: strongest ㅝ/ㅟ rival, which both engines settle as the commoner ㅝ.
+Evidence = namedtuple("Evidence", "text count printed rival near vowel sure votes latin lead won",
+                      defaults=(None, 0.))
 # Hangul both engines return for another syllable in worn fax dot print.
 WORN = set("을울듯롯되퇴동통당탕듬등붙불")
 _VOWELS = {5: 1, 7: 3, 16: 14}
@@ -32,7 +35,7 @@ _models = {}
 
 def tidy(text):
     """Drop stray edge marks and repair a misread company bracket."""
-    text = re.sub(r"^[;:?!.,'`·|]+|[;:|'`]+$", "", compact(text))
+    text = re.sub(r"^[;:?!.,'`·|①-⑳㉠-㉻]+|[;:|'`]+$", "", compact(text))
     return re.sub(r"[\[{]([주유재사])\)", r"(\1)", text)
 
 
@@ -112,10 +115,69 @@ def emissions(kind, images):
     model = _model(kind)
     if model is None:
         return None
-    session, chars = model
+    return [_collapse(f, model[1]) for f in _frames(model[0], images)]
+
+
+def _frames(session, images):
     name = session.get_inputs()[0].name
     # One image at a time is about three times faster here than a batch.
-    return [_collapse(session.run(None, {name: _tensor(im)})[0][0], chars) for im in images]
+    return (session.run(None, {name: _tensor(im)})[0][0] for im in images)
+
+
+def _likelihoods(frames, chars, texts):
+    """Best-path log likelihood of every text; spaces must count as blanks."""
+    import numpy as np
+    index = {c: chars.index(c) for c in set("".join(texts)) if c in chars}
+    ids = [[index.get(c) for c in t] for t in texts]
+    known = [i for i, k in enumerate(ids) if k and None not in k]
+    out = np.full(len(texts), -np.inf)
+    if not known:
+        return out
+    size = 2 * max(len(ids[i]) for i in known) + 1
+    labels = np.zeros((len(known), size), int)
+    for row, i in enumerate(known):
+        labels[row, 1:2 * len(ids[i]):2] = ids[i]
+    score = np.log(np.clip(frames[:, labels], 1e-6, 1))
+    skip = np.zeros(labels.shape, bool)
+    skip[:, 3::2] = labels[:, 3::2] != labels[:, 1:-2:2]
+    best = np.full(labels.shape, -1e9)
+    best[:, :2] = score[0][:, :2]
+    for t in range(1, len(score)):
+        move = best.copy()
+        move[:, 1:] = np.maximum(move[:, 1:], best[:, :-1])
+        move[:, 2:] = np.where(skip[:, 2:], np.maximum(move[:, 2:], best[:, :-2]), move[:, 2:])
+        best = move + score[t]
+    for row, i in enumerate(known):
+        end = 2 * len(ids[i])
+        out[i] = best[row, end - 1:end + 1].max()
+    return out
+
+
+def _lead(frames, chars, text, others):
+    """How far text leads every other candidate, over the renderings' frames."""
+    import numpy as np
+    rivals = Counter()
+    for f in frames:
+        best = f.argmax(1)
+        for t in np.nonzero(best)[0]:
+            for k in np.argpartition(f[t], -4)[-4:]:
+                if k and k != best[t] and f[t, k] > .02:
+                    pair = chars[best[t]], chars[k]
+                    rivals[pair] = max(rivals[pair], float(f[t, k]))
+    pool = set(others)
+    for (a, b), _ in rivals.most_common(8):
+        if b.strip():
+            pool |= {text[:i] + b + text[i + 1:] for i, ch in enumerate(text) if ch == a}
+    pool = [v for v in pool - {text, ""} if len(v) < 60]
+    if not pool or not text:
+        return None
+    gaps, spaces = [], [i for i, c in enumerate(chars) if c == " "]
+    for f in frames:
+        f = f.copy()
+        f[:, 0] += f[:, spaces].sum(1)
+        found = _likelihoods(f, chars, [text, *pool])
+        gaps.append(float(found[0] - found[1:].max()))
+    return float(np.median(gaps)), min(gaps)
 
 
 def _collapse(frames, chars):
@@ -129,7 +191,7 @@ def _collapse(frames, chars):
             other = frames[max(0, i - 1):j + 1].max(0)
             other[[0, best[i]]] = 0
             out.append((chars[best[i]], float(frames[i:j, best[i]].max()),
-                        {chars[k]: float(other[k]) for k in np.argsort(other)[-4:] if other[k] > 1e-5}))
+                        {chars[k]: float(other[k]) for k in np.argpartition(other, -4)[-4:] if other[k] > 1e-5}))
         i = j
     return out
 
@@ -139,7 +201,7 @@ def summarise(reads, latin=None):
     texts = ["".join(c for c, _, _ in e) for e in reads]
     votes = Counter(tidy(t) for t in texts)
     text, count = votes.most_common(1)[0]
-    rival, near, vowel, low = [], [], [], []
+    rival, near, vowel, low, won = [], [], [], [], 0.
     for e in reads:
         r = n = v = 0.
         for i, (ch, _, others) in enumerate(e):
@@ -151,32 +213,38 @@ def summarise(reads, latin=None):
                     continue
                 r = max(r, p)
                 n = max(n, p if _one_letter(ch, other) else 0.)
-                v = max(v, p if _same_vowel(ch, other) else 0.)
+                if _same_vowel(ch, other):
+                    v = max(v, p)
+                    won = max(won, p if {letters(ch)[1], letters(other)[1]} == {14, 16} else 0.)
         rival.append(r)
         near.append(n)
         vowel.append(v)
         low.append(min([p for ch, p, _ in e if ch != " "], default=0.))
-    printed = next(t for t in texts if tidy(t) == text).strip()
+    printed = re.sub(r"^[①-⑳㉠-㉻\s]+", "", next(t for t in texts if tidy(t) == text)).strip()
     if compact(printed) != text:
         printed = text
     return Evidence(text, count, printed, max(rival), sorted(near)[len(near) // 2], max(vowel),
-                    sorted(low)[len(low) // 3], votes, latin)
+                    sorted(low)[len(low) // 3], votes, latin, None, won)
 
 
-def read_names(cells):
-    """Evidence for every list of text-line images, None for an empty cell."""
+def read_names(cells, windows=None):
+    """Evidence for every list of text-line images, None for an empty cell.
+
+    windows: the other engine's readings per cell, rivals of the first reading.
+    """
     import cv2
-    jobs, where = [], []
+    import numpy as np
+    first = []
     for i, images in enumerate(cells):
-        for im in images:
-            for k, view in enumerate(renderings(im)):
-                jobs.append(view)
-                where.append((i, k))
-    found = emissions("korean", jobs) if jobs else []
-    joined = [[[] for _ in range(RENDERINGS)] for _ in cells]
-    for (i, k), e in zip(where, found):
-        joined[i][k] += e
-    first = [summarise(r) if images else None for r, images in zip(joined, cells)]
+        if not images:
+            first.append(None)
+            continue
+        session, chars = _model("korean")
+        views = [renderings(im) for im in images]
+        frames = [list(_frames(session, [v[k] for v in views])) for k in range(RENDERINGS)]
+        e = summarise([sum((_collapse(f, chars) for f in lines), []) for lines in frames])
+        others = {tidy(v) for v in (windows[i] if windows else ())} | set(e.votes)
+        first.append(e._replace(lead=_lead([np.concatenate(v) for v in frames], chars, e.text, others)))
     foreign = [i for i, e in enumerate(first) if e and e.text and e.text.isascii()]
     jobs = [im if f == 1 else cv2.resize(im, None, fx=f, fy=1, interpolation=cv2.INTER_CUBIC)
             for i in foreign for f in (1, 1.5) for im in cells[i]]
@@ -207,6 +275,48 @@ def _balanced(text):
     return text.count("(") == text.count(")") or bool(re.search(r"\([^)]*$", text))
 
 
+def _extra(short, long):
+    """Positions in long of the characters it has beyond short, None if not so."""
+    at, i = [], 0
+    for k, ch in enumerate(long):
+        if i < len(short) and ch == short[i]:
+            i += 1
+        else:
+            at.append(k)
+    return at if i == len(short) and at else None
+
+
+def _folded(text):
+    return re.sub(r"[J()\[\]Il1|]", "|", compact(text)).translate(str.maketrans("SOQ", "500"))
+
+
+def _leading(c, e, seen, steady):
+    """The name when it clearly outruns every other reading of its own image.
+
+    steady: most names of the file read alike; a bad fax misleads both engines.
+    """
+    if not steady or c["twin"] or not e.lead or e.won >= .05 or c["worn"] and WORN & set(e.text):
+        return None
+    longer = [v for v in seen | set(e.votes) if any(v[k].isalnum() for k in _extra(e.text, v) or ())]
+    if longer:
+        # One engine drops a lone capital between syllables: 이디야M포인트.
+        for v in longer:
+            at = _extra(e.text, v)
+            if v in seen and e.count >= 3 and len(at) == 1 and 0 < at[0] < len(v) - 1 \
+                    and re.fullmatch("[A-HJ-NP-Z]", v[at[0]]) and letters(v[at[0] - 1]) and letters(v[at[0] + 1]):
+                return v if _balanced(v) else None
+        return None
+    if not _balanced(e.text) or re.search(r"[_\-]$", e.text):
+        return None
+    median, least = e.lead
+    if e.text in seen:
+        return e.printed if e.count >= 3 and median >= 1 else None
+    if e.count < RENDERINGS or any(_extra(v, e.text) for v in seen if v):
+        return None
+    close = max([SequenceMatcher(None, e.text, v).ratio() for v in seen], default=0)
+    return e.printed if median >= 3 and least >= 2 and close >= .6 else None
+
+
 def judge(cells):
     """Settle 'merchant' cells of one file from cell['names'] and the two reads."""
     known = [c for c in cells if c.get("names") and c["names"].text]
@@ -214,7 +324,7 @@ def judge(cells):
     # A name seen far more often than its twin is not put in doubt by it.
     doubted = {a for a in support if any(twins(a, b) and support[b] * 5 > support[a] for b in support)}
     firm = Counter(c["names"].text for c in known if c["names"].count >= RENDERINGS - 1)
-    strong = set()
+    strong, steady_file = set(), sum(c["names"].count >= RENDERINGS - 1 for c in known) * 2 > len(known)
     for c in known:
         e = c["names"]
         c["twin"] = e.text in doubted
@@ -224,6 +334,9 @@ def judge(cells):
             reads = {compact(v): v for v in e.latin or () if compact(v)}
             steady = [k for k in reads if len(reads) == 1 and (k in {compact(v) for v in e.votes} or k in seen)
                       or k == e.text and e.count == RENDERINGS]
+            if not steady and len(reads) == 1:
+                # The models differ only in hooks and bars such as J and ].
+                steady = [k for k in reads if _folded(k) in {_folded(v) for v in e.votes}]
             c["sure"] = len(steady) == 1 and not ambiguous(steady[0])
             if steady:
                 c["name"] = reads[steady[0]]
@@ -238,6 +351,10 @@ def judge(cells):
             and e.vowel < (.15 if firm[e.text] >= 4 else .05) and e.sure >= (.5 if c["worn"] else .4)
         if c["sure"] and e.near < .06:
             strong.add(e.text)
+        if not c["sure"]:
+            name = _leading(c, e, seen, steady_file)
+            if name:
+                c.update(sure=True, name=name)
     for c in cells:
         e = c.get("names")
         sure = c.get("sure", False)

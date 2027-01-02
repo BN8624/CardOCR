@@ -211,6 +211,62 @@ class NameTests(unittest.TestCase):
         self.assertFalse(self.judge(dict(before, names=reading("가성밥상", 4)))[0][0])
         self.assertFalse(self.judge(before)[0][0])
 
+    def test_a_clear_lead_over_every_other_reading_confirms_a_doubted_name(self):
+        name, sure = "가상밥상", lambda c: self.judge(c, *[dict(names=reading(n), windows=[n]) for n in ("나무", "바다")])[0]
+        doubted = lambda lead, windows=(name,), count=6, **more: dict(
+            names=reading(name, count, near=.3, lead=lead, **more), windows=list(windows))
+        self.assertEqual(sure(doubted((1.2, -.5))), (True, name))
+        self.assertEqual(sure(doubted((1.2, -.5), count=3)), (True, name))
+        # The other engine must repeat it, or every rendering must put it far ahead.
+        far = ("가상밤상",)
+        self.assertEqual(sure(doubted((3.2, 2.1), far)), (True, name))
+        for weak in (doubted((.9, .5)), doubted(None), doubted((2.9, 2.1), far), doubted((3.2, 1.9), far),
+                     doubted((3.2, 2.1), far, 5), doubted((3.2, 2.1), ("무관",)), doubted((9., 9.), won=.1),
+                     doubted((9., 9.), (name, "가상밥상점")), doubted((9., 9.), ("가상밥",))):
+            self.assertFalse(sure(weak)[0], weak)
+        worn = dict(names=reading("가상서을", near=.3, lead=(9., 9.)), windows=["가상서을"], worn=True)
+        self.assertFalse(sure(worn)[0])
+
+    def test_a_lead_means_nothing_in_an_unsteady_file_or_beside_a_twin(self):
+        clear = dict(names=reading("가상밥상", near=.3, lead=(9., 9.)), windows=["가상밥상"])
+        blurred = [dict(names=reading(n, 2), windows=[]) for n in ("나무", "바다", "하늘")]
+        self.assertFalse(self.judge(clear, *blurred)[0][0])
+        twin = dict(names=reading("가상밤상", near=.3, lead=(9., 9.)), windows=["가상밤상"])
+        self.assertEqual([ok for ok, _ in self.judge(clear, twin)], [False, False])
+
+    def test_a_capital_dropped_between_syllables_is_taken_from_the_other_engine(self):
+        short = lambda *windows: dict(names=reading("가상포인트", near=.3, lead=(-1., -2.)), windows=list(windows))
+        self.assertEqual(self.judge(short("가상M포인트", "가싱M포인트"))[0], (True, "가상M포인트"))
+        for other in ("3가상포인트", "가상포인트M", "가상1포인트", "가상I포인트", "가상MK포인트"):
+            self.assertFalse(self.judge(short(other))[0][0], other)
+
+    def test_latin_hooks_confused_by_the_first_model_come_from_the_second(self):
+        code = lambda text, *latin: dict(names=reading(text, 3, latin=latin))
+        self.assertEqual(self.judge(code("ABCAJ*CHAT", "ABCAI *CHAT", "ABCAI *CHAT"))[0], (True, "ABCAI*CHAT"))
+        self.assertFalse(self.judge(code("SHOP,KAI:20", "SHOP,KAW:20", "SHOP,KAW:20"))[0][0])
+        self.assertFalse(self.judge(code("ABCAJ*CHAT", "ABCAI *CHAT", "ABCAJ *CHAT"))[0][0])
+
+    def test_lead_is_the_log_likelihood_gap_to_the_best_rival(self):
+        import math
+        import numpy as np
+        chars = ["", "가", "나", "다", " "]
+        row = lambda **p: [p.get(k, .0001) for k in ("blank", "a", "b", "c", "space")]
+        frames = np.array([row(a=.9), row(a=.9), row(space=.9), row(b=.6, c=.3), row(blank=.9)])
+        found = N._likelihoods(np.c_[frames[:, 0] + frames[:, 4], frames[:, 1:4], frames[:, 4] * 0],
+                               chars, ["가나", "가다", "가가", "없"])
+        self.assertAlmostEqual(found[0], math.log(.9 * .9 * .9001 * .6 * .9001), 3)
+        self.assertAlmostEqual(found[0] - found[1], math.log(2), 6)
+        self.assertLess(found[2], found[1])
+        self.assertEqual(found[3], -np.inf)
+        median, least = N._lead([frames, frames], chars, "가나", {"가나"})
+        self.assertAlmostEqual(median, math.log(2), 6)
+        self.assertAlmostEqual(least, math.log(2), 6)
+
+    def test_printed_marks_before_a_name_are_not_part_of_it(self):
+        self.assertEqual(N.tidy("③가상상점"), "가상상점")
+        e = N.summarise([[(c, .9, {}) for c in "③가상 상점"]] * 6)
+        self.assertEqual((e.text, e.printed), ("가상상점", "가상 상점"))
+
     def test_one_letter_twins_doubt_each_other_unless_one_dominates(self):
         a, b = (dict(names=reading(n), windows=[n]) for n in ("가상홍점", "가상흥점"))
         self.assertEqual([ok for ok, _ in self.judge(a, a, b)], [False] * 3)
