@@ -10,6 +10,7 @@ import re
 from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from difflib import SequenceMatcher
 
 import lane_reader as lanes
 import name_evidence
@@ -22,6 +23,7 @@ LABEL = dict(date="이용일", merchant="가맹점", card="카드", original_amo
              installment="할부", approval_no="승인번호")
 DOUBT = "두 글자 판독기가 일치하지 않아 원본 확인 필요"
 LOST = "잘리거나 읽지 못한 거래 줄이라 원본 확인 필요"
+COPY = "중복 목록"
 CONFLICT = "기존 판독과 재판독 값이 서로 달라 원본 확인 필요"
 ALIGN = {"SAMSUNG", "NH", "HYUNDAI", "SHINHAN"}
 # These parsers already demand two engines or a row proof of their own.
@@ -240,6 +242,13 @@ def _wear(items, proven_sum):
         if day and re.search(r"[68]", day):
             near = [rows[k]["cells"]["date"]["value"] for k in (i - 1, i + 1) if 0 <= k < len(rows)]
             other = [day[:k] + day[k].translate(swap) + day[k + 1:] for k in range(len(day)) if day[k] in "68"]
+            if len(near) == 1 and None not in near and len(day) == 4 and r.get("window"):
+                # The first or last line has one neighbour; the period bounds the other side.
+                def fits(v):
+                    at = lanes.digits(v) and lanes.dated(v, r["window"])
+                    return bool(at) and r["window"][0] <= at <= r["window"][1]
+                if fits(day) and not any(fits(o) for o in other):
+                    continue
             if len(near) < 2 or None in near or any(lanes.digits(o) and near[0] <= o <= near[1] for o in other):
                 cells["date"]["ok"] = False
 
@@ -595,6 +604,34 @@ def supplement(doc, result):
     return result
 
 
+def _repeats(first, second, field):
+    """Both row lists print the same purchases in the same order."""
+    a, b = ([(r["cells"]["date"]["value"], r["cells"][field]["value"]) for r in rows] for rows in (first, second))
+    if min(len(a), len(b)) < 5 or abs(len(a) - len(b)) > max(1, len(a) * .1):
+        return False
+    same = sum(m.size for m in SequenceMatcher(None, a, b, False).get_matching_blocks())
+    # Worn digits and a torn line may differ; two real periods never agree so far.
+    return same >= max(len(a), len(b)) * .6 and len(set(a)) >= 4
+
+
+def _copies(groups, field):
+    """Split a list printed twice under one total and mark every later copy."""
+    out = []
+    for items, total in groups:
+        cut = next((i for i, r in enumerate(items) if i and r.get("after_sub") and _repeats(items[:i], items[i:], field)), None) \
+            if total else None
+        for part in (items[:cut], items[cut:]) if cut else (items,):
+            twin = next((g for g, t in out if t and total and t["sum"] == total["sum"] is not None
+                         and not g[0].get("copy") and _repeats(g, part, field)), None)
+            if twin:
+                # The heading with the period may stand over the first copy only.
+                window = next((r["window"] for r in twin if r["window"]), None)
+                for r in part:
+                    r.update(copy=(twin[0]["page"], twin[-1]["page"]), twin=twin[0], window=r["window"] or window)
+            out.append((part, total))
+    return out
+
+
 def _groups(pages, key, issuer):
     """Collect statement groups, then assign scope and window, and prove sums."""
     field = "gross" if key == "SHINHAN_CORPORATE" else "billed_principal"
@@ -609,7 +646,10 @@ def _groups(pages, key, issuer):
                 rows = []
         for v in found:
             subs = corporate_totals(page, v) if key == "SHINHAN_CORPORATE" else []
-            for r in (r for r in v["rows"] if not r.get("summary")):
+            for before, r in zip([{}, *v["rows"]], v["rows"]):
+                if r.get("summary"):
+                    continue
+                r["after_sub"] = bool(before.get("summary"))
                 while subs and subs[0]["y"] < r["y"]:
                     groups.append((rows, subs.pop(0)))
                     rows = []
@@ -634,7 +674,7 @@ def _groups(pages, key, issuer):
             merged[-1][0].extend(items)
         else:
             merged.append((items, total))
-    for serial, (items, total) in enumerate(merged, 1):
+    for serial, (items, total) in enumerate(_copies(merged, field), 1):
         own = {r["page"] for r in items}
         # A finished statement never lends its window to the next one.
         known = next((r["window"] for r in items if r["window"]), None)
@@ -660,6 +700,11 @@ def _groups(pages, key, issuer):
             r["control"] = dict(total, scope=r["scope"], pages=sorted(own))
 
 
+def _statement(row):
+    """Copies of one list are one statement when its year is settled."""
+    return (row.get("twin") or row)["scope"]
+
+
 def _attested(pages, segments):
     """Give a statement printing no period the month the user attested for it.
 
@@ -671,7 +716,7 @@ def _attested(pages, segments):
         for v in found:
             for r in v["rows"]:
                 if not r.get("summary"):
-                    groups.setdefault(r["scope"], []).append(r)
+                    groups.setdefault(_statement(r), []).append(r)
     spans = [(min(r["page"] for r in g), max(r["page"] for r in g), g) for g in groups.values()]
     firsts, before = {a for a, _, _ in spans}, 0
     for first, last, items in spans:
@@ -697,7 +742,7 @@ def _scanned(pages, scan, ask=None, told=()):
         for v in found:
             for r in v["rows"]:
                 if not r.get("summary"):
-                    groups.setdefault(r["scope"], []).append(r)
+                    groups.setdefault(_statement(r), []).append(r)
     for items in groups.values():
         if any(r["window"] or r.get("attested") for r in items):
             continue
@@ -834,7 +879,8 @@ def _merge(doc, result, pages, key, issuer, covered):
                     overlay(a, b, new, issuer)
                     whole.append(a)
             # A missed row just added is matched to itself from here on.
-            pairs = [(a or b, b) if a or b and b["dated"] else (a, b) for a, b in pairs]
+            made = {id(b): new for b, new in zip(items, fresh)}
+            pairs = [(a or made[id(b)], b) if a or b and b["dated"] else (a, b) for a, b in pairs]
             if issuer == "HYUNDAI":
                 for a in whole:
                     a["statement_scope"] = items[0]["scope"]
@@ -849,6 +895,12 @@ def _merge(doc, result, pages, key, issuer, covered):
             for r in items:
                 if r.get("control"):
                     controls.setdefault(r["control"]["scope"], r["control"])
+        copied = [(a, b["copy"]) for a, b in (pairs if old else zip(fresh, items)) if b is not None and b.get("copy") and a]
+        for a, (first, last) in copied:
+            where = f"{first}쪽" if first == last else f"{first}~{last}쪽"
+            a["note"] = " / ".join(filter(None, (a.get("note"), f"{COPY}: {where}에 이미 있는 거래")))
+        if copied:
+            errors.append(f"{number}쪽: {where}의 거래 목록이 한 번 더 인쇄되어 {len(copied)}행이 중복입니다.")
         lost = [x for v in found for x in lost_rows(page, v["rows"])]
         for above, y in reversed(lost):
             at = next((i for i, (a, b) in enumerate(pairs) if b is above), None) if old else None

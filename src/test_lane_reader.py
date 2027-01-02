@@ -154,6 +154,67 @@ class ReadingTests(unittest.TestCase):
         part = self.torn(2, full[:2] + full[3:])["rows"]
         self.assertEqual([r["merchant"] for r in part], ["가상상점", "가상약국", None, "가상식당", "가상마트", "가상서점"])
 
+    def test_a_list_printed_twice_is_totalled_apart_and_marked(self):
+        def pages(second, subtotal=True):
+            one = lambda v: dict(value=v, ok=True, blank=False)
+            row = lambda i, d, a: dict(y=i * .02, cells=dict(date=one(d), merchant=one("가상상점"), original_amount=one(a), billed_principal=one(a)))
+            end = lambda i, text, **k: dict(y=i * .02, summary=True, text=text, cells=dict(billed_principal=one(21000)), **k)
+            first = [(f"07{d:02}", d * 1000) for d in range(1, 7)]
+            top = [row(i, *v) for i, v in enumerate(first)] + [end(6, "일시불소계 6건")] * subtotal + [row(i, *v) for i, v in enumerate(second[:2], 7)]
+            rest = [row(i, *v) for i, v in enumerate(second[2:])] + [end(9, "총합계 6건", total=True)]
+            heading = types.SimpleNamespace(tokens=[])
+            return first, {1: (heading, [dict(rows=top, fit=(0, "compact"))]), 2: (heading, [dict(rows=rest, fit=(0, "compact"))])}
+
+        def judged(second=None, **k):
+            first, _ = pages([])
+            _, made = pages(second or first, **k)
+            with patch.object(A, "window_of", side_effect=[("a", "b"), None]):
+                A._groups(made, "HYUNDAI", "HYUNDAI")
+            return [r for _, found in made.values() for r in found[0]["rows"] if not r.get("summary")]
+        rows = judged()
+        self.assertEqual([r.get("copy") for r in rows], [None] * 6 + [(1, 1)] * 6)
+        self.assertEqual([r["scope"][-1] for r in rows], ["1"] * 6 + ["2"] * 6)
+        self.assertEqual({A._statement(r)[-1] for r in rows}, {"1"})
+        self.assertEqual({r["window"] for r in rows}, {("a", "b")})
+        self.assertTrue(all(r["control"]["sum"] == 21000 for r in rows))
+        # One misread amount is still the same list, other purchases are not.
+        self.assertTrue(judged([("0701", 7000)] + [(f"07{d:02}", d * 1000) for d in range(2, 7)])[-1].get("copy"))
+        self.assertFalse(any(r.get("copy") for r in judged([(f"07{d:02}", d * 1100) for d in range(1, 7)])))
+        self.assertFalse(any(r.get("copy") for r in judged(subtotal=False)))
+
+    def test_purchases_added_from_the_copy_join_the_copy(self):
+        def cells(d, a):
+            one = lambda v: dict(value=v, text=str(v), ok=True, blank=False, seen=set(), had=True)
+            return dict(date=one(d), merchant=one("가상상점"), original_amount=one(a), billed_principal=one(a))
+        items = [dict(y=.1 + i * .02, top=.09 + i * .02, bottom=.11 + i * .02, dated=True, lanes={}, page=1, window=("2026-07-01", "2026-07-31"),
+                      scope=f"HYUNDAI:lane:{1 + (i > 5)}", cells=cells(f"07{i % 6 + 1:02}", (i % 6 + 1) * 1000)) for i in range(12)]
+        for r in items[6:]:
+            r.update(copy=(1, 1), twin=items[0])
+        old = [dict(page=1, date=f"2026-07-{i + 1:02}", merchant="가상상점", original_amount=(i + 1) * 1000, billed_principal=(i + 1) * 1000,
+                    source=f"표 {i}", statement_scope="s", field_issues={}, confirmed_blank_fields=[]) for i in range(6)]
+        result = base("HYUNDAI", rows=old)
+        with patch.object(A, "proven", lambda *a: True), patch.object(A, "lost_rows", lambda *a: []), \
+                patch.object(A, "to_row", lambda r, n, i, k, w, s: dict(old[0], date=f"2026-{r['cells']['date']['value'][:2]}-{r['cells']['date']['value'][2:]}",
+                    original_amount=r["cells"]["original_amount"]["value"], billed_principal=r["cells"]["billed_principal"]["value"],
+                    source=f"{r['y']}", statement_scope=s, field_issues={}, note=None)), \
+                patch.object(A, "overlay", lambda *a: None), \
+                patch.object(A, "align", lambda a, b: [*zip(a, b), *((None, r) for r in b[6:])]):
+            A._merge({}, result, {1: (None, [dict(rows=items, region={})])}, "HYUNDAI", "HYUNDAI", set())
+        self.assertEqual([r["statement_scope"][-1] for r in result["rows"]], ["1"] * 6 + ["2"] * 6)
+        self.assertEqual([A.COPY in (r.get("note") or "") for r in result["rows"]], [False] * 6 + [True] * 6)
+
+    def test_the_period_bounds_the_last_worn_date(self):
+        from datetime import date
+        def last(window, day="0607"):
+            one = lambda v: dict(value=v, ok=True, blank=False)
+            rows = [dict(worn=True, window=window, cells=dict(date=one(d), original_amount=one(1), billed_principal=one(1))) for d in ("0605", day)]
+            A._wear(rows, True)
+            return rows[1]["cells"]["date"]["ok"]
+        self.assertTrue(last((date(2026, 4, 1), date(2026, 6, 30))))
+        self.assertFalse(last((date(2026, 4, 1), date(2026, 8, 31))))
+        self.assertFalse(last((date(2026, 4, 1), date(2026, 6, 30)), "0616"))
+        self.assertFalse(last(None))
+
     def test_a_name_only_one_engine_reads_stays_flagged(self):
         out = self.supplement([samsung_page()], base(), change={"가상약국": "가상악국"})
         self.assertIn("merchant", out["rows"][1]["field_issues"])
