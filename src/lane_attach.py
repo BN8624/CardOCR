@@ -237,6 +237,12 @@ def to_row(item, number, issuer, key, window, scope):
         doubt("date", "이용일 연도 미확정" if c["ok"] else DOUBT)
         if c["ok"] and issuer == "HYUNDAI":
             row["printed_month_day"] = f"{v[:2]}/{v[2:]}"
+        own = _user_date(cells, item["attested"]) if item.get("attested") else None
+        if own:
+            row.pop("printed_month_day", None)
+            issues.pop("date")
+            row.update(date=own, source_date=f"{v[:2]}-{v[2:]}", date_source="user", date_role="usage",
+                       segment_start_page=item["attested"]["start_page"])
     if window and issuer in ("SAMSUNG", "SHINHAN"):
         end = window[1].isoformat()[:7]
         row.update(statement_month=end, statement_month_basis="usage_period_end", usage_period_end_month=end)
@@ -283,7 +289,7 @@ def _like(old, new):
         a, c = old.get(field), new["cells"].get(field)
         if a is not None and c and c["value"] is not None:
             score += w if a == c["value"] else -1
-    a, b = re.sub(r"\D", "", str(old.get("date") or ""))[-4:], (new["cells"]["date"]["value"] or "")[-4:]
+    a, b = re.sub(r"\D", "", str(old.get("date") or old.get("source_date") or ""))[-4:], (new["cells"]["date"]["value"] or "")[-4:]
     if a and b:
         score += 2 if a == b else -1
     a, b = compact(old.get("merchant") or ""), new["cells"]["merchant"]["value"]
@@ -344,9 +350,11 @@ def overlay(row, item, fresh, issuer):
         if field == "date":
             if sure and (bad or len(str(row.get("date") or "")) < 10):
                 put("date", fresh["date"])
-                row.update(date_source="printed", date_role="usage")
                 for k in ("source_date", "printed_month_day"):
                     row.pop(k, None)
+                for k in ("date_source", "date_role", "source_date", "segment_start_page"):
+                    if k in fresh:
+                        row[k] = fresh[k]
                 touched = True
             elif sure and row["date"] != fresh["date"] and not row.get("installment_round"):
                 issues.setdefault(field, []).append(CONFLICT)
@@ -498,6 +506,8 @@ def supplement(doc, result):
     _confusable(every)
     _names(pages)
     _groups(pages, key, issuer)
+    if issuer == "HYUNDAI":
+        _attested(pages, result.get("verified_segments") or [])
     if key == "SHINHAN_CORPORATE":
         # The personal-layout parser could only report its own missing headings.
         result["errors"] = []
@@ -572,6 +582,44 @@ def _groups(pages, key, issuer):
             total = dict(total, sum=None)
         for r in items:
             r["control"] = dict(total, scope=r["scope"], pages=sorted(own))
+
+
+def _attested(pages, segments):
+    """Give a statement printing no period the month the user attested for it.
+
+    A segment belongs to one statement: the one starting on its page, else the
+    one containing it. Other statements stay without a year.
+    """
+    groups = {}
+    for _, found in pages.values():
+        for v in found:
+            for r in v["rows"]:
+                if not r.get("summary"):
+                    groups.setdefault(r["scope"], []).append(r)
+    spans = [(min(r["page"] for r in g), max(r["page"] for r in g), g) for g in groups.values()]
+    firsts, before = {a for a, _, _ in spans}, 0
+    for first, last, items in spans:
+        own = [s for s in segments if s["start_page"] == first] or \
+            [s for s in segments if before < s["start_page"] <= last and s["start_page"] not in firsts]
+        before = last
+        if own and not any(r["window"] for r in items):
+            for r in items:
+                r["attested"] = own[0]
+
+
+def _user_date(cells, segment):
+    """Full date of one printed month/day under an attested statement month."""
+    c = cells["date"]
+    state, _, round_ = _installment(cells)
+    # An older installment keeps its purchase date, which this month cannot prove.
+    if not c["ok"] or len(c["value"] or "") != 4 or state == "doubt" or (round_ or 1) > 1:
+        return None
+    y, m = map(int, segment["statement_month"].split("-"))
+    end = date(y, m, monthrange(y, m)[1])
+    found = lanes.dated(c["value"], (date(*_month(y, m, -2), 1), end))
+    if not found or found > end or segment["transaction_year"] not in (None, found.year):
+        return None
+    return found.isoformat()
 
 
 def _lone_total(page):

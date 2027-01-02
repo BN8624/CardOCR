@@ -363,7 +363,7 @@ fn collect_row(
                 .find(|c| Some(c.start_page) == r.segment_start_page && c.attestation);
             if user_date
                 && !c.is_some_and(|v| {
-                    r.date.as_deref().and_then(date_parts).map(|d| d.0) == Some(v.transaction_year)
+                    r.date.as_deref().and_then(date_parts).is_some_and(|d| v.transaction_year.is_none_or(|y| d.0 == y))
                         && (p.issuer != "HYUNDAI" || r.statement_month.as_deref().is_none_or(|m| m == v.statement_month))
                 })
             {

@@ -231,7 +231,7 @@ def verified_periods(doc,r):
         if not isinstance(entry,dict):r['errors'].append('사용자 확인 구간 형식 오류');continue
         start=entry.get('start_page');month=entry.get('statement_month');year=entry.get('transaction_year')
         if not (type(start) is int and 1<=start<=len(doc.get('pages',[])) and isinstance(month,str)
-            and re.fullmatch(r'(?:19\d{2}|20\d{2}|2100)-(?:0[1-9]|1[0-2])',month) and type(year) is int and 1900<=year<=2100
+            and re.fullmatch(r'(?:19\d{2}|20\d{2}|2100)-(?:0[1-9]|1[0-2])',month) and (year is None or type(year) is int and 1900<=year<=2100)
             and entry.get('attestation') is True):
             r['errors'].append('사용자 확인 구간의 월·연도·직접 확인 표시가 유효하지 않습니다.');continue
         if start in verified:r['errors'].append('사용자 확인 구간의 시작 쪽이 중복됩니다.');continue

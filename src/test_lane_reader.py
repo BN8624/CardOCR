@@ -318,6 +318,33 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(first[1][1][0]["rows"][0]["control"]["sum"], 4000)
         self.assertNotEqual(*[s[0] for s in scopes(first, last)])
 
+    def test_a_january_statement_gives_december_the_year_before(self):
+        def item(page, md, scope, round_=None, window=None):
+            c = lambda v: dict(value=v, text=v, ok=v is not None, blank=v is None, seen=set())
+            return dict(page=page, y=.1, scope=scope, window=window, cells=dict(
+                date=c(md), installment=c(f"3/{round_}" if round_ else None), merchant=c("가상상점"), billed_principal=c(1000)))
+        attest = lambda start, month, year=None: dict(start_page=start, statement_month=month, transaction_year=year, attestation=True)
+
+        def dates(items, *segments):
+            pages = {}
+            for r in items:
+                pages.setdefault(r["page"], (None, [dict(rows=[])]))[1][0]["rows"].append(r)
+            A._attested(pages, list(segments))
+            return [A.to_row(r, r["page"], "HYUNDAI", "HYUNDAI", r["window"], r["scope"]) for r in items]
+        first = lambda: [item(1, "1203", "a"), item(1, "1231", "a"), item(2, "0105", "a"), item(2, "1105", "a", 2), item(2, "0620", "a")]
+        rows = dates(first() + [item(3, "0110", "b")], attest(1, "2027-01"))
+        self.assertEqual([r["date"] for r in rows], ["2026-12-03", "2026-12-31", "2027-01-05", "11-05", "06-20", "01-10"])
+        self.assertEqual([(r.get("date_source"), r.get("source_date"), r.get("segment_start_page")) for r in rows[1:3]],
+                         [("user", "12-31", 1), ("user", "01-05", 1)])
+        self.assertEqual(["date" in r["field_issues"] for r in rows], [False] * 3 + [True] * 3)
+        rows = dates(first()[:3] + [item(3, "0110", "b"), item(3, "0210", "b")], attest(1, "2027-01"), attest(3, "2027-02"))
+        self.assertEqual([r["date"] for r in rows[2:]], ["2027-01-05", "2027-01-10", "2027-02-10"])
+        rows = dates(first()[:3], attest(1, "2027-01", 2026))
+        self.assertEqual([r["date"] for r in rows], ["2026-12-03", "2026-12-31", "01-05"])
+        printed = (date(2025, 12, 1), date(2026, 1, 31))
+        rows = dates([item(1, "1203", "a", window=printed)], attest(1, "2027-01"))
+        self.assertEqual((rows[0]["date"], rows[0]["date_source"]), ("2025-12-03", "printed"))
+
     def test_hyundai_count_skips_refunds_and_zero_lines(self):
         row = lambda used, paid, fee=0: dict(original_amount=used, billed_principal=paid, fee=fee)
         rows = [row(5000, 5000), row(5800, 0), row(-5800, 0), row(0, 0), row(0, 0, 2000),

@@ -6,6 +6,9 @@ class PeriodContextTests(unittest.TestCase):
         data=parse_segments_text("4,2032-02,2031; 1,2032-01,2031",True)
         self.assertEqual([x["start_page"] for x in data],[1,4])
         self.assertEqual(data[0]["transaction_year"],2031)
+    def test_month_alone_leaves_the_year_to_each_row(self):
+        data=parse_segments_text("1,2032-01; 4,2032-02",True)
+        self.assertEqual([(x["start_page"],x["statement_month"],x["transaction_year"]) for x in data],[(1,"2032-01",None),(4,"2032-02",None)])
     def test_attested_required(self):
         with self.assertRaises(ValueError):parse_segments_text("1,2032-01,2031",False)
     def test_invalid_or_duplicate(self):

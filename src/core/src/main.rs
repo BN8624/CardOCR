@@ -118,7 +118,8 @@ struct Exclusion {
 struct VerifiedSegment {
     start_page: u32,
     statement_month: String,
-    transaction_year: u16,
+    // None: the statement crosses a year, so every row takes its own.
+    transaction_year: Option<u16>,
     attestation: bool,
 }
 #[derive(Debug, Default, Deserialize)]
@@ -258,6 +259,7 @@ fn hyundai_mixed_user_segments(p: &Parsed) -> BTreeSet<u32> {
     let mut sides = std::collections::BTreeMap::<u32, (u8, bool, bool)>::new();
     for c in &p.verified_segments {
         if c.attestation && is_month(&c.statement_month) {
+            if c.transaction_year.is_none() { continue; }
             if let Ok(month) = c.statement_month[5..].parse::<u8>() {
                 sides.insert(c.start_page, (month, false, false));
             }
@@ -308,7 +310,7 @@ fn hyundai_user_date_is_most_recent(r: &Row, c: &VerifiedSegment) -> bool {
         if candidate_year == year && actual.1 > month { continue; }
         let canonical = format!("{candidate_year:04}-{:02}-{:02}", actual.1, actual.2);
         if date_parts(&canonical).is_some() {
-            return actual == candidate && actual.0 == c.transaction_year;
+            return actual == candidate && c.transaction_year.is_none_or(|y| actual.0 == y);
         }
     }
     false
@@ -908,7 +910,7 @@ fn validate(p: &Parsed) -> Summary {
             || c.start_page == 0
             || c.start_page as usize > p.source_page_count
             || !is_month(&c.statement_month)
-            || !(1900..=2100).contains(&c.transaction_year)
+            || c.transaction_year.is_some_and(|y| !(1900..=2100).contains(&y))
             || context.insert(c.start_page, c).is_some()
         {
             errors.push("현대 구간별 사용자 제공 연월 근거가 유효하지 않습니다.".into());
@@ -949,8 +951,10 @@ fn validate(p: &Parsed) -> Summary {
             if let Some(c) = r.segment_start_page.and_then(|k| context.get(&k)) {
                 used_context.insert(c.start_page);
                 if user_date
-                    && r.date.as_deref().and_then(date_parts).map(|v| v.0)
-                        != Some(c.transaction_year)
+                    && match c.transaction_year {
+                        Some(y) => r.date.as_deref().and_then(date_parts).map(|v| v.0) != Some(y),
+                        None => !hyundai_user_date_is_most_recent(r, c),
+                    }
                 {
                     errors.push(format!("{n}행 이용일 연도가 사용자 입력 근거와 다릅니다."));
                 }
@@ -1756,7 +1760,7 @@ mod tests {
         p.verified_segments.push(VerifiedSegment {
             start_page: 1,
             statement_month: "2026-01".into(),
-            transaction_year: 2025,
+            transaction_year: Some(2025),
             attestation: true,
         });
         assert!(!validate(&p).errors.is_empty(), "missing source MM/DD must block");
@@ -1767,6 +1771,30 @@ mod tests {
         assert_ne!(r.status, "검산통과");
         p.rows[0].date = Some("2024-12-31".into());
         assert!(!validate(&p).errors.is_empty());
+    }
+    #[test]
+    fn january_statement_gives_each_row_its_own_year() {
+        let mut p = sample();
+        p.issuer = "HYUNDAI".into();
+        p.rows[0].segment_start_page = Some(1);
+        p.rows[0].date_source = Some("user".into());
+        p.verified_segments.push(VerifiedSegment {
+            start_page: 1,
+            statement_month: "2026-01".into(),
+            transaction_year: None,
+            attestation: true,
+        });
+        for (source, date, good) in [
+            ("12-31", "2025-12-31", true),
+            ("01-05", "2026-01-05", true),
+            ("12-31", "2026-12-31", false),
+            ("01-05", "2025-01-05", false),
+        ] {
+            p.rows[0].source_date = Some(source.into());
+            p.rows[0].date = Some(date.into());
+            assert_eq!(validate(&p).errors.is_empty(), good, "{date}");
+        }
+        assert!(hyundai_mixed_user_segments(&p).is_empty());
     }
     #[test]
     fn ancillary_policy_requires_source_scope_and_evidence() {
