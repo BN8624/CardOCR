@@ -116,6 +116,44 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(out["rows"][-1]["date"], "2026-10-20")
         self.assertEqual([(c["expected"], c["actual"], c["ok"]) for c in out["checks"]], [(113470, 113470, True)])
 
+    def torn(self, drop, base_rows=(), height=.0016, lanes_=5):
+        """A statement whose line at drop kept only a strip no engine can read."""
+        rows = ROWS[:2] + [("10.17", "본인001", "가상꽃집", "13,000", "13,000")] + ROWS[2:]
+        tokens = samsung_page(rows)
+        y = .30 + drop * .016
+        lost = [t for t in tokens if abs((t["box"][1] + t["box"][3]) / 2 / HEIGHT - y) < .002]
+        kept = [t for t in tokens if t not in lost]
+        half = int(height * HEIGHT / 2) + 2
+        strips = [dict(t, box=[t["box"][0], int(y * HEIGHT) - half, t["box"][2], int(y * HEIGHT) + half])
+                  for t in lost if lanes_ == 5 or t["text"] == "10.17"]
+        with tempfile.TemporaryDirectory() as tmp, engines():
+            doc = dict(pages=[dict(page=1, width=WIDTH, height=HEIGHT, tokens=kept, image_path=picture(kept + strips, tmp))])
+            return A.supplement(doc, base(rows=list(base_rows), **(dict(covered_pages=[1], unread_pages=[]) if base_rows else {})))
+
+    def test_a_torn_line_keeps_its_place_as_a_row_to_check(self):
+        out = self.torn(2)
+        self.assertEqual([r["merchant"] for r in out["rows"]], ["가상상점", "가상약국", None, "가상식당", "가상마트", "가상서점"])
+        lost = out["rows"][2]
+        self.assertEqual((lost["date"], lost["original_amount"], lost["billed_principal"], lost["note"]), (None, None, None, A.LOST))
+        self.assertTrue(all(lost["field_issues"][k] for k in ("date", "merchant", "original_amount", "billed_principal")))
+        self.assertEqual(lost["statement_scope"], out["rows"][1]["statement_scope"])
+        self.assertTrue(any(A.LOST in e for e in out["errors"]))
+        # The page no longer proves that every printed line was read.
+        self.assertEqual(out["physical_pages"], [])
+
+    def test_a_gap_without_paid_ink_is_not_a_purchase(self):
+        self.assertEqual(len(self.torn(2, lanes_=1)["rows"]), 5)
+        self.assertEqual(len(self.supplement([samsung_page()], base())["rows"]), 5)
+
+    def test_a_torn_line_the_parser_already_holds_is_not_added_again(self):
+        row = lambda d, m, a: dict(page=1, date=f"2026-10-{d}", merchant=m, original_amount=a, billed_principal=a,
+                                   source=f"표 {d}", field_issues={}, confirmed_blank_fields=[])
+        full = [row(15, "가상상점", 12000), row(16, "가상약국", 32000), row(17, "가상꽃집", 13000), row(17, "가상식당", 20000),
+                row(18, "가상마트", 42000), row(19, "가상서점", 4000)]
+        self.assertEqual([r["merchant"] for r in self.torn(2, full)["rows"]], [r["merchant"] for r in full])
+        part = self.torn(2, full[:2] + full[3:])["rows"]
+        self.assertEqual([r["merchant"] for r in part], ["가상상점", "가상약국", None, "가상식당", "가상마트", "가상서점"])
+
     def test_a_name_only_one_engine_reads_stays_flagged(self):
         out = self.supplement([samsung_page()], base(), change={"가상약국": "가상악국"})
         self.assertIn("merchant", out["rows"][1]["field_issues"])

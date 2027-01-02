@@ -21,6 +21,7 @@ LABEL = dict(date="이용일", merchant="가맹점", card="카드", original_amo
              fee="수수료", remaining="잔액", benefit_amount="혜택금액", benefit_type="혜택구분", points="포인트",
              installment="할부", approval_no="승인번호")
 DOUBT = "두 글자 판독기가 일치하지 않아 원본 확인 필요"
+LOST = "잘리거나 읽지 못한 거래 줄이라 원본 확인 필요"
 CONFLICT = "기존 판독과 재판독 값이 서로 달라 원본 확인 필요"
 ALIGN = {"SAMSUNG", "NH", "HYUNDAI", "SHINHAN"}
 # These parsers already demand two engines or a row proof of their own.
@@ -81,6 +82,71 @@ def ink_rows(page, region, rows):
     # Every band must be as tall as a digit and hold one dated row only.
     marks = [(top + (a + b) / 2) / h for a, b in spans if b - a >= h * .0035]
     return marks
+
+
+def _bands(page, lane, top, bottom):
+    """(centre, width) of every inked strip of one lane, frame lines removed."""
+    import cv2
+    import numpy as np
+    h, w = page.image.shape
+    a, lo, hi = int(top * h), int(lane[0] * w), int(lane[1] * w)
+    ink = (page.image[a:int(bottom * h), lo:hi] < 150).astype("uint8")
+    if not ink.size:
+        return []
+    for kernel, grow in (((1, max(12, int(ink.shape[1] * .6))), (3, 1)), ((max(12, int(h * .012)), 1), (1, 3))):
+        line = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones(kernel, np.uint8))
+        ink = cv2.subtract(ink, cv2.dilate(line, np.ones(grow, np.uint8)))
+    dark = (ink.sum(1) >= 4).astype(int)
+    out = []
+    for x, y in np.flatnonzero(np.diff(np.r_[0, dark, 0])).reshape(-1, 2):
+        across = np.flatnonzero(ink[x:y].any(0))
+        if y - x >= h * .0008:
+            out.append(((a + (x + y) / 2) / h, int(across[-1] - across[0])))
+    return out
+
+
+def lost_rows(page, rows):
+    """[(row above, y)] of printed purchases no engine could read.
+
+    A scanner can swallow most of a line's height. Its remains still ink the
+    date and the amount lanes at one height inside a gap one row wide.
+    """
+    from statistics import median
+    dated = [r for r in rows if r["dated"]]
+    if len(dated) < 4 or "billed_principal" not in dated[0]["lanes"]:
+        return []
+    pitch = median(b["y"] - a["y"] for a, b in zip(rows, rows[1:]))
+    out, wide = [], None
+    for a, b in zip(rows, rows[1:]):
+        if a.get("summary") or b.get("summary") or not pitch * 1.5 < b["y"] - a["y"] < pitch * 2.4:
+            continue
+        lanes_ = a["lanes"]
+        if wide is None:
+            wide = median([w for r in dated for y, w in _bands(page, lanes_["date"], r["y"] - pitch / 2, r["y"] + pitch / 2)
+                           if abs(y - r["y"]) < pitch * .2] or [0])
+        inside = (a["y"] + pitch * .6, b["y"] - pitch * .6)
+        paid = [y for y, _ in _bands(page, lanes_["billed_principal"], *inside)]
+        found = [y for y, w in _bands(page, lanes_["date"], *inside)
+                 if wide and wide * .7 < w < wide * 1.3 and any(abs(y - v) < .002 for v in paid)]
+        if len(found) == 1:
+            out.append((a, found[0]))
+    return out
+
+
+def _lost_row(number, y, above):
+    """A placeholder keeping the place of an unread purchase in the output."""
+    row = dict(page=number, date=None, merchant=None, original_amount=None, billed_principal=None, fee=None,
+               billed_amount=None, remaining=None, benefit_amount=None, benefit_type=None, points=None,
+               installment=None, installment_months=None, installment_round=None, card=None, cancel=False,
+               type="이용", source=f"{number}쪽 y={y:.5f}", field_issues={}, confirmed_blank_fields=[], note=LOST)
+    for k in ("statement_scope", "statement_month", "statement_month_basis", "usage_period_end_month",
+              "printed_statement_month", "payment_month"):
+        if above.get(k) is not None:
+            row[k] = above[k]
+    for k in ("date", "merchant", "original_amount", "billed_principal", "fee", "billed_amount", "cancel",
+              "installment_months"):
+        row["field_issues"][k] = [LOST]
+    return row
 
 
 def _holds(row, y):
@@ -783,9 +849,22 @@ def _merge(doc, result, pages, key, issuer, covered):
             for r in items:
                 if r.get("control"):
                     controls.setdefault(r["control"]["scope"], r["control"])
+        lost = [x for v in found for x in lost_rows(page, v["rows"])]
+        for above, y in reversed(lost):
+            at = next((i for i, (a, b) in enumerate(pairs) if b is above), None) if old else None
+            # A row only the parser found may be the very line missing here.
+            if old and (at is None or at + 1 < len(pairs) and pairs[at + 1][1] is None):
+                continue
+            base = (pairs[at][0] if old else None) or fresh[next(i for i, r in enumerate(items) if r is above)]
+            place = next((i for i, r in enumerate(whole) if r is base or r["source"] == base["source"]), None)
+            if place is None:
+                continue
+            whole.insert(place + 1, _lost_row(number, y, whole[place]))
+            errors.append(f"{number}쪽 y={y:.5f}: {LOST}")
+            added = True
         merged[number] = whole
         required.add(number)
-        if issuer in TRUSTED and old:
+        if issuer in TRUSTED and old and not added:
             continue
         if added or number not in physical:
             physical.pop(number, None)
