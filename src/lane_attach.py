@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 import lane_reader as lanes
+import name_evidence
 from card_table import amount, cluster, tight
 from windows_ocr import compact
 
@@ -115,6 +116,29 @@ def _confusable(rows):
                     c["ok"] = False
 
 
+def _names(pages):
+    """Re-judge every merchant from several renderings of its own image."""
+    cells, images = [], []
+    for page, found in pages.values():
+        for v in found:
+            for r in v["rows"]:
+                c = r["cells"].get("merchant")
+                if r.get("summary") or c is None or c["blank"]:
+                    continue
+                c.update(worn=v["fit"][1] == "fax",
+                         windows=c.get("views", []) + page.windows(r, "merchant"))
+                cells.append(c)
+                images.append(page.crops(r, "merchant"))
+    try:
+        evidence = name_evidence.read_names(images)
+    except Exception:
+        # Without this evidence two equal misreads cannot be told from a name.
+        evidence = [None] * len(cells)
+    for c, e in zip(cells, evidence):
+        c["names"] = e
+    name_evidence.judge(cells)
+
+
 def _misplaced(rows):
     """Distrust a date whose one-digit variant would restore printed order.
 
@@ -136,18 +160,12 @@ def _misplaced(rows):
         r["cells"]["date"]["ok"] = False
 
 
-# Hangul both engines return for another syllable in worn fax dot print.
-_WORN = set("을울듯롯되퇴동통당탕듬등붙불")
-
-
 def _wear(items, proven_sum):
     """A faxed 6/8 or worn syllable fools both engines alike; only sums help."""
     rows = [r for r in items if r.get("worn")]
     swap = str.maketrans("68", "86")
     for i, r in enumerate(rows):
         cells = r["cells"]
-        if cells["merchant"]["value"] and _WORN & set(cells["merchant"]["value"]):
-            cells["merchant"]["ok"] = False
         if not proven_sum:
             for field in ("original_amount", "billed_principal"):
                 if re.search(r"[68]", str(cells[field]["value"])):
@@ -297,6 +315,16 @@ def align(old, new):
     return out + [(r, None) for r in old[i:]] + [(None, r) for r in new[j:]]
 
 
+def _refuted(value, cell, trusted):
+    """The repeated image reading contradicts a name the parser kept."""
+    e, value = cell.get("names"), name_evidence.tidy(value or "")
+    if not e or not value or value.isascii():
+        return False
+    if e.text == value:
+        return cell.get("twin", False)
+    return not trusted or e.count >= 4 and name_evidence.twins(e.text, value)
+
+
 def overlay(row, item, fresh, issuer):
     """Fill, confirm or contradict one parser row with the second reading."""
     issues, blank = row.setdefault("field_issues", {}), row.setdefault("confirmed_blank_fields", [])
@@ -337,6 +365,8 @@ def overlay(row, item, fresh, issuer):
         elif not bad and sure and not same:
             issues.setdefault(field, []).append(CONFLICT)
         elif issuer not in TRUSTED and not bad and field == "merchant" and not sure and compact(row.get(field) or "") not in c["seen"]:
+            issues.setdefault(field, []).append(DOUBT)
+        elif not bad and field == "merchant" and not sure and _refuted(row.get(field), c, issuer in TRUSTED):
             issues.setdefault(field, []).append(DOUBT)
         elif issuer in TRUSTED and not bad:
             continue
@@ -466,6 +496,7 @@ def supplement(doc, result):
     every = [r for _, found in pages.values() for v in found for r in v["rows"] if not r.get("summary")]
     lanes.confirm_names(every)
     _confusable(every)
+    _names(pages)
     _groups(pages, key, issuer)
     if key == "SHINHAN_CORPORATE":
         # The personal-layout parser could only report its own missing headings.

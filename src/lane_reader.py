@@ -384,7 +384,14 @@ class Page:
         h, w = im.shape
         lo, hi = row["lanes"][field][:2]
         top, bottom = (round((v - row["top"]) * self.tab.h) for v in self.band(row, field))
-        cell = im[max(0, top):bottom, int(lo * w):int(hi * w)]
+        cell, span = im[max(0, top):bottom, int(lo * w):int(hi * w)], None
+        if len(row["lanes"][field]) > 2 and field == "merchant":
+            # A wrapped name leaves its band; take whole lines around it.
+            at = [round(v * self.tab.h) for v in self.band(row, field)]
+            more = round((at[1] - at[0]) * .5)
+            first = max(0, at[0] - more)
+            cell = self.image[first:at[1] + more, int(lo * w):int(hi * w)]
+            span = at[0] - first, at[1] - first
         if not cell.size:
             return []
         ink = (cell < 170).astype("uint8")
@@ -405,7 +412,7 @@ class Page:
                 bands.append([a, b])
         out = []
         for a, b in bands:
-            if b - a < size:
+            if b - a < size or span and min(b, span[1]) - max(a, span[0]) < (b - a) * .1:
                 continue
             xs = np.flatnonzero(np.isin(labels[a:b], keep).any(0))
             piece = cell[max(0, a - 3):b + 3, max(0, xs[0] - 4):xs[-1] + 5]

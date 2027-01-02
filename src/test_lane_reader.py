@@ -12,6 +12,7 @@ import numpy as np
 import dispatch
 import lane_attach as A
 import lane_reader as L
+import name_evidence as N
 import ocr_worker as W
 
 WIDTH, HEIGHT = 2480, 3508
@@ -79,7 +80,8 @@ def engines(change=None, crops=None):
     mode = W._windows_local_mode.set(True)
     try:
         with patch.object(L.Page, "__init__", page_init), patch.object(L.Page, "read", page_read), \
-                patch.object(L, "recognise", lambda images: [crops or ("", 0.)] * len(images)):
+                patch.object(L, "recognise", lambda images: [crops or ("", 0.)] * len(images)), \
+                patch.object(A, "_names", lambda pages: None):
             yield
     finally:
         W._windows_local_mode.reset(mode)
@@ -181,6 +183,72 @@ class CorporateTests(unittest.TestCase):
         self.assertEqual([(c["expected"], c["actual"]) for c in out["checks"]], [(132390, 132390), (5, 5)])
 
 
+def reading(text, count=6, **more):
+    return N.Evidence(**dict(dict(text=text, count=count, printed=text, rival=.01, near=.01, vowel=0., sure=.95,
+                                  votes={text: count}, latin=None), **more))
+
+
+class NameTests(unittest.TestCase):
+    def judge(self, *items):
+        cells = [dict(dict(ok=False, value=None, text="", windows=[], worn=False, names=None), **c) for c in items]
+        N.judge(cells)
+        return [(c["ok"], c["value"]) for c in cells]
+
+    def test_two_engines_and_steady_renderings_confirm(self):
+        name = "가상상점"
+        self.assertEqual(self.judge(dict(names=reading(name, 4), windows=[name])), [(True, name)])
+        self.assertFalse(self.judge(dict(names=reading(name, 3), windows=[name]))[0][0])
+        self.assertTrue(self.judge(dict(names=reading(name), windows=["가상상즘"]))[0][0])
+        self.assertFalse(self.judge(dict(names=reading(name, rival=.2), windows=["가상상즘"]))[0][0])
+        self.assertFalse(self.judge(dict(names=reading(name), windows=["무관"]))[0][0])
+
+    def test_equal_misreads_of_both_engines_are_not_enough(self):
+        name = "가상밥상"
+        before = dict(ok=True, value=name, windows=[name])
+        self.assertTrue(self.judge(dict(before, names=reading(name)))[0][0])
+        for weak in (dict(near=.3), dict(vowel=.2), dict(sure=.3)):
+            self.assertFalse(self.judge(dict(before, names=reading(name, **weak)))[0][0])
+        self.assertFalse(self.judge(dict(before, names=reading("가성밥상", 4)))[0][0])
+        self.assertFalse(self.judge(before)[0][0])
+
+    def test_one_letter_twins_doubt_each_other_unless_one_dominates(self):
+        a, b = (dict(names=reading(n), windows=[n]) for n in ("가상홍점", "가상흥점"))
+        self.assertEqual([ok for ok, _ in self.judge(a, a, b)], [False] * 3)
+        self.assertEqual([ok for ok, _ in self.judge(*[a] * 6, b)], [True] * 6 + [False])
+
+    def test_a_clean_name_supports_its_fainter_repeats(self):
+        clean = dict(names=reading("가상서점"), windows=["가상서점"])
+        faint = dict(names=reading("가상서점", 3, near=.4), windows=[])
+        self.assertEqual([ok for ok, _ in self.judge(clean, faint)], [True, True])
+        self.assertEqual([ok for ok, _ in self.judge(faint)], [False])
+
+    def test_worn_syllables_and_lone_fax_readings_stay_flagged(self):
+        fax = lambda name, **k: dict(names=reading(name), windows=[name], worn=True, **k)
+        self.assertEqual([ok for ok, _ in self.judge(fax("서을상점"), fax("가상약국"))], [False, True])
+        self.assertFalse(self.judge(dict(names=reading("가상약국"), windows=["가상악국"], worn=True))[0][0])
+
+    def test_latin_names_need_the_latin_model(self):
+        name = "GASANG AI"
+        cut = "GASANGA"
+        votes = {cut: 4, "GASANGAI": 2}
+        self.assertEqual(self.judge(dict(ok=True, value=cut, names=reading(cut, 4, votes=votes, latin=(name, name)))), [(True, "GASANGAI")])
+        for latin in (None, ("", ""), ("OTHER", "OTHER"), (name, name)):
+            self.assertFalse(self.judge(dict(ok=True, value=cut, names=reading(cut, latin=latin)))[0][0])
+        self.assertEqual(self.judge(dict(names=reading("GASHOP", latin=("GA SHOP", "GASH0P")))), [(True, "GASHOP")])
+
+    def test_one_and_capital_i_in_a_code_stay_flagged(self):
+        for name, ok in (("GASANG*7A7B78123", False), ("GASANG*7A7B78823", True), ("GASANGAI", True)):
+            self.assertEqual(self.judge(dict(names=reading(name, latin=(name, name))))[0][0], ok)
+
+    def test_evidence_counts_look_alikes_and_repairs_edge_marks(self):
+        one = lambda text, **other: [(c, .9, other if c == "홍" else {}) for c in text]
+        e = N.summarise([one("가홍점", 흥=.3)] * 4 + [one(";가홍점")] * 2)
+        self.assertEqual((e.text, e.count, round(e.rival, 1), round(e.near, 1)), ("가홍점", 6, .3, .3))
+        self.assertEqual(N.tidy("{주)가상"), "(주)가상")
+        self.assertTrue(N.twins("가홍점", "가흥점"))
+        self.assertFalse(N.twins("가홍점", "가강점"))
+
+
 class RuleTests(unittest.TestCase):
     def test_year_follows_the_window_and_the_installment_round(self):
         w = date(2026, 12, 14), date(2027, 1, 13)
@@ -270,8 +338,15 @@ class RuleTests(unittest.TestCase):
         state = lambda rs, f: [r["cells"][f]["ok"] for r in rs]
         self.assertEqual(state(loose, "billed_principal"), [True, False, True, True])
         self.assertEqual(state(summed, "billed_principal"), [True] * 4)
-        self.assertEqual(state(loose, "merchant"), [True, True, False, True])
         self.assertEqual(state(loose, "date"), [True, False, False, True])
+
+    def test_a_parser_name_refuted_by_the_image_is_flagged(self):
+        cell = lambda text, count, twin=False: dict(names=reading(text, count), twin=twin)
+        for name, count, twin, trusted in (("가성밥상", 5, False, True), ("가상밥상", 6, True, True),
+                                           ("가성밥상", 3, False, False), ("가상밥상", 6, False, False),
+                                           ("전혀다른이름", 6, False, False)):
+            self.assertEqual(A._refuted("가상밥상", cell(name, count, twin), True), trusted)
+            self.assertEqual(A._refuted("가상밥상", cell(name, count, twin), False), trusted or name != "가상밥상")
 
     def test_installment_arithmetic_exposes_a_misread(self):
         def row(total, paid, n=3, k=3, fee=0):
