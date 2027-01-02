@@ -458,7 +458,7 @@ class NativeCore(unittest.TestCase):
             normal.write_bytes(b'KEEP_NORMAL');review.write_bytes(b'KEEP_REVIEW')
             common=['--issuer','auto','--review']
             self.assertEqual(drop_app.conversion_args(src,normal,strict_trial=True)[4:],common)
-            expected=common+(['--local-pdf'] if sys.platform=='win32' else [])
+            expected=common+(['--local-pdf','--ask-year'] if sys.platform=='win32' else [])
             def adapter(args,notify):
                 self.assertEqual(args[4:],expected)
                 self.assertEqual(Path(args[2]).read_bytes(),before)
